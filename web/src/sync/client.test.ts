@@ -1,6 +1,6 @@
 import { LoroDoc } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
-import { COMPACT_AFTER, NOTES, SyncClient, type ClientHost, type SaveState } from "./client"
+import { COMPACT_AFTER, SyncClient, type ClientHost, type SyncStatus } from "./client"
 import type { DeviceLog } from "./device-log"
 import { Assembler, Close, PART, encode, split, type Frame } from "./frames"
 
@@ -48,60 +48,85 @@ class FakeLog {
   load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[] }> {
     return Promise.resolve({ keys: [...this.rows.keys()], blobs: [...this.rows.values()] })
   }
-  append(b: Uint8Array): Promise<void> {
-    this.rows.set(this.next++, b.slice())
-    return Promise.resolve()
+  /** Set to make every write fail, as a full or broken IndexedDB does. */
+  broken = false
+  append(b: Uint8Array): Promise<IDBValidKey> {
+    if (this.broken) return Promise.reject(new Error("quota exceeded"))
+    this.rows.set(this.next, b.slice())
+    return Promise.resolve(this.next++)
   }
-  compact(keys: IDBValidKey[], snapshot: Uint8Array): Promise<void> {
+  compact(keys: IDBValidKey[], snapshot: Uint8Array): Promise<IDBValidKey> {
     for (const k of keys) this.rows.delete(k as number)
-    this.rows.set(this.next++, snapshot)
+    this.rows.set(this.next, snapshot)
     this.compactions++
-    return Promise.resolve()
+    return Promise.resolve(this.next++)
   }
 }
 
-function setup(): {
+function setup(options: { access?: "write" | "read"; log?: FakeLog | null } = {}): {
   client: SyncClient
   sockets: FakeSocket[]
   log: FakeLog
-  states: [SaveState, string | undefined][]
+  statuses: SyncStatus[]
+  /** Runs the pending reconnect timer. */
   reconnect: () => void
+  /** Runs the pending heartbeat timer. */
+  beat: () => void
   delays: number[]
+  clock: { now: number }
 } {
   const sockets: FakeSocket[] = []
-  const log = new FakeLog()
+  const log = options.log ?? new FakeLog()
   const delays: number[] = []
-  let timer: (() => void) | undefined
+  const clock = { now: 1_000_000 }
+  const timers = new Map<number, { f: () => void; ms: number }>()
+  let nextTimer = 0
   const host: ClientHost = {
-    openLog: () => Promise.resolve(log as unknown as DeviceLog),
+    openLog: () => (options.log === null ? Promise.reject(new Error("IndexedDB is off")) : Promise.resolve(log as unknown as DeviceLog)),
     socket: () => {
       const s = new FakeSocket()
       sockets.push(s)
       return s as unknown as WebSocket
     },
     setTimeout: (f, ms) => {
-      delays.push(ms)
-      timer = f
+      // The heartbeat is the only 20 s timer; every other timer is a reconnect.
+      if (ms !== 20_000) delays.push(ms)
+      timers.set(++nextTimer, { f, ms })
+      return nextTimer
     },
+    clearTimeout: (handle) => void timers.delete(handle as number),
+    now: () => clock.now,
+    idle: (f) => f(),
   }
-  const client = new SyncClient("p", host)
-  const states: [SaveState, string | undefined][] = []
-  client.subscribe((s, note) => states.push([s, note]))
-  const reconnect = (): void => {
-    const f = timer
-    timer = undefined
-    f?.()
+  const client = new SyncClient(host, options.access ?? "write")
+  const statuses: SyncStatus[] = []
+  client.subscribe((s) => statuses.push(s))
+  const run = (heartbeat: boolean): void => {
+    for (const [id, t] of timers) {
+      if ((t.ms === 20_000) !== heartbeat) continue
+      timers.delete(id)
+      t.f()
+      return
+    }
   }
-  return { client, sockets, log, states, reconnect, delays }
+  return { client, sockets, log, statuses, reconnect: () => run(false), beat: () => run(true), delays, clock }
 }
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
+const empty = (): Uint8Array => new LoroDoc().oplogVersion().encode()
 
 /** An empty server: Welcome with nothing. */
 function welcome(s: FakeSocket): void {
   s.open()
-  s.frame({ type: "welcome", catchUp: new Uint8Array(), version: new LoroDoc().oplogVersion().encode() })
+  s.frame({ type: "welcome", catchUp: new Uint8Array(), version: empty() })
 }
+
+function type(client: SyncClient, text = "a"): void {
+  client.doc.getText("t").insert(0, text)
+  client.doc.commit()
+}
+
+const updates = (s: FakeSocket): number => s.frames().filter((f) => f.type === "update").length
 
 describe("sync client", () => {
   it("sends a large backlog in parts and takes a large catch-up in parts", async () => {
@@ -124,8 +149,141 @@ describe("sync client", () => {
     expect(server.getText("t").length).toBe(5 * PART)
   })
 
+  it("is connecting, then live and saved, then saving, then saved again", async () => {
+    const { client, sockets, clock } = setup()
+    await client.start()
+    expect(client.status()).toMatchObject({ link: { kind: "connecting" }, changes: "unknown" })
+    welcome(sockets[0]!)
+    expect(client.status()).toMatchObject({ link: { kind: "live" }, changes: "saved", pendingSince: undefined })
+    clock.now += 5
+    type(client)
+    expect(client.status()).toMatchObject({ link: { kind: "live" }, changes: "saving", pendingSince: clock.now })
+    sockets[0]!.frame({ type: "ack", version: client.doc.oplogVersion().encode() })
+    expect(client.status()).toMatchObject({ changes: "saved", pendingSince: undefined })
+  })
+
+  it("keeps saying saved when the connection is lost with nothing unsent, and kept when something is", async () => {
+    const { client, sockets, reconnect, clock } = setup()
+    await client.start()
+    welcome(sockets[0]!)
+    sockets[0]!.close(Close.lost)
+    const lost = client.status()
+    expect(lost).toMatchObject({ link: { kind: "reconnecting", cause: "network" }, changes: "saved" })
+    expect(lost.link.kind === "reconnecting" && lost.link.retryAt).toBeGreaterThan(clock.now)
+    type(client, "offline")
+    expect(client.status().changes).toBe("kept")
+    reconnect()
+    welcome(sockets[1]!)
+    // The difference goes out as one update after Welcome.
+    expect(updates(sockets[1]!)).toBe(1)
+    expect(client.status().changes).toBe("saving")
+    sockets[1]!.frame({ type: "ack", version: client.doc.oplogVersion().encode() })
+    expect(client.status()).toMatchObject({ link: { kind: "live" }, changes: "saved" })
+  })
+
+  it("text that arrives from someone else is not counted as an unsent change", async () => {
+    const { client, sockets } = setup()
+    await client.start()
+    welcome(sockets[0]!)
+    type(client, "mine")
+    sockets[0]!.frame({ type: "ack", version: client.doc.oplogVersion().encode() })
+    expect(client.status().changes).toBe("saved")
+    const other = new LoroDoc()
+    other.getText("t").insert(0, "theirs ")
+    other.commit()
+    sockets[0]!.frame({ type: "update", update: other.export({ mode: "update" }) })
+    // No Ack follows a passed-on update; the server holds it already.
+    expect(client.status().changes).toBe("saved")
+    // An own change after it is still seen as unsent until its Ack.
+    type(client, "more")
+    expect(client.status().changes).toBe("saving")
+  })
+
+  it("an edit before the first Welcome is kept on the device and never called saved", async () => {
+    const { client, sockets } = setup()
+    await client.start()
+    type(client)
+    expect(client.status().changes).toBe("kept")
+    sockets[0]!.close(Close.lost)
+    expect(client.status()).toMatchObject({ link: { kind: "reconnecting" }, changes: "kept" })
+  })
+
+  it("calls 1012 a restart and 1013, 4002, 4008, 4029 and 4500 busy, and reconnects after each", async () => {
+    const { client, sockets, reconnect } = setup()
+    await client.start()
+    const causes: Record<number, string> = {
+      [Close.restarting]: "restarting",
+      [Close.tryAgain]: "busy",
+      [Close.tooSlow]: "busy",
+      [Close.timedOut]: "busy",
+      [Close.full]: "busy",
+      [Close.serverError]: "busy",
+      [Close.lost]: "network",
+      [Close.normal]: "network",
+    }
+    for (const [code, cause] of Object.entries(causes)) {
+      const s = sockets.at(-1)!
+      welcome(s)
+      s.close(Number(code))
+      expect(client.status().link, code).toMatchObject({ kind: "reconnecting", cause })
+      reconnect()
+    }
+    expect(sockets.length).toBe(Object.keys(causes).length + 1)
+  })
+
+  it("after 4003 it reads on, keeps the refused edit, sends nothing, and sends again when the role returns", async () => {
+    const { client, sockets, reconnect, log } = setup()
+    await client.start()
+    welcome(sockets[0]!)
+    type(client, "refused")
+    await flush()
+    sockets[0]!.close(Close.forbidden, "your role in this project changed; you may no longer edit it")
+    expect(client.status()).toMatchObject({ link: { kind: "reconnecting" }, access: "read", demoted: true, changes: "kept" })
+    reconnect()
+    welcome(sockets[1]!)
+    expect(updates(sockets[1]!)).toBe(0)
+    expect(client.status()).toMatchObject({ link: { kind: "live" }, access: "read", demoted: true, changes: "kept" })
+    // Remote text still arrives.
+    const other = new LoroDoc()
+    other.getText("t").insert(0, "theirs ")
+    other.commit()
+    sockets[1]!.frame({ type: "update", update: other.export({ mode: "update" }) })
+    expect(client.doc.getText("t").toString()).toContain("theirs")
+    expect(client.doc.getText("t").toString()).toContain("refused")
+    const fresh = new LoroDoc()
+    fresh.importBatch([...log.rows.values()])
+    expect(fresh.getText("t").toString()).toContain("refused")
+    client.setAccess("write")
+    expect(updates(sockets[1]!)).toBe(1)
+    expect(client.status()).toMatchObject({ access: "write", demoted: false, changes: "saving" })
+  })
+
+  it("a reader sends no update and is saved when it holds nothing of its own", async () => {
+    const { client, sockets } = setup({ access: "read" })
+    await client.start()
+    welcome(sockets[0]!)
+    expect(client.status()).toMatchObject({ link: { kind: "live" }, access: "read", demoted: false, changes: "saved" })
+    expect(updates(sockets[0]!)).toBe(0)
+  })
+
+  it("stops at 4401 and at 4004 with the server's reason, and does not reconnect", async () => {
+    for (const [code, why, reason] of [
+      [Close.signedOut, "signed-out", "your session expired; sign in again"],
+      [Close.notFound, "removed", "you are no longer a member of this project"],
+    ] as const) {
+      const { client, sockets, reconnect } = setup()
+      await client.start()
+      welcome(sockets[0]!)
+      type(client)
+      sockets[0]!.close(code, reason)
+      expect(client.status()).toMatchObject({ link: { kind: "ended", why, reason }, changes: "kept" })
+      reconnect()
+      expect(sockets.length).toBe(1)
+    }
+  })
+
   it("after three malformed-frame failures, says Sync failed and stops reconnecting", async () => {
-    const { client, sockets, states, reconnect } = setup()
+    const { client, sockets, reconnect } = setup()
     await client.start()
     for (let i = 0; i < 3; i++) {
       const s = sockets.at(-1)!
@@ -134,8 +292,7 @@ describe("sync client", () => {
       expect(s.readyState).toBe(3)
       if (i < 2) reconnect()
     }
-    expect(client.state()).toBe("failed")
-    expect(states.at(-1)).toEqual(["failed", NOTES.failed])
+    expect(client.status().link).toMatchObject({ kind: "ended", why: "failed" })
     reconnect()
     expect(sockets.length).toBe(3)
   })
@@ -146,26 +303,26 @@ describe("sync client", () => {
     for (let i = 0; i < 5; i++) {
       const s = sockets.at(-1)!
       welcome(s)
-      if (i % 2 === 1) s.frame({ type: "ack", version: new LoroDoc().oplogVersion().encode() })
+      if (i % 2 === 1) s.frame({ type: "ack", version: empty() })
       s.close(Close.malformed)
       reconnect()
     }
-    expect(client.state()).not.toBe("failed")
+    expect(client.status().link.kind).not.toBe("ended")
   })
 
-  it("stops at 4130 with what happened and what to do, and keeps the edits on the device", async () => {
-    const { client, sockets, log } = setup()
+  it("stops at 4130 and keeps the edits on the device", async () => {
+    const { client, sockets, log, reconnect } = setup()
     await client.start()
     const s = sockets[0]!
     welcome(s)
-    client.doc.getText("t").insert(0, "kept")
-    client.doc.commit()
+    type(client, "kept")
     await flush()
     s.close(Close.tooLarge, "the project is at its size limit")
-    expect(client.state()).toBe("full")
+    expect(client.status()).toMatchObject({ link: { kind: "ended", why: "full" }, changes: "kept" })
     const fresh = new LoroDoc()
     fresh.importBatch([...log.rows.values()])
     expect(fresh.getText("t").toString()).toBe("kept")
+    reconnect()
     expect(sockets.length).toBe(1)
   })
 
@@ -174,9 +331,7 @@ describe("sync client", () => {
     const { client, sockets, reconnect, delays } = setup()
     await client.start()
     welcome(sockets[0]!)
-    client.doc.getText("t").insert(0, "kept")
-    client.doc.commit()
-    const updates = (s: FakeSocket): number => s.frames().filter((f) => f.type === "update").length
+    type(client, "kept")
     expect(updates(sockets[0]!)).toBe(1)
     sockets[0]!.close(Close.timedOut, "the update did not arrive in time")
     for (const code of [Close.tryAgain, Close.tryAgain]) {
@@ -186,13 +341,13 @@ describe("sync client", () => {
       expect(updates(s)).toBe(1)
       s.close(code, "try again later")
     }
-    expect(client.state()).toBe("offline")
+    expect(client.status()).toMatchObject({ link: { kind: "reconnecting", cause: "busy" }, changes: "kept" })
     expect(delays).toEqual([500, 1000, 2000])
     reconnect()
     const s = sockets.at(-1)!
     welcome(s)
     s.frame({ type: "ack", version: client.doc.oplogVersion().encode() })
-    expect(client.state()).toBe("saved")
+    expect(client.status().changes).toBe("saved")
     s.close(Close.tooSlow)
     expect(delays.at(-1)).toBe(500)
     vi.restoreAllMocks()
@@ -202,8 +357,72 @@ describe("sync client", () => {
     const { client, sockets } = setup()
     await client.start()
     sockets[0]!.close(Close.version)
-    expect(client.state()).toBe("failed")
-    expect(client.subscribe(() => {})).toBeTypeOf("function")
+    expect(client.status().link).toMatchObject({ kind: "ended", why: "updated" })
+  })
+
+  it("connects at once when asked, without waiting for the backoff", async () => {
+    const { client, sockets, reconnect } = setup()
+    await client.start()
+    welcome(sockets[0]!)
+    sockets[0]!.close(Close.lost)
+    client.retryNow()
+    expect(sockets.length).toBe(2)
+    // The timer of the backoff was cleared.
+    reconnect()
+    expect(sockets.length).toBe(2)
+  })
+
+  it("sends a heartbeat every 20 s and gives up on a connection that has been silent for 45 s", async () => {
+    const { client, sockets, beat, clock } = setup()
+    await client.start()
+    const s = sockets[0]!
+    welcome(s)
+    clock.now += 20_000
+    beat()
+    expect(s.frames().at(-1)).toEqual({ type: "heartbeat" })
+    s.frame({ type: "heartbeat" })
+    clock.now += 20_000
+    beat()
+    expect(client.status().link.kind).toBe("live")
+    clock.now += 46_000
+    beat()
+    expect(client.status().link).toMatchObject({ kind: "reconnecting", cause: "network" })
+  })
+
+  it("says not saved on this device when IndexedDB is off or a write fails", async () => {
+    const off = setup({ log: null })
+    await off.client.start()
+    welcome(off.sockets[0]!)
+    expect(off.client.status().changes).toBe("saved")
+    type(off.client)
+    expect(off.client.status().changes).toBe("unsafe")
+    expect(off.client.unprotected).toBe(true)
+    off.sockets[0]!.frame({ type: "ack", version: off.client.doc.oplogVersion().encode() })
+    expect(off.client.status().changes).toBe("saved")
+    expect(off.client.unprotected).toBe(false)
+
+    const failing = setup()
+    await failing.client.start()
+    welcome(failing.sockets[0]!)
+    failing.log.broken = true
+    type(failing.client)
+    await flush()
+    expect(failing.client.status().changes).toBe("unsafe")
+  })
+
+  it("starts from the device log before the server answers", async () => {
+    const first = setup()
+    await first.client.start()
+    type(first.client, "from the device")
+    await flush()
+    const second = setup({ log: first.log })
+    await second.client.start()
+    await second.client.loaded
+    expect(second.client.doc.getText("t").toString()).toBe("from the device")
+    // Hello carries what the device holds, so the server sends only the rest.
+    second.sockets[0]!.open()
+    const hello = second.sockets[0]!.frames()[0]
+    expect(hello?.type === "hello" && hello.version.length).toBeGreaterThan(0)
   })
 
   it("compacts the device log every 50 entries while the project is open", async () => {
@@ -211,8 +430,7 @@ describe("sync client", () => {
     await client.start()
     welcome(sockets[0]!)
     for (let i = 0; i < COMPACT_AFTER * 2 + 3; i++) {
-      client.doc.getText("t").insert(0, "a")
-      client.doc.commit()
+      type(client)
       await flush()
     }
     await flush()
@@ -221,6 +439,54 @@ describe("sync client", () => {
     const fresh = new LoroDoc()
     fresh.importBatch([...log.rows.values()])
     expect(fresh.getText("t").length).toBe(COMPACT_AFTER * 2 + 3)
+  })
+
+  it("keeps what another tab wrote to the device log when it compacts", async () => {
+    const { client, sockets, log } = setup()
+    await client.start()
+    welcome(sockets[0]!)
+    // Another tab of the same person writes an offline edit into the same log.
+    const tab = new LoroDoc()
+    tab.getText("t").insert(0, "from the other tab ")
+    tab.commit()
+    await log.append(tab.export({ mode: "update" }))
+    for (let i = 0; i < COMPACT_AFTER; i++) {
+      type(client)
+      await flush()
+    }
+    await flush()
+    expect(log.compactions).toBe(1)
+    const fresh = new LoroDoc()
+    fresh.importBatch([...log.rows.values()])
+    expect(fresh.getText("t").toString()).toContain("from the other tab")
+    expect(client.doc.getText("t").toString()).toContain("from the other tab")
+  })
+
+  it("passes presence on, both ways, only while connected", async () => {
+    const { client, sockets } = setup()
+    await client.start()
+    const seen: Uint8Array[] = []
+    client.onPresence((bytes) => seen.push(bytes))
+    client.sendPresence(new Uint8Array([1]))
+    sockets[0]!.open()
+    expect(sockets[0]!.frames().some((f) => f.type === "presence")).toBe(false)
+    welcome(sockets[0]!)
+    client.sendPresence(new Uint8Array([1, 2]))
+    expect(sockets[0]!.frames().at(-1)).toEqual({ type: "presence", state: new Uint8Array([1, 2]) })
+    sockets[0]!.frame({ type: "presence", state: new Uint8Array([7]) })
+    expect(seen).toEqual([new Uint8Array([7])])
+  })
+
+  it("closes its socket and stays quiet after stop", async () => {
+    const { client, sockets, reconnect, statuses } = setup()
+    await client.start()
+    welcome(sockets[0]!)
+    const before = statuses.length
+    client.stop()
+    expect(sockets[0]!.readyState).toBe(3)
+    reconnect()
+    expect(sockets.length).toBe(1)
+    expect(statuses.length).toBe(before)
   })
 
   it("encodes nothing unexpected for a heartbeat", () => {

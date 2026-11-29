@@ -1,38 +1,280 @@
 /**
- * The source editor: CodeMirror bound to one Loro text, with undo through
- * Loro so it follows the document rather than the editor's own history.
+ * The source editor: one CodeMirror view that shows one file of the project
+ * at a time. Opening another file makes a new view on the same element and
+ * puts the cursor and the scroll position back where they were in that file.
+ *
+ * The editor knows nothing of the network or the compiler. It writes to the
+ * Loro text (binding.ts) and is told what to show: whether it is read-only,
+ * the problems of its file, and the cursors of other people.
  */
-import { EditorView, basicSetup } from "codemirror"
-import { LoroExtensions } from "loro-codemirror"
-import { type LoroDoc, type LoroText, UndoManager } from "loro-crdt"
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete"
+import { defaultKeymap, indentWithTab } from "@codemirror/commands"
+import { bracketMatching, indentOnInput } from "@codemirror/language"
+import { gotoLine, highlightSelectionMatches, openSearchPanel, search, searchKeymap, selectNextOccurrence } from "@codemirror/search"
+import { Compartment, EditorSelection, EditorState, StateEffect, StateField } from "@codemirror/state"
+import {
+  Decoration,
+  EditorView,
+  crosshairCursor,
+  drawSelection,
+  dropCursor,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  hoverTooltip,
+  keymap,
+  lineNumbers,
+  placeholder,
+  rectangularSelection,
+  type DecorationSet,
+} from "@codemirror/view"
+import type { LoroDoc, LoroText } from "loro-crdt"
 import { metrics } from "../app/metrics"
+import { bind, type Binding } from "./binding"
+import { remoteCursors, showCursors, type RemoteCursor } from "./presence"
+import { isTypst, typst } from "./typst"
+
+/** A problem of the open file, as a range of its text. */
+export interface Mark {
+  from: number
+  to: number
+  severity: "error" | "warning"
+  message: string
+}
+
+export interface EditorEvents {
+  /** The selection moved: the head's line and column from 1, and how many characters are selected. */
+  cursor(line: number, column: number, selected: number, anchor: number, head: number): void
+}
+
+export type EditorCommand = "find" | "next-occurrence" | "goto-line" | "undo" | "redo"
+
+const setMarks = StateEffect.define<Mark[]>()
+
+const marks = StateField.define<{ list: Mark[]; set: DecorationSet }>({
+  create: () => ({ list: [], set: Decoration.none }),
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (!effect.is(setMarks)) continue
+      const length = tr.state.doc.length
+      const list = effect.value.map((m) => {
+        let from = Math.min(Math.max(0, m.from), length)
+        let to = Math.min(Math.max(from, m.to), length)
+        // An empty range would be invisible: mark one character, or the one before the end.
+        if (to === from && to < length) to++
+        else if (to === from) from = Math.max(0, from - 1)
+        return { ...m, from, to }
+      })
+      const ranges = list
+        .filter((m) => m.to > m.from)
+        .map((m) => Decoration.mark({ class: `cm-problem cm-problem-${m.severity}` }).range(m.from, m.to))
+      return { list, set: Decoration.set(ranges, true) }
+    }
+    if (!tr.docChanged) return value
+    // Between two compiles the marks move with the text.
+    return {
+      list: value.list.map((m) => ({ ...m, from: tr.changes.mapPos(m.from, 1), to: tr.changes.mapPos(m.to, -1) })),
+      set: value.set.map(tr.changes),
+    }
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.set),
+})
+
+const problemTooltip = hoverTooltip((view, pos) => {
+  const found = view.state.field(marks).list.filter((m) => m.from <= pos && pos <= m.to)
+  if (found.length === 0) return null
+  return {
+    pos: Math.min(...found.map((m) => m.from)),
+    end: Math.max(...found.map((m) => m.to)),
+    create() {
+      const dom = document.createElement("div")
+      dom.className = "cm-problem-tip"
+      for (const m of found) {
+        const line = document.createElement("p")
+        line.textContent = `${m.severity === "error" ? "Error" : "Warning"}: ${m.message}`
+        dom.append(line)
+      }
+      return { dom }
+    },
+  }
+})
+
+/** The editor's look. Colours come from the style sheet's variables, so both themes use one definition. */
+const look = EditorView.theme({
+  "&": { height: "100%", color: "var(--fg)", backgroundColor: "var(--surface)", fontSize: "var(--editor-size)" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-scroller": { fontFamily: "var(--mono)", lineHeight: "1.55" },
+  ".cm-content": { padding: "12px 0 40vh", caretColor: "var(--accent)" },
+  ".cm-line": { padding: "0 16px 0 8px" },
+  ".cm-gutters": { backgroundColor: "var(--surface)", color: "var(--faint)", border: "none" },
+  ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px", minWidth: "3ch" },
+  ".cm-activeLine": { backgroundColor: "var(--line-active)" },
+  ".cm-activeLineGutter": { backgroundColor: "var(--line-active)", color: "var(--muted)" },
+  ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)", borderLeftWidth: "2px" },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "var(--selection)" },
+  ".cm-selectionMatch": { backgroundColor: "var(--match)" },
+  ".cm-searchMatch": { backgroundColor: "var(--match)", outline: "1px solid var(--match-line)" },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--match-current)" },
+  "&.cm-focused .cm-matchingBracket": { backgroundColor: "var(--match)", outline: "none" },
+  ".cm-placeholder": { color: "var(--faint)" },
+  ".cm-panels": { backgroundColor: "var(--bg)", color: "var(--fg)", borderColor: "var(--line)" },
+  ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--line)" },
+  ".cm-tooltip": { backgroundColor: "var(--raised)", color: "var(--fg)", border: "1px solid var(--line-strong)", borderRadius: "4px" },
+  ".cm-problem-tip": { padding: "4px 8px", maxWidth: "36rem", fontFamily: "var(--sans)", fontSize: "13px" },
+  ".cm-problem-tip p": { margin: "2px 0" },
+})
 
 export class Editor {
-  private view: EditorView | undefined
-  private readonly undo: UndoManager
+  view: EditorView | undefined
+  private binding: Binding | undefined
+  private file: string | undefined
+  private readOnly = false
+  private problems: Mark[] = []
+  private cursors: RemoteCursor[] = []
+  private readonly writable = new Compartment()
+  /** Where the person was in each file: the selection and the scroll position. */
+  private readonly places = new Map<string, { anchor: number; head: number; top: number }>()
 
   constructor(
     private readonly parent: HTMLElement,
     private readonly doc: LoroDoc,
-  ) {
-    this.undo = new UndoManager(doc, {})
+    private readonly events: EditorEvents,
+  ) {}
+
+  private remember(): void {
+    if (!this.view || !this.file) return
+    const { anchor, head } = this.view.state.selection.main
+    this.places.set(this.file, { anchor, head, top: this.view.scrollDOM.scrollTop })
   }
 
-  /** Shows `text` in the editor, replacing the file shown before. */
-  open(text: LoroText): void {
+  /** Shows a file. `select` puts the selection there; otherwise it returns to where the person was. */
+  open(file: { id: string; path: string; text: LoroText }, select?: { from: number; to: number }): void {
+    const hadFocus = this.view?.hasFocus ?? false
+    this.remember()
     this.view?.destroy()
-    this.view = new EditorView({
+    const content = file.text.toString()
+    const place = this.places.get(file.id)
+    const clamp = (n: number): number => Math.min(Math.max(0, n), content.length)
+    const selection = select
+      ? EditorSelection.single(clamp(select.from), clamp(select.to))
+      : EditorSelection.single(clamp(place?.anchor ?? 0), clamp(place?.head ?? 0))
+    this.binding = bind(this.doc, file.text)
+    this.file = file.id
+    this.problems = []
+    const view = new EditorView({
       parent: this.parent,
-      extensions: [
-        basicSetup,
-        EditorView.lineWrapping,
-        LoroExtensions(this.doc, undefined, this.undo, () => text),
-        EditorView.domEventHandlers({ keydown: () => void (metrics.typedAt = performance.now()) }),
-      ],
+      state: EditorState.create({
+        doc: content,
+        selection,
+        extensions: [
+          this.binding.extension,
+          lineNumbers(),
+          highlightActiveLine(),
+          highlightActiveLineGutter(),
+          drawSelection(),
+          dropCursor(),
+          EditorState.allowMultipleSelections.of(true),
+          rectangularSelection(),
+          crosshairCursor(),
+          indentOnInput(),
+          bracketMatching(),
+          closeBrackets(),
+          highlightSelectionMatches(),
+          search({ top: true }),
+          EditorView.lineWrapping,
+          isTypst(file.path) ? typst : [],
+          marks,
+          problemTooltip,
+          remoteCursors,
+          look,
+          placeholder("This file is empty. Start typing."),
+          this.writable.of(EditorState.readOnly.of(this.readOnly)),
+          EditorView.contentAttributes.of({ "aria-label": `Source of ${file.path}`, spellcheck: "false", autocapitalize: "off" }),
+          keymap.of([...closeBracketsKeymap, ...searchKeymap, ...defaultKeymap, indentWithTab]),
+          EditorView.domEventHandlers({ keydown: () => void (metrics.typedAt = performance.now()) }),
+          EditorView.updateListener.of((update) => {
+            if (update.selectionSet || update.docChanged) this.report(update.state)
+          }),
+        ],
+      }),
     })
+    this.view = view
+    metrics.text = () => view.state.doc.toString()
+    metrics.selections = () => view.state.selection.ranges.map((r) => ({ from: r.from, to: r.to }))
+    metrics.insert = (text) => view.dispatch(view.state.replaceSelection(text))
+    if (select) view.dispatch({ effects: EditorView.scrollIntoView(selection.main, { y: "center" }) })
+    else if (place) requestAnimationFrame(() => this.view === view && (view.scrollDOM.scrollTop = place.top))
+    if (this.cursors.length > 0) showCursors(view, this.cursors)
+    if (hadFocus || select) this.focus()
+    this.report(view.state)
+  }
+
+  private report(state: EditorState): void {
+    const main = state.selection.main
+    const line = state.doc.lineAt(main.head)
+    this.events.cursor(line.number, main.head - line.from + 1, Math.abs(main.head - main.anchor), main.anchor, main.head)
+  }
+
+  /** The id of the file on screen. */
+  get current(): string | undefined {
+    return this.file
+  }
+
+  setReadOnly(readOnly: boolean): void {
+    this.readOnly = readOnly
+    this.view?.dispatch({ effects: this.writable.reconfigure(EditorState.readOnly.of(readOnly)) })
+  }
+
+  /** Underlines the problems of the open file. */
+  setProblems(list: Mark[]): void {
+    this.problems = list
+    this.view?.dispatch({ effects: setMarks.of(list) })
+  }
+
+  setCursors(cursors: RemoteCursor[]): void {
+    this.cursors = cursors
+    if (this.view) showCursors(this.view, cursors)
+  }
+
+  /** Selects a range of the open file and scrolls it into view. */
+  reveal(from: number, to: number): void {
+    const view = this.view
+    if (!view) return
+    const length = view.state.doc.length
+    const range = EditorSelection.single(Math.min(from, length), Math.min(to, length))
+    view.dispatch({ selection: range, effects: EditorView.scrollIntoView(range.main, { y: "center" }) })
+    this.focus()
+  }
+
+  /**
+   * Puts the keyboard in the text, one task later. A key that led here, such
+   * as Enter on a search result, is still being handled; focusing at once
+   * would let that same key type into the text.
+   */
+  focus(): void {
+    const view = this.view
+    setTimeout(() => this.view === view && view?.focus())
+  }
+
+  run(command: EditorCommand): void {
+    const view = this.view
+    if (!view) return
+    view.focus()
+    if (command === "find") openSearchPanel(view)
+    else if (command === "next-occurrence") selectNextOccurrence(view)
+    else if (command === "goto-line") gotoLine(view)
+    else if (command === "undo") this.binding?.undo(view)
+    else this.binding?.redo(view)
+  }
+
+  /** Closes the view, as when the open file was deleted. */
+  close(): void {
+    this.view?.destroy()
+    this.view = undefined
+    this.file = undefined
+    this.binding = undefined
   }
 
   destroy(): void {
-    this.view?.destroy()
+    this.close()
   }
 }

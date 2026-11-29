@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { FETCH_MS, Feed, type FeedHost, type FeedState, type FileState, RETRY_MS, WATCHDOG_MS } from "./feed"
 import type { FromWorker, ToWorker } from "./messages"
+
+// The feed reads the document through sync/files.ts, which loads Loro; Node uses its own build.
+vi.mock("../loro", () => import("loro-crdt/nodejs"))
 
 /** A host whose timers, assets and worker the test drives by hand. */
 class FakeHost implements FeedHost {

@@ -82,3 +82,24 @@ jobs:
 
       - name: cargo test
         run: cargo test --locked --workspace
+
+      # The browser tests drive the binary the tests above built. The speed
+      # measures need a quiet machine and run by hand (CONTRIBUTING.md).
+      - name: Install the browsers
+        working-directory: web
+        run: bunx playwright install --with-deps chromium firefox
+
+      - name: Browser tests
+        working-directory: web
+        env:
+          NISABA_BIN: ${{ github.workspace }}/target/debug/nisaba
+        run: |
+          cargo build --locked -p nisaba-server
+          bunx playwright test --grep-invert "speed|screenshots"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-traces
+          path: web/test-results
+          retention-days: 7

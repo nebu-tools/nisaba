@@ -35,7 +35,7 @@
  * background fetch of a skipped asset that arrives calls `changed`.
  */
 import type { LoroDoc } from "loro-crdt"
-import { projectFiles } from "../sync/files"
+import { projectFiles, type FileIndex } from "../sync/files"
 import type { FromWorker, ToWorker } from "./messages"
 
 /** One file as the document holds it now. */
@@ -50,6 +50,31 @@ export function fileStates(doc: LoroDoc): FileState[] {
   return projectFiles(doc).map((f) =>
     f.text ? { path: f.path, text: f.text.toString() } : { path: f.path, ...(f.hash ? { hash: f.hash } : {}) },
   )
+}
+
+/**
+ * The files of an index as the feed compares them. `text` is read only when
+ * the feed looks at it, and the index reads a text again only after it
+ * changed, so an unchanged file costs one comparison of two references.
+ * Of two files with one path, the first is typeset.
+ */
+export function indexStates(index: FileIndex): FileState[] {
+  const out: FileState[] = []
+  let last: string | undefined
+  for (const f of index.list()) {
+    if (f.path === last) continue
+    last = f.path
+    if (f.text) {
+      const id = f.id
+      out.push({
+        path: f.path,
+        get text(): string {
+          return index.read(id) ?? ""
+        },
+      })
+    } else out.push({ path: f.path, ...(f.hash ? { hash: f.hash } : {}) })
+  }
+  return out
 }
 
 export interface FeedHost {
@@ -119,6 +144,7 @@ export class Feed {
    * layout or page of an older one, as from a worker that was replaced or a
    * compile the watchdog gave up on, must not reach the screen. */
   accepts(msg: FromWorker): boolean {
+    if (msg.type === "loading" || msg.type === "pdf" || msg.type === "fetched") return true
     return msg.type === "failed" || msg.id === this.id
   }
 

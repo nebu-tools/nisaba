@@ -9,10 +9,11 @@
  * preview compiles again, so `datetime.today()` shows the new day. What is sent to the worker and when is decided by
  * `Feed` (feed.ts); this class owns the worker, the DOM and the metrics.
  */
-import type { LoroDoc } from "loro-crdt"
+import type { FileIndex } from "../sync/files"
 import { metrics } from "../app/metrics"
+import { keep } from "../app/shell"
 import { fetchOk, untilMidnight } from "./apply"
-import { Feed, fileStates } from "./feed"
+import { Feed, indexStates } from "./feed"
 import type { FromWorker, Problem, ToWorker } from "./messages"
 
 export interface PreviewEvents {
@@ -20,6 +21,10 @@ export interface PreviewEvents {
   problems(problems: Problem[]): void
   /** The preview failed and retries by itself, or it recovered (`undefined`). */
   failed(message: string | undefined): void
+  /** Before the first pages: the bytes of the compiler received so far. */
+  loading(received: number): void
+  /** A layout arrived: how many pages the document has. */
+  pages(count: number): void
 }
 
 export class Preview {
@@ -37,17 +42,21 @@ export class Preview {
   private compileFailed = false
   private previewFailed = false
   private midnight: ReturnType<typeof setTimeout> | undefined
+  private readonly resized: ResizeObserver
+  private width = 0
+  private requests = 0
+  private readonly waiting = new Map<number, { resolve: (bytes: Uint8Array<ArrayBuffer>) => void; reject: (error: Error) => void }>()
 
   constructor(
     private readonly pane: HTMLElement,
-    private readonly doc: LoroDoc,
+    private readonly index: FileIndex,
     project: string,
     private readonly events: PreviewEvents,
     private readonly opened = performance.now(),
   ) {
     this.observer = new IntersectionObserver((entries) => this.seen(entries), { root: pane, rootMargin: "100% 0px" })
     this.feed = new Feed({
-      files: () => fileStates(this.doc),
+      files: () => indexStates(this.index),
       post: (msg) => this.post(msg),
       restart: () => this.start(),
       fetchAsset: async (hash, signal) =>
@@ -66,6 +75,19 @@ export class Preview {
     this.label.textContent = "Showing the last version that compiled."
     this.label.hidden = true
     pane.append(this.label)
+    // A pane that changed its width shows pages drawn for the old width: draw the visible ones again.
+    let settle: ReturnType<typeof setTimeout> | undefined
+    this.resized = new ResizeObserver(() => {
+      if (Math.abs(pane.clientWidth - this.width) < 24) return
+      this.width = pane.clientWidth
+      clearTimeout(settle)
+      settle = setTimeout(() => {
+        for (let i = 0; i < this.pages.length; i++) this.stale.add(i)
+        for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale() })
+      }, 150)
+    })
+    this.width = pane.clientWidth
+    this.resized.observe(pane)
     this.start()
     window.addEventListener("online", this.online)
     this.atMidnight()
@@ -99,7 +121,26 @@ export class Preview {
     clearTimeout(this.midnight)
     this.worker?.terminate()
     this.observer.disconnect()
+    this.resized.disconnect()
+    for (const { reject } of this.waiting.values()) reject(new Error("the preview was closed"))
     window.removeEventListener("online", this.online)
+  }
+
+  /**
+   * The PDF of the last version that compiled, made by the compiler in this
+   * browser. It holds every change on this device, also unsent ones.
+   */
+  pdf(): Promise<Uint8Array<ArrayBuffer>> {
+    const request = ++this.requests
+    return new Promise((resolve, reject) => {
+      this.waiting.set(request, { resolve, reject })
+      this.post({ type: "pdf", request })
+    })
+  }
+
+  /** Scrolls a page into view. */
+  showPage(index: number): void {
+    this.pages[index]?.scrollIntoView({ block: "start" })
   }
 
   /** Starts a fresh worker in place of the current one. */
@@ -116,8 +157,10 @@ export class Preview {
     }
     worker.onmessageerror = () => this.feed.workerFailed("a message from the worker could not be read")
     this.worker = worker
-    // The new worker has drawn nothing yet.
+    // The new worker has drawn nothing yet, and answers no request the old one got.
     for (let i = 0; i < this.pages.length; i++) this.stale.add(i)
+    for (const { reject } of this.waiting.values()) reject(new Error("the preview restarted; try again"))
+    this.waiting.clear()
   }
 
   private post(msg: ToWorker): void {
@@ -151,12 +194,24 @@ export class Preview {
     }
     if (msg.type === "failed") {
       this.feed.workerFailed(msg.message)
+    } else if (msg.type === "loading") {
+      this.events.loading(msg.received)
+    } else if (msg.type === "fetched") {
+      keep(msg.paths)
+    } else if (msg.type === "pdf") {
+      const waiting = this.waiting.get(msg.request)
+      this.waiting.delete(msg.request)
+      if (msg.bytes) waiting?.resolve(msg.bytes as Uint8Array<ArrayBuffer>)
+      else waiting?.reject(new Error(msg.error ?? "no PDF"))
     } else if (msg.type === "layout") {
       this.events.problems(msg.problems)
+      this.events.pages(msg.sizes.length)
       while (this.pages.length < msg.sizes.length) {
         const div = document.createElement("div")
         div.className = "page"
         div.dataset.index = String(this.pages.length)
+        div.setAttribute("role", "img")
+        div.setAttribute("aria-label", `Page ${this.pages.length + 1}`)
         this.pane.append(div)
         this.observer.observe(div)
         this.pages.push(div)
