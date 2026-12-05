@@ -23,6 +23,7 @@ import {
   setThreadResolved,
   textInView,
   toOriginalRange,
+  toProjectedOffset,
 } from "./review"
 
 interface ViewFixture {
@@ -84,6 +85,31 @@ describe("review view projection", () => {
     expect(original.text).toBe("The 🦀crab hunts.")
     expect(toOriginalRange(original, 4, 10)).toEqual({ start: 4, end: 10 })
     expect(toOriginalRange(original, 11, 16)).toEqual({ start: 16, end: 21 })
+
+    // Round-trip `toProjectedOffset` <-> `toOriginalRange` across all three views.
+    const written = projectTextInView(text, "written")
+    for (const offset of [0, 4, 6, 10, 15, 16, 21]) {
+      expect(toProjectedOffset(written, offset)).toBe(offset)
+      expect(toOriginalRange(written, offset, offset).start).toBe(offset)
+    }
+
+    // In `applied`, offsets in kept regions round-trip; offsets in dropped `del` (4..10) clamp to 4.
+    expect(toProjectedOffset(applied, 0)).toBe(0)
+    expect(toProjectedOffset(applied, 4)).toBe(4)
+    expect(toProjectedOffset(applied, 7)).toBe(4)
+    expect(toProjectedOffset(applied, 10)).toBe(4)
+    expect(toProjectedOffset(applied, 12)).toBe(6)
+    expect(toProjectedOffset(applied, 16)).toBe(10)
+    expect(toOriginalRange(applied, toProjectedOffset(applied, 12), toProjectedOffset(applied, 12)).start).toBe(12)
+    expect(toOriginalRange(applied, toProjectedOffset(applied, 16), toProjectedOffset(applied, 16)).start).toBe(16)
+
+    // In `original`, offsets in kept regions round-trip; offsets in dropped `ins` (10..15) clamp to 10.
+    expect(toProjectedOffset(original, 0)).toBe(0)
+    expect(toProjectedOffset(original, 6)).toBe(6)
+    expect(toProjectedOffset(original, 12)).toBe(10)
+    expect(toProjectedOffset(original, 16)).toBe(11)
+    expect(toOriginalRange(original, toProjectedOffset(original, 6), toProjectedOffset(original, 6)).start).toBe(6)
+    expect(toOriginalRange(original, toProjectedOffset(original, 16), toProjectedOffset(original, 16)).start).toBe(16)
   })
 })
 

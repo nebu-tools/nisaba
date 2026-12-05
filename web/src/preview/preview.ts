@@ -17,7 +17,8 @@ import { metrics } from "../app/metrics"
 import { keep } from "../app/shell"
 import { fetchOk, untilMidnight } from "./apply"
 import { Feed, indexStates } from "./feed"
-import type { FromWorker, Problem, ToWorker } from "./messages"
+import { clientToPagePoints, isFreshCompile, pageScalePxPerPt, spanTransform, textRunLayout } from "./jump"
+import type { FromWorker, PreviewLocation, Problem, SourceLocation, TextRun, ToWorker } from "./messages"
 
 export interface PreviewEvents {
   /** The problems of the newest compile. */
@@ -28,6 +29,8 @@ export interface PreviewEvents {
   loading(received: number): void
   /** A layout arrived: how many pages the document has. */
   pages(count: number): void
+  /** The user clicked in the preview; jump to this project file and original UTF-16 offset. */
+  jumpToSource?(path: string, offset: number): void
 }
 
 export class Preview {
@@ -38,6 +41,9 @@ export class Preview {
   private readonly stale = new Set<number>()
   private readonly observer: IntersectionObserver
   private readonly online = (): void => this.feed.retry()
+  private readonly onClick = (event: MouseEvent): void => {
+    void this.handlePageClick(event)
+  }
   private typedAt = 0
   private sentAt = 0
   private readonly label: HTMLParagraphElement
@@ -49,9 +55,15 @@ export class Preview {
   private width = 0
   private requests = 0
   private reviewView: View = "written"
+  private pageSizes: [number, number][] = []
+  private layoutCompileId = 0
+  private jumpMarker: HTMLDivElement | undefined
+  private jumpMarkerTimer: ReturnType<typeof setTimeout> | undefined
   private readonly waiting = new Map<number, { resolve: (bytes: Uint8Array<ArrayBuffer>) => void; reject: (error: Error) => void }>()
   private readonly importWaiting = new Map<number, { resolve: (preview: ImportPreview) => void; reject: (error: Error) => void }>()
   private readonly bibWaiting = new Map<number, { resolve: (entries: BibEntry[]) => void; reject: (error: Error) => void }>()
+  private readonly sourceAtWaiting = new Map<number, { compileId: number; resolve: (location: SourceLocation | undefined) => void }>()
+  private readonly previewAtWaiting = new Map<number, { compileId: number; resolve: (locations: PreviewLocation[]) => void }>()
 
   constructor(
     private readonly pane: HTMLElement,
@@ -86,6 +98,7 @@ export class Preview {
     // A pane that changed its width shows pages drawn for the old width: draw the visible ones again.
     let settle: ReturnType<typeof setTimeout> | undefined
     this.resized = new ResizeObserver(() => {
+      this.updatePageScales()
       if (Math.abs(pane.clientWidth - this.width) < 24) return
       this.width = pane.clientWidth
       clearTimeout(settle)
@@ -96,6 +109,7 @@ export class Preview {
     })
     this.width = pane.clientWidth
     this.resized.observe(pane)
+    pane.addEventListener?.("click", this.onClick)
     this.start()
     window.addEventListener("online", this.online)
     this.atMidnight()
@@ -134,12 +148,17 @@ export class Preview {
   destroy(): void {
     this.feed.stop()
     clearTimeout(this.midnight)
+    clearTimeout(this.jumpMarkerTimer)
+    this.jumpMarker?.remove()
+    this.pane.removeEventListener?.("click", this.onClick)
     this.worker?.terminate()
     this.observer.disconnect()
     this.resized.disconnect()
     for (const { reject } of this.waiting.values()) reject(new Error("the preview was closed"))
     for (const { reject } of this.importWaiting.values()) reject(new Error("the preview was closed"))
     for (const { reject } of this.bibWaiting.values()) reject(new Error("the preview was closed"))
+    for (const { resolve } of this.sourceAtWaiting.values()) resolve(undefined)
+    for (const { resolve } of this.previewAtWaiting.values()) resolve([])
     window.removeEventListener("online", this.online)
   }
 
@@ -192,6 +211,139 @@ export class Preview {
     this.pages[index]?.scrollIntoView({ block: "start" })
   }
 
+  /**
+   * Jumps from a source file and projected UTF-16 offset to the matching
+   * location in the preview, scrolling it into view and highlighting it.
+   */
+  async jumpToSource(path: string, projectedOffset: number): Promise<boolean> {
+    try {
+      await this.feed.ensureCompiled()
+    } catch {
+      return false
+    }
+    const compileId = this.layoutCompileId || this.feed.compileId
+    if (compileId <= 0) return false
+    const request = ++this.requests
+    const locations = await new Promise<PreviewLocation[]>((resolve) => {
+      this.previewAtWaiting.set(request, { compileId, resolve })
+      this.post({ type: "preview-at", request, compileId, path, offset: projectedOffset })
+    })
+    if (!isFreshCompile(compileId, this.layoutCompileId) || locations.length === 0) return false
+    const target = locations[0]!
+    const pageEl = this.pages[target.page]
+    const size = this.pageSizes[target.page]
+    if (!pageEl || !size || size[0] <= 0 || size[1] <= 0) return false
+
+    if (this.stale.delete(target.page)) {
+      this.post({ type: "render", index: target.page, scale: this.scale() })
+    }
+
+    const xPct = Math.min(100, Math.max(0, (target.x / size[0]) * 100))
+    const yPct = Math.min(100, Math.max(0, (target.y / size[1]) * 100))
+    const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
+    const targetY = pageEl.offsetTop + (pageEl.clientHeight * yPct) / 100
+    const top = Math.max(0, targetY - this.pane.clientHeight * 0.35)
+    this.pane.scrollTo({ top, behavior: reducedMotion ? "auto" : "smooth" })
+
+    this.showJumpMarker(pageEl, xPct, yPct)
+    return true
+  }
+
+  private showJumpMarker(pageEl: HTMLDivElement, xPct: number, yPct: number): void {
+    clearTimeout(this.jumpMarkerTimer)
+    this.jumpMarker?.remove()
+    const marker = document.createElement("div")
+    marker.className = "preview-jump-marker"
+    marker.setAttribute("aria-hidden", "true")
+    marker.style.left = `${xPct}%`
+    marker.style.top = `${yPct}%`
+    pageEl.append(marker)
+    this.jumpMarker = marker
+    this.jumpMarkerTimer = setTimeout(() => {
+      marker.remove()
+      if (this.jumpMarker === marker) this.jumpMarker = undefined
+    }, 2200)
+  }
+
+  private async handlePageClick(event: MouseEvent): Promise<void> {
+    if (event.button !== 0) return
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed) return
+    const pageEl = (event.target as HTMLElement | null)?.closest<HTMLDivElement>(".page")
+    if (!pageEl) return
+    const index = Number(pageEl.dataset.index)
+    if (!Number.isInteger(index) || index < 0) return
+    const pts = clientToPagePoints(event.clientX, event.clientY, pageEl.getBoundingClientRect(), this.pageSizes[index])
+    if (!pts) return
+    const compileId = this.layoutCompileId
+    if (compileId <= 0) return
+
+    const request = ++this.requests
+    const location = await new Promise<SourceLocation | undefined>((resolve) => {
+      this.sourceAtWaiting.set(request, { compileId, resolve })
+      this.post({ type: "source-at", request, compileId, index, x: pts.x, y: pts.y })
+    })
+    if (!isFreshCompile(compileId, this.layoutCompileId) || !location) return
+
+    const normalized = location.path.replace(/^\/+/, "")
+    const file = this.index.at(normalized)
+    if (!file?.text) return
+    let offset = location.offset
+    if (this.reviewView !== "written") {
+      const proj = this.index.project(file.id, this.reviewView)
+      if (proj) offset = toOriginalRange(proj, offset, offset).start
+    }
+    this.events.jumpToSource?.(normalized, offset)
+  }
+
+  private updatePageScales(): void {
+    for (let i = 0; i < this.pages.length; i++) {
+      const div = this.pages[i]!
+      const size = this.pageSizes[i]
+      if (!size || div.clientWidth <= 0) continue
+      div.style.setProperty?.("--page-scale", String(pageScalePxPerPt(div.clientWidth, size[0])))
+    }
+  }
+
+  private renderTextLayer(div: HTMLDivElement, runs: TextRun[], pageSize: [number, number]): void {
+    const scale = pageScalePxPerPt(div.clientWidth, pageSize[0])
+    div.style.setProperty?.("--page-scale", String(scale))
+    let layer = div.querySelector<HTMLDivElement>(".page-text")
+    if (!layer) {
+      layer = document.createElement("div")
+      layer.className = "page-text"
+      div.append(layer)
+    }
+    const frag = document.createDocumentFragment()
+    const items: { span: HTMLSpanElement; run: TextRun; transform: [number, number, number, number] }[] = []
+    for (const run of runs) {
+      if (!run.text) continue
+      const { leftPct, topPct, lineHeight, transform } = textRunLayout(run, pageSize)
+      const span = document.createElement("span")
+      span.textContent = run.text
+      span.style.left = `${leftPct}%`
+      span.style.top = `${topPct}%`
+      span.style.fontSize = `calc(${run.size} * var(--page-scale, 1) * 1px)`
+      span.style.lineHeight = `${lineHeight}`
+      frag.append(span)
+      items.push({ span, run, transform })
+    }
+    layer.replaceChildren(frag)
+
+    // Batch-read untransformed layout widths, then write full affine CSS transforms.
+    if (div.clientWidth > 0) {
+      const measured = items.map(({ span }) => span.offsetWidth)
+      for (let i = 0; i < items.length; i++) {
+        const { span, run, transform } = items[i]!
+        const m = measured[i]!
+        const target = run.width * scale
+        const sx = m > 0 && target > 0 ? target / m : 1
+        const tf = spanTransform(transform, sx)
+        if (tf) span.style.transform = tf
+      }
+    }
+  }
+
   /** Starts a fresh worker in place of the current one. */
   private start(): void {
     this.worker?.terminate()
@@ -214,6 +366,10 @@ export class Preview {
     this.importWaiting.clear()
     for (const { reject } of this.bibWaiting.values()) reject(new Error("the preview restarted; try again"))
     this.bibWaiting.clear()
+    for (const { resolve } of this.sourceAtWaiting.values()) resolve(undefined)
+    this.sourceAtWaiting.clear()
+    for (const { resolve } of this.previewAtWaiting.values()) resolve([])
+    this.previewAtWaiting.clear()
   }
 
   private post(msg: ToWorker): void {
@@ -266,7 +422,17 @@ export class Preview {
       this.bibWaiting.delete(msg.request)
       if (msg.entries) waiting?.resolve(msg.entries)
       else waiting?.reject(new Error(msg.error ?? "extract failed"))
+    } else if (msg.type === "source-at") {
+      const waiting = this.sourceAtWaiting.get(msg.request)
+      this.sourceAtWaiting.delete(msg.request)
+      if (waiting) waiting.resolve(isFreshCompile(waiting.compileId, this.layoutCompileId) ? msg.location : undefined)
+    } else if (msg.type === "preview-at") {
+      const waiting = this.previewAtWaiting.get(msg.request)
+      this.previewAtWaiting.delete(msg.request)
+      if (waiting) waiting.resolve(isFreshCompile(waiting.compileId, this.layoutCompileId) ? msg.locations : [])
     } else if (msg.type === "layout") {
+      this.layoutCompileId = msg.id
+      this.pageSizes = msg.sizes
       const mapped = msg.problems.map((p) => {
         if (p.path === undefined || p.start === undefined) return p
         const normalized = p.path.replace(/^\/+/, "")
@@ -284,7 +450,7 @@ export class Preview {
         const div = document.createElement("div")
         div.className = "page"
         div.dataset.index = String(this.pages.length)
-        div.setAttribute("role", "img")
+        div.setAttribute("role", "group")
         div.setAttribute("aria-label", `Page ${this.pages.length + 1}`)
         this.pane.append(div)
         this.observer.observe(div)
@@ -295,24 +461,28 @@ export class Preview {
         div.remove()
       }
       msg.sizes.forEach(([w, h], i) => (this.pages[i]!.style.aspectRatio = `${w} / ${h}`))
+      this.updatePageScales()
       for (const i of msg.changed) this.stale.add(i)
       this.compileFailed = !msg.ok
       this.dim()
     } else if (msg.type === "page") {
       this.stale.delete(msg.index)
       const t = performance.now()
-      const { bitmap } = msg
+      const { bitmap, runs, pageSize } = msg
+      this.pageSizes[msg.index] = pageSize
       const pixels = bitmap.width * bitmap.height
       const div = this.pages[msg.index]
       if (div) {
         let canvas = div.querySelector("canvas")
         if (!canvas) {
           canvas = document.createElement("canvas")
-          div.append(canvas)
+          canvas.setAttribute("aria-hidden", "true")
+          div.prepend(canvas)
         }
         canvas.width = bitmap.width
         canvas.height = bitmap.height
         canvas.getContext("bitmaprenderer")!.transferFromImageBitmap(bitmap)
+        this.renderTextLayer(div, runs, pageSize)
       }
       metrics.paint.push({ pixels, domMs: performance.now() - t })
     } else {

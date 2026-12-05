@@ -26,7 +26,7 @@ import init, {
 import wasmUrl from "../wasm-generated/nisaba_compile_wasm_bg.wasm?url"
 import type { BibEntry, ImportPreview } from "../sync/references"
 import { applyFile, fetchOk } from "./apply"
-import type { Compiled, FromWorker, ToWorker } from "./messages"
+import type { Compiled, FromWorker, PreviewLocation, SourceLocation, TextRun, ToWorker } from "./messages"
 import { compileWithDeps, openPackageCache } from "./packages"
 
 interface FontEntry {
@@ -62,6 +62,7 @@ const ready: Promise<JsLiveCompiler> = (async () => {
   return new JsLiveCompiler("main.typ", fonts)
 })()
 let shown: string[] = []
+let shownSizes: [number, number][] = []
 /** The compile whose layout `shown` is. */
 let shownId = 0
 let lastCompileId = 0
@@ -91,12 +92,16 @@ async function drain(): Promise<void> {
       const pdfRequests: Extract<ToWorker, { type: "pdf" }>[] = []
       const importRequests: Extract<ToWorker, { type: "import-refs" }>[] = []
       const bibRequests: Extract<ToWorker, { type: "extract-bib" }>[] = []
+      const sourceAtRequests: Extract<ToWorker, { type: "source-at" }>[] = []
+      const previewAtRequests: Extract<ToWorker, { type: "preview-at" }>[] = []
       for (const msg of batch) {
         if (msg.type === "compile") compile = msg
         else if (msg.type === "render") await render(compiler, shownId, msg.index, msg.scale)
         else if (msg.type === "pdf") pdfRequests.push(msg)
         else if (msg.type === "import-refs") importRequests.push(msg)
         else if (msg.type === "extract-bib") bibRequests.push(msg)
+        else if (msg.type === "source-at") sourceAtRequests.push(msg)
+        else if (msg.type === "preview-at") previewAtRequests.push(msg)
         else if (msg.type === "references") {
           const yml = references_to_hayagriva(msg.entriesJson)
           if (yml.length > 0) compiler.write_text("references.yml", yml)
@@ -107,6 +112,8 @@ async function drain(): Promise<void> {
       for (const req of bibRequests) handleExtractBib(req)
       if (compile) await run(compiler, compile)
       for (const req of pdfRequests) pdf(compiler, req.request, req.compileId)
+      for (const req of sourceAtRequests) handleSourceAt(compiler, req)
+      for (const req of previewAtRequests) handlePreviewAt(compiler, req)
     }
   } catch (error) {
     broken = true
@@ -138,7 +145,9 @@ async function render(compiler: JsLiveCompiler, id: number, index: number, scale
   const height = view.getUint32(4, true)
   const pixels = new Uint8ClampedArray(raw.buffer as ArrayBuffer, raw.byteOffset + 8, width * height * 4)
   const bitmap = await createImageBitmap(new ImageData(pixels, width, height))
-  post({ type: "page", id, index, bitmap }, [bitmap])
+  const runs = JSON.parse(compiler.page_text(index)) as TextRun[]
+  const pageSize: [number, number] = shownSizes[index] ?? [595, 842]
+  post({ type: "page", id, index, bitmap, runs, pageSize }, [bitmap])
 }
 
 let reported = 0
@@ -170,6 +179,34 @@ function handleExtractBib(req: Extract<ToWorker, { type: "extract-bib" }>): void
   }
 }
 
+function handleSourceAt(compiler: JsLiveCompiler, req: Extract<ToWorker, { type: "source-at" }>): void {
+  if (req.compileId !== shownId) {
+    post({ type: "source-at", request: req.request })
+    return
+  }
+  try {
+    const json = compiler.source_at(req.index, req.x, req.y)
+    const location = json ? (JSON.parse(json) as SourceLocation) : undefined
+    post({ type: "source-at", request: req.request, ...(location ? { location } : {}) })
+  } catch {
+    post({ type: "source-at", request: req.request })
+  }
+}
+
+function handlePreviewAt(compiler: JsLiveCompiler, req: Extract<ToWorker, { type: "preview-at" }>): void {
+  if (req.compileId !== shownId) {
+    post({ type: "preview-at", request: req.request, locations: [] })
+    return
+  }
+  try {
+    const json = compiler.preview_at(req.path, req.offset)
+    const locations = JSON.parse(json) as PreviewLocation[]
+    post({ type: "preview-at", request: req.request, locations })
+  } catch {
+    post({ type: "preview-at", request: req.request, locations: [] })
+  }
+}
+
 function pdf(compiler: JsLiveCompiler, request: number, compileId?: number): void {
   if (compileId !== undefined && lastCompileId < compileId) {
     post({ type: "pdf", request, error: "The document is still compiling; try again." })
@@ -196,6 +233,7 @@ async function run(compiler: JsLiveCompiler, msg: Extract<ToWorker, { type: "com
   lastCompileError = result.problems.find((p) => p.severity === "error")?.message ?? ""
   const changed = result.pages.flatMap((fp, i) => (fp === shown[i] ? [] : [i]))
   shown = result.pages
+  shownSizes = result.sizes
   shownId = msg.id
   post({ type: "layout", id: msg.id, ...result, changed })
   const visible = new Set(msg.visible)
