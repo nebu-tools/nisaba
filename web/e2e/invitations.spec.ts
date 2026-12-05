@@ -93,5 +93,29 @@ test.describe("invitations and password-reset links", () => {
     await resetPage.getByLabel("Password").fill(newPassword)
     await resetPage.keyboard.press("Enter")
     await expect(resetPage.getByRole("heading", { name: "Account" })).toBeVisible()
+
+    // 6. Projects screen displays ?oidc_error=invitation_invalid as a visible alert and clears the URL.
+    await resetPage.goto(`${world.base}/?oidc_error=invitation_invalid`)
+    await expect(resetPage.getByRole("alert")).toContainText("That invitation link is no longer valid.")
+    await expect(resetPage).toHaveURL(`${world.base}/`)
+    await checkAxe(resetPage, "projects screen with oidc_error alert")
+
+    // Reloading does not re-show the cleared oidc_error.
+    await resetPage.reload()
+    await expect(resetPage.getByRole("heading", { name: "Projects" })).toBeVisible()
+    await expect(resetPage.getByRole("alert")).toHaveCount(0)
+
+    // 7. Account screen hides the password-change form when has_password is false (OIDC-only account).
+    await resetPage.route("**/api/session", async (route) => {
+      const response = await route.fetch()
+      const data = (await response.json()) as { user?: Record<string, unknown> | null }
+      if (data.user) data.user.has_password = false
+      await route.fulfill({ response, json: data })
+    })
+    await resetPage.goto(`${world.base}/account`)
+    await expect(resetPage.getByRole("heading", { name: "Account" })).toBeVisible()
+    await expect(resetPage.getByLabel("Current password")).toHaveCount(0)
+    await expect(resetPage.getByText(/signs in with single sign-on/i)).toBeVisible()
+    await checkAxe(resetPage, "account screen for OIDC-only user")
   })
 })

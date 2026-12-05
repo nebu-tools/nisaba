@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use common::*;
 use futures_util::StreamExt as _;
 use ring::rand::SystemRandom;
@@ -71,6 +71,7 @@ fn migrates_legacy_not_null_password_hash() {
         email: "oidc@example.org".into(),
         name: "OIDC User".into(),
         is_admin: false,
+        has_password: false,
     };
     store
         .create_oidc_user_and_session(&oidc_user, "https://idp.example.org", "sub-1", "sess-tok")
@@ -614,6 +615,11 @@ struct MockOidcState {
     issuer: String,
     expected_client_id: String,
     expected_client_secret: String,
+    /// Value advertised in `token_endpoint_auth_methods_supported` (`None` omits the field,
+    /// which defaults to `["client_secret_basic"]` per OIDC Discovery §3).
+    auth_methods_supported: Option<Vec<String>>,
+    /// Whether `/token` requires `client_secret_basic` (`true`) or `client_secret_post` (`false`).
+    require_basic_auth: bool,
     key: EcdsaKeyPair,
     wrong_key: EcdsaKeyPair,
     /// Next identity to issue on `/token`.
@@ -646,6 +652,8 @@ impl MockOidc {
             issuer: issuer.clone(),
             expected_client_id: client_id.into(),
             expected_client_secret: client_secret.into(),
+            auth_methods_supported: None,
+            require_basic_auth: true,
             key,
             wrong_key,
             next_sub: "oidc-sub-1".into(),
@@ -708,13 +716,18 @@ impl MockOidc {
 }
 
 async fn mock_discovery(State(state): State<Arc<Mutex<MockOidcState>>>) -> Json<Value> {
-    let issuer = state.lock().unwrap().issuer.clone();
-    Json(json!({
+    let s = state.lock().unwrap();
+    let issuer = s.issuer.clone();
+    let mut doc = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}/authorize"),
         "token_endpoint": format!("{issuer}/token"),
         "jwks_uri": format!("{issuer}/jwks"),
-    }))
+    });
+    if let Some(ref methods) = s.auth_methods_supported {
+        doc["token_endpoint_auth_methods_supported"] = json!(methods);
+    }
+    Json(doc)
 }
 
 async fn mock_jwks(State(state): State<Arc<Mutex<MockOidcState>>>) -> Json<Value> {
@@ -734,17 +747,41 @@ async fn mock_jwks(State(state): State<Arc<Mutex<MockOidcState>>>) -> Json<Value
 
 async fn mock_token(
     State(state): State<Arc<Mutex<MockOidcState>>>,
+    headers: HeaderMap,
     body: String,
 ) -> axum::response::Response {
     let params: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
     let mut s = state.lock().unwrap();
-    if params.get("client_id").map(String::as_str) != Some(s.expected_client_id.as_str())
-        || params.get("client_secret").map(String::as_str)
-            != Some(s.expected_client_secret.as_str())
-    {
-        return (StatusCode::UNAUTHORIZED, "bad client credentials").into_response();
+    if s.require_basic_auth {
+        if params.contains_key("client_secret") {
+            return (StatusCode::BAD_REQUEST, "unexpected client_secret in body").into_response();
+        }
+        let encoded_id: String =
+            url::form_urlencoded::byte_serialize(s.expected_client_id.as_bytes()).collect();
+        let encoded_secret: String =
+            url::form_urlencoded::byte_serialize(s.expected_client_secret.as_bytes()).collect();
+        let expected_hdr = format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!("{encoded_id}:{encoded_secret}").as_bytes())
+        );
+        let got_hdr = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if got_hdr != Some(expected_hdr.as_str()) {
+            return (StatusCode::UNAUTHORIZED, "bad basic auth").into_response();
+        }
+    } else {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return (StatusCode::BAD_REQUEST, "unexpected authorization header").into_response();
+        }
+        if params.get("client_id").map(String::as_str) != Some(s.expected_client_id.as_str())
+            || params.get("client_secret").map(String::as_str)
+                != Some(s.expected_client_secret.as_str())
+        {
+            return (StatusCode::UNAUTHORIZED, "bad client credentials").into_response();
+        }
     }
     let Some(code) = params.get("code") else {
         return (StatusCode::BAD_REQUEST, "missing code").into_response();
@@ -1217,4 +1254,185 @@ async fn logs_hold_no_invitation_reset_or_oidc_secrets() {
     ] {
         assert!(!logs.contains(secret), "log leaked {secret:?}:\n{logs}");
     }
+}
+
+/// Regression tests for callback extra parameters (`iss`, `session_state`, `scope`),
+/// RFC 9207 `iss` mismatch rejection, `client_secret_basic` vs `client_secret_post`,
+/// exact issuer trailing-slash comparison, and `User.has_password` lifecycle.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end OIDC regression suite")]
+async fn oidc_callback_params_auth_methods_issuer_exact_match_and_has_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path());
+    let base = &server.base;
+
+    let (admin, _) = sign_up(base).await;
+
+    // 1. Provider using client_secret_basic with RFC 6749 §2.3.1 special chars in credentials.
+    let idp_basic = MockOidc::start("client:id+1", "sec/ret=val+2").await;
+    let res = admin
+        .put(format!("{base}/api/admin/oidc"))
+        .json(&json!({
+            "issuer": idp_basic.issuer,
+            "client_id": "client:id+1",
+            "client_secret": "sec/ret=val+2",
+            "open_signup": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Callback with extra provider query params (`iss`, `session_state`, `scope`) succeeds when `iss` matches.
+    idp_basic.set_user(
+        "sub-extra-ok",
+        Some("extra@example.org"),
+        Some("Extra User"),
+    );
+    let visitor = no_redirect_client(base);
+    let start_res = visitor
+        .get(format!("{base}/api/oidc/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), 302);
+    let (code, state) = idp_basic.authorize(start_res.headers()["location"].to_str().unwrap());
+    let mut cb_url = url::Url::parse(&format!("{base}/api/oidc/callback")).unwrap();
+    cb_url
+        .query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &state)
+        .append_pair("iss", &idp_basic.issuer)
+        .append_pair("session_state", "sess-abc-123")
+        .append_pair("scope", "openid email profile");
+    let cb = visitor.get(cb_url.as_str()).send().await.unwrap();
+    assert_eq!(cb.status(), 302);
+    assert_eq!(cb.headers()["location"].to_str().unwrap(), "/");
+
+    // Verify User.has_password is false for the OIDC-only user.
+    let sess: Value = visitor
+        .get(format!("{base}/api/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sess["user"]["email"], "extra@example.org");
+    assert_eq!(sess["user"]["has_password"], false);
+    let oidc_user_id = sess["user"]["id"].as_str().unwrap().to_owned();
+
+    // After completing a password-reset link, User.has_password becomes true.
+    let reset_res: Value = admin
+        .post(format!("{base}/api/admin/users/{oidc_user_id}/reset-link"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reset_tok = reset_res["url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let reset_client = browser(base);
+    let done = reset_client
+        .post(format!("{base}/api/password-resets/{reset_tok}"))
+        .json(&json!({"password": "new local passphrase"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), 200);
+    let done_user: Value = done.json().await.unwrap();
+    assert_eq!(done_user["has_password"], true);
+    let sess_after: Value = reset_client
+        .get(format!("{base}/api/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sess_after["user"]["has_password"], true);
+
+    // Callback with mismatched `iss` query param is rejected (RFC 9207).
+    let visitor2 = no_redirect_client(base);
+    let start_res = visitor2
+        .get(format!("{base}/api/oidc/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), 302);
+    let (code, state) = idp_basic.authorize(start_res.headers()["location"].to_str().unwrap());
+    let mut bad_cb_url = url::Url::parse(&format!("{base}/api/oidc/callback")).unwrap();
+    bad_cb_url
+        .query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &state)
+        .append_pair("iss", &format!("{}/", idp_basic.issuer));
+    let cb = visitor2.get(bad_cb_url.as_str()).send().await.unwrap();
+    assert_eq!(cb.status(), 302);
+    assert_eq!(
+        cb.headers()["location"].to_str().unwrap(),
+        "/?oidc_error=auth_failed"
+    );
+
+    // 2. Provider advertising only `client_secret_post` succeeds via form body auth.
+    let idp_post = MockOidc::start("post-client", "post-secret").await;
+    {
+        let mut s = idp_post.state.lock().unwrap();
+        s.auth_methods_supported = Some(vec!["client_secret_post".into()]);
+        s.require_basic_auth = false;
+    }
+    idp_post.set_user("sub-post", Some("post@example.org"), Some("Post User"));
+    assert_eq!(
+        admin
+            .put(format!("{base}/api/admin/oidc"))
+            .json(&json!({
+                "issuer": idp_post.issuer,
+                "client_id": "post-client",
+                "client_secret": "post-secret",
+                "open_signup": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let post_visitor = no_redirect_client(base);
+    let cb = run_oidc_flow(&post_visitor, base, &idp_post, None).await;
+    assert_eq!(cb.status(), 302);
+    assert_eq!(cb.headers()["location"].to_str().unwrap(), "/");
+
+    // 3. Exact issuer check rejects trailing-slash mismatch between configured issuer and discovery.
+    let res = admin
+        .put(format!("{base}/api/admin/oidc"))
+        .json(&json!({
+            "issuer": format!("{}/", idp_post.issuer),
+            "client_id": "post-client",
+            "client_secret": "post-secret",
+            "open_signup": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let saved_cfg: Value = res.json().await.unwrap();
+    assert_eq!(saved_cfg["issuer"], format!("{}/", idp_post.issuer));
+
+    let slash_visitor = no_redirect_client(base);
+    let start_res = slash_visitor
+        .get(format!("{base}/api/oidc/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), 302);
+    assert_eq!(
+        start_res.headers()["location"].to_str().unwrap(),
+        "/?oidc_error=provider_error"
+    );
 }

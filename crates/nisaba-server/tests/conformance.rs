@@ -635,7 +635,7 @@ fn the_validator_refuses_a_wrong_shape() {
     assert!(
         validate(
             &user,
-            &json!({"id": "1", "email": "e", "name": "n", "is_admin": false}),
+            &json!({"id": "1", "email": "e", "name": "n", "is_admin": false, "has_password": true}),
             &doc,
             "u"
         )
@@ -643,7 +643,7 @@ fn the_validator_refuses_a_wrong_shape() {
     );
     for bad in [
         json!({"id": "1", "email": "e", "name": "n"}),
-        json!({"id": 1, "email": "e", "name": "n", "is_admin": false}),
+        json!({"id": 1, "email": "e", "name": "n", "is_admin": false, "has_password": true}),
         json!([]),
     ] {
         assert!(validate(&user, &bad, &doc, "u").is_err(), "{bad}");

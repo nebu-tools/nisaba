@@ -485,6 +485,7 @@ export type OidcCallbackQuery = {
   code?: string | null
   error?: string | null
   error_description?: string | null
+  iss?: string | null
   state?: string | null
 }
 
@@ -679,6 +680,10 @@ export type Standard = "pdf" | "pdf-a-2b"
  */
 export type User = {
   email: string
+  /**
+   * Whether this account has a local password set.
+   */
+  has_password: boolean
   id: string
   /**
    * Server administrators manage accounts. Being one gives no access to

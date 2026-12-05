@@ -132,7 +132,7 @@ impl Store {
     pub fn find_identity(&self, issuer: &str, subject: &str) -> StoreResult<Option<User>> {
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT u.id, u.email, u.name, u.is_admin
+                "SELECT u.id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL
                  FROM identities i
                  JOIN users u ON u.id = i.user_id
                  WHERE i.issuer = ?1 AND i.subject = ?2",

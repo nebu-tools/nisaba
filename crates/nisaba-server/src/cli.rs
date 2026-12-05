@@ -234,6 +234,7 @@ fn setup(args: &[String]) -> Result<(), String> {
         },
         email,
         is_admin: true,
+        has_password: true,
     };
     match store
         .create_owner(&user, &hash, None)

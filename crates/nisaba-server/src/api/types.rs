@@ -62,6 +62,8 @@ pub struct User {
     /// Server administrators manage accounts. Being one gives no access to
     /// projects.
     pub is_admin: bool,
+    /// Whether this account has a local password set.
+    pub has_password: bool,
 }
 
 /// `POST /api/setup`: the first account, which is the administrator.
@@ -459,12 +461,13 @@ pub struct OidcStartQuery {
 
 /// Query of `GET /api/oidc/callback`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct OidcCallbackQuery {
     #[serde(default)]
     pub code: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
+    #[serde(default)]
+    pub iss: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]

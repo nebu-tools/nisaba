@@ -159,6 +159,7 @@ pub async fn start(State(app): State<App>, Query(query): Query<OidcStartQuery>) 
     app.inner.oidc_pending.insert(
         state,
         PendingAuth {
+            issuer: config.issuer,
             nonce,
             code_verifier,
             cookie_bind: cookie_bind.clone(),
@@ -199,6 +200,16 @@ pub async fn callback(
     let Some(config) = app.store_ref().oidc_config()? else {
         return Ok(redirect("/?oidc_error=not_configured", &[clear_bind]));
     };
+    if pending.issuer != config.issuer {
+        tracing::warn!("OIDC issuer changed during pending sign-in");
+        return Ok(redirect("/?oidc_error=invalid_state", &[clear_bind]));
+    }
+    if let Some(ref callback_iss) = query.iss
+        && callback_iss != &pending.issuer
+    {
+        tracing::warn!("OIDC callback issuer mismatch");
+        return Ok(redirect("/?oidc_error=auth_failed", &[clear_bind]));
+    }
     let discovery = match discover(&config.issuer, app.inner.allow_insecure_http).await {
         Ok(d) => d,
         Err(why) => {
@@ -300,6 +311,7 @@ fn sign_in_new_identity(
         email,
         name,
         is_admin: false,
+        has_password: false,
     };
     let session_tok = random_token();
 

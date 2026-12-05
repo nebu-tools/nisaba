@@ -175,6 +175,7 @@ mod tests {
             email: "u@example.org".into(),
             name: "U".into(),
             is_admin: false,
+            has_password: true,
         };
         store.create_account(&user, "x").unwrap().unwrap();
         store.create_session("t", "u").unwrap();

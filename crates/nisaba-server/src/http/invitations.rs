@@ -171,6 +171,7 @@ async fn accept_register(app: &App, token: &str, body: &AcceptInvitation) -> Ans
         email,
         name,
         is_admin: false,
+        has_password: true,
     };
     let session_tok = random_token();
     let (accepted, session_info) = app

@@ -187,6 +187,7 @@ pub fn account(dir: &std::path::Path, email: &str, admin: bool) -> String {
         email: email.to_owned(),
         name: email.split('@').next().unwrap_or(email).to_owned(),
         is_admin: admin,
+        has_password: true,
     };
     store.create_account(&user, &hash).unwrap().unwrap();
     user.id

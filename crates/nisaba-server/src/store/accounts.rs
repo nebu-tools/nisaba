@@ -29,7 +29,7 @@ pub struct SessionInfo {
     pub expires_at: i64,
 }
 
-pub(super) const USER_COLUMNS: &str = "id, email, name, is_admin";
+pub(super) const USER_COLUMNS: &str = "id, email, name, is_admin, password_hash IS NOT NULL";
 
 pub(super) fn user_from_row(r: &Row<'_>) -> rusqlite::Result<User> {
     user(r)
@@ -41,6 +41,7 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
         email: r.get(1)?,
         name: r.get(2)?,
         is_admin: r.get(3)?,
+        has_password: r.get(4)?,
     })
 }
 
@@ -145,7 +146,7 @@ impl Store {
             Ok(c.query_row(
                 &format!("SELECT {USER_COLUMNS}, password_hash FROM users WHERE email = ?1"),
                 [email],
-                |r| Ok((user(r)?, r.get(4)?)),
+                |r| Ok((user(r)?, r.get(5)?)),
             )
             .optional()?)
         })
@@ -317,7 +318,8 @@ impl Store {
         let hash = token_hash(token);
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT u.id, u.email, u.name, u.is_admin, s.created_at, s.expires_at
+                "SELECT u.id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL,
+                        s.created_at, s.expires_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1 AND s.expires_at > ?2",
                 params![hash, now_secs()],
@@ -325,8 +327,8 @@ impl Store {
                     Ok((
                         user(r)?,
                         SessionInfo {
-                            created_at: r.get(4)?,
-                            expires_at: r.get(5)?,
+                            created_at: r.get(5)?,
+                            expires_at: r.get(6)?,
                         },
                     ))
                 },
@@ -392,7 +394,8 @@ impl Store {
         self.write(|c| {
             let found = c
                 .query_row(
-                    "SELECT u.id, u.email, u.name, u.is_admin, s.expires_at, m.role
+                    "SELECT u.id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL,
+                            s.expires_at, m.role
                      FROM sessions s JOIN users u ON u.id = s.user_id
                      LEFT JOIN members m ON m.user_id = u.id AND m.project_id = ?3
                      WHERE s.token_hash = ?1 AND s.expires_at > ?2",
@@ -400,8 +403,8 @@ impl Store {
                     |r| {
                         Ok((
                             user(r)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )
@@ -493,6 +496,7 @@ mod tests {
             email: format!("{id}@example.org"),
             name: id.into(),
             is_admin: admin,
+            has_password: true,
         }
     }
 

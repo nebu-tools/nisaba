@@ -965,7 +965,6 @@
         "type": "object"
       },
       "OidcCallbackQuery": {
-        "additionalProperties": false,
         "description": "Query of `GET /api/oidc/callback`.",
         "properties": {
           "code": {
@@ -983,6 +982,13 @@
             ]
           },
           "error_description": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "iss": {
             "default": null,
             "type": [
               "string",
@@ -1325,6 +1331,10 @@
           "email": {
             "type": "string"
           },
+          "has_password": {
+            "description": "Whether this account has a local password set.",
+            "type": "boolean"
+          },
           "id": {
             "type": "string"
           },
@@ -1340,7 +1350,8 @@
           "id",
           "email",
           "name",
-          "is_admin"
+          "is_admin",
+          "has_password"
         ],
         "type": "object"
       },
@@ -3283,6 +3294,19 @@
             "description": null,
             "in": "query",
             "name": "error_description",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": null,
+            "in": "query",
+            "name": "iss",
             "required": false,
             "schema": {
               "default": null,

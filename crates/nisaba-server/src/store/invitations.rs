@@ -445,12 +445,13 @@ impl Store {
                             email: r.get(4)?,
                             name: r.get(5)?,
                             is_admin: r.get(6)?,
+                            has_password: r.get(7)?,
                         };
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, user))
                     },
                 )
                 .optional()?;
-            let Some((reset_id, expires_at, used_at, user)) = found else {
+            let Some((reset_id, expires_at, used_at, mut user)) = found else {
                 return Ok(Err(ResetRefusal::NotFound));
             };
             if used_at.is_some() {
@@ -470,6 +471,7 @@ impl Store {
                 "UPDATE users SET password_hash = ?2 WHERE id = ?1",
                 params![user.id, new_password_hash],
             )?;
+            user.has_password = true;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&user.id])?;
             let session = insert_session_in_tx(&tx, new_session_token, &user.id, now)?;
             tx.commit()?;
@@ -480,4 +482,4 @@ impl Store {
     }
 }
 
-const USER_COLUMNS_PREFIXED: &str = "id, u.email, u.name, u.is_admin";
+const USER_COLUMNS_PREFIXED: &str = "id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL";

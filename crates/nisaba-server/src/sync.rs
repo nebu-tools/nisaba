@@ -662,6 +662,7 @@ mod tests {
                     email: "u@example.org".into(),
                     name: "U".into(),
                     is_admin: false,
+                    has_password: true,
                 },
                 "x",
             )
@@ -923,6 +924,7 @@ mod tests {
                     email: "u@example.org".into(),
                     name: "U".into(),
                     is_admin: false,
+                    has_password: true,
                 },
                 "x",
             )

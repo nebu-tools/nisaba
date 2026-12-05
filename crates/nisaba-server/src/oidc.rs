@@ -6,7 +6,7 @@
 //!   cookie to prevent login CSRF.
 //! - States are single-use (consumed on first callback lookup).
 //! - ID tokens are verified cryptographically (RS256 or ES256) and checked for
-//!   `iss`, `aud`, `exp`, `iat`, `sub`, and `nonce`.
+//!   `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `sub`, and `nonce`.
 //! - Roles and groups are never read from the identity provider.
 //! - Secrets, authorization codes, ID tokens, and email addresses are never logged.
 
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents, UnparsedPublicKey,
 };
@@ -41,6 +41,7 @@ pub const OIDC_COOKIE_NAME: &str = "nisaba_oidc";
 /// Pending OIDC authorization request kept between `/api/oidc/start` and `/api/oidc/callback`.
 #[derive(Clone)]
 pub struct PendingAuth {
+    pub issuer: String,
     pub nonce: String,
     pub code_verifier: String,
     pub cookie_bind: String,
@@ -108,12 +109,12 @@ pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// Validates and normalizes an OIDC issuer URL.
+/// Validates an OIDC issuer URL without altering its trailing slash.
 ///
 /// Requires `https://`, except `http://` is permitted for loopback hosts or when
-/// `allow_insecure_http` is set. Strips any trailing `/`.
+/// `allow_insecure_http` is set.
 pub fn validate_issuer(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     let url = Url::parse(trimmed).map_err(|_| "enter a valid http or https URL".to_owned())?;
     check_url_scheme(&url, allow_insecure_http)?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -163,6 +164,8 @@ pub struct Discovery {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +213,13 @@ impl Audience {
             Self::Multiple(list) => list.iter().any(|s| s == client_id),
         }
     }
+
+    fn is_multiple(&self) -> bool {
+        match self {
+            Self::Single(_) => false,
+            Self::Multiple(list) => list.len() > 1,
+        }
+    }
 }
 
 /// Verified claims from an OIDC ID token.
@@ -226,7 +236,9 @@ struct RawClaims {
     iss: String,
     sub: String,
     aud: Audience,
+    azp: Option<String>,
     exp: i64,
+    nbf: Option<i64>,
     iat: i64,
     nonce: Option<String>,
     email: Option<String>,
@@ -259,8 +271,10 @@ async fn read_bounded(mut res: reqwest::Response) -> Result<Vec<u8>, String> {
 
 /// Fetches and validates the OIDC discovery document for `issuer`.
 pub async fn discover(issuer: &str, allow_insecure_http: bool) -> Result<Discovery, String> {
-    let base = issuer.trim_end_matches('/');
-    let url = format!("{base}/.well-known/openid-configuration");
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
     let client = http_client()?;
     let res = client
         .get(&url)
@@ -276,7 +290,7 @@ pub async fn discover(issuer: &str, allow_insecure_http: bool) -> Result<Discove
     let bytes = read_bounded(res).await?;
     let doc: Discovery =
         serde_json::from_slice(&bytes).map_err(|_| "invalid OIDC discovery JSON".to_owned())?;
-    if doc.issuer.trim_end_matches('/') != base {
+    if doc.issuer != issuer {
         return Err("OIDC discovery issuer does not match configured issuer".into());
     }
     for ep in [
@@ -314,6 +328,47 @@ pub fn build_authorize_url(
     Ok(url.into())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenEndpointAuth {
+    ClientSecretBasic,
+    ClientSecretPost,
+    None,
+}
+
+fn select_token_auth(
+    supported: Option<&[String]>,
+    has_client_secret: bool,
+) -> Result<TokenEndpointAuth, String> {
+    let supports = |method: &str| match supported {
+        Some(methods) => methods.iter().any(|m| m == method),
+        None => method == "client_secret_basic",
+    };
+    if has_client_secret {
+        if supports("client_secret_basic") {
+            Ok(TokenEndpointAuth::ClientSecretBasic)
+        } else if supports("client_secret_post") {
+            Ok(TokenEndpointAuth::ClientSecretPost)
+        } else {
+            Err("OIDC provider does not support client_secret_basic or client_secret_post".into())
+        }
+    } else if supports("none") {
+        Ok(TokenEndpointAuth::None)
+    } else {
+        Err("OIDC provider does not support public clients without client_secret".into())
+    }
+}
+
+fn form_urlencode_component(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn basic_auth_header(client_id: &str, client_secret: &str) -> String {
+    let encoded_id = form_urlencode_component(client_id);
+    let encoded_secret = form_urlencode_component(client_secret);
+    let credentials = format!("{encoded_id}:{encoded_secret}");
+    format!("Basic {}", BASE64_STANDARD.encode(credentials.as_bytes()))
+}
+
 /// Exchanges an authorization code + PKCE verifier for a verified ID token identity.
 pub async fn exchange_and_verify(
     config: &OidcConfig,
@@ -324,24 +379,41 @@ pub async fn exchange_and_verify(
     expected_nonce: &str,
     now_secs: i64,
 ) -> Result<VerifiedIdentity, String> {
+    let auth_method = select_token_auth(
+        discovery.token_endpoint_auth_methods_supported.as_deref(),
+        !config.client_secret.is_empty(),
+    )?;
     let client = http_client()?;
     let body = {
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         form.append_pair("grant_type", "authorization_code")
             .append_pair("code", code)
             .append_pair("redirect_uri", redirect_uri)
-            .append_pair("client_id", &config.client_id)
-            .append_pair("client_secret", &config.client_secret)
             .append_pair("code_verifier", code_verifier);
+        match auth_method {
+            TokenEndpointAuth::ClientSecretBasic => {}
+            TokenEndpointAuth::ClientSecretPost => {
+                form.append_pair("client_id", &config.client_id)
+                    .append_pair("client_secret", &config.client_secret);
+            }
+            TokenEndpointAuth::None => {
+                form.append_pair("client_id", &config.client_id);
+            }
+        }
         form.finish()
     };
 
-    let res = client
-        .post(&discovery.token_endpoint)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
+    let mut req = client.post(&discovery.token_endpoint).header(
+        reqwest::header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded",
+    );
+    if auth_method == TokenEndpointAuth::ClientSecretBasic {
+        req = req.header(
+            reqwest::header::AUTHORIZATION,
+            basic_auth_header(&config.client_id, &config.client_secret),
+        );
+    }
+    let res = req
         .body(body)
         .send()
         .await
@@ -435,7 +507,7 @@ fn verify_id_token(
     let claims: RawClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| "invalid ID token claims JSON".to_owned())?;
 
-    if claims.iss.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
+    if claims.iss != expected_issuer {
         return Err("ID token issuer mismatch".into());
     }
     if claims.sub.trim().is_empty() {
@@ -444,8 +516,21 @@ fn verify_id_token(
     if !claims.aud.contains(expected_client_id) {
         return Err("ID token audience mismatch".into());
     }
+    if claims.aud.is_multiple() && claims.azp.is_none() {
+        return Err("ID token missing azp for multiple audiences".into());
+    }
+    if let Some(ref azp) = claims.azp
+        && azp != expected_client_id
+    {
+        return Err("ID token authorized party mismatch".into());
+    }
     if claims.exp <= now_secs - CLOCK_SKEW_SECS {
         return Err("ID token is expired".into());
+    }
+    if let Some(nbf) = claims.nbf
+        && now_secs + CLOCK_SKEW_SECS < nbf
+    {
+        return Err("ID token is not yet valid".into());
     }
     if claims.iat > now_secs + MAX_IAT_FUTURE_SECS {
         return Err("ID token iat is in the future".into());
@@ -464,7 +549,7 @@ fn verify_id_token(
         .or_else(|| claims.preferred_username.filter(|s| !s.trim().is_empty()));
 
     Ok(VerifiedIdentity {
-        issuer: expected_issuer.trim_end_matches('/').to_owned(),
+        issuer: expected_issuer.to_owned(),
         subject: claims.sub,
         email: claims.email,
         name,
@@ -592,11 +677,204 @@ mod tests {
     fn issuer_validation_rules() {
         assert_eq!(
             validate_issuer("https://idp.example.org/", false).unwrap(),
+            "https://idp.example.org/"
+        );
+        assert_eq!(
+            validate_issuer("https://idp.example.org", false).unwrap(),
             "https://idp.example.org"
         );
         assert!(validate_issuer("http://127.0.0.1:9999", false).is_ok());
         assert!(validate_issuer("http://idp.example.org", false).is_err());
         assert!(validate_issuer("http://idp.example.org", true).is_ok());
         assert!(validate_issuer("https://idp.example.org?a=1", false).is_err());
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "table of OIDC ID token claim tests")]
+    fn azp_nbf_and_exact_issuer_validation() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let jwk = es256_jwk(&key, "k1");
+        let now = 1_700_000_000i64;
+        let header = serde_json::json!({"alg": "ES256", "kid": "k1"});
+
+        let verify = |claims: serde_json::Value, expected_iss: &str| {
+            let jwt = sign_es256(&key, &header, &claims);
+            verify_id_token(
+                &jwt,
+                std::slice::from_ref(&jwk),
+                expected_iss,
+                "nisaba",
+                "n1",
+                now,
+            )
+        };
+
+        // Multi-audience without azp -> rejected.
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": ["nisaba", "other-client"],
+                    "exp": now + 300,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_err()
+        );
+
+        // Multi-audience with wrong azp -> rejected.
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": ["nisaba", "other-client"],
+                    "azp": "other-client",
+                    "exp": now + 300,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_err()
+        );
+
+        // Multi-audience with matching azp -> succeeds.
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": ["nisaba", "other-client"],
+                    "azp": "nisaba",
+                    "exp": now + 300,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_ok()
+        );
+
+        // Single audience with wrong azp -> rejected.
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": "nisaba",
+                    "azp": "other-client",
+                    "exp": now + 300,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_err()
+        );
+
+        // Future nbf beyond clock skew -> rejected; within clock skew -> succeeds.
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": "nisaba",
+                    "exp": now + 600,
+                    "nbf": now + CLOCK_SKEW_SECS + 1,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": "nisaba",
+                    "exp": now + 600,
+                    "nbf": now + CLOCK_SKEW_SECS,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_ok()
+        );
+
+        // Exact issuer comparison rejects trailing-slash mismatch.
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org/",
+                    "sub": "u1",
+                    "aud": "nisaba",
+                    "exp": now + 300,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org",
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                serde_json::json!({
+                    "iss": "https://idp.example.org",
+                    "sub": "u1",
+                    "aud": "nisaba",
+                    "exp": now + 300,
+                    "iat": now,
+                    "nonce": "n1",
+                }),
+                "https://idp.example.org/",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn token_auth_selection_and_basic_encoding() {
+        assert_eq!(
+            select_token_auth(None, true).unwrap(),
+            TokenEndpointAuth::ClientSecretBasic
+        );
+        let post_only = vec!["client_secret_post".to_owned()];
+        assert_eq!(
+            select_token_auth(Some(&post_only), true).unwrap(),
+            TokenEndpointAuth::ClientSecretPost
+        );
+        let both = vec![
+            "client_secret_post".to_owned(),
+            "client_secret_basic".to_owned(),
+        ];
+        assert_eq!(
+            select_token_auth(Some(&both), true).unwrap(),
+            TokenEndpointAuth::ClientSecretBasic
+        );
+        let jwt_only = vec!["private_key_jwt".to_owned()];
+        assert!(select_token_auth(Some(&jwt_only), true).is_err());
+
+        let none_only = vec!["none".to_owned()];
+        assert_eq!(
+            select_token_auth(Some(&none_only), false).unwrap(),
+            TokenEndpointAuth::None
+        );
+        assert!(select_token_auth(None, false).is_err());
+
+        // RFC 6749 §2.3.1: client_id and client_secret are form-urlencoded before Base64.
+        let header = basic_auth_header("id:a+b", "sec/ret=1");
+        let encoded = header.strip_prefix("Basic ").unwrap();
+        let decoded = String::from_utf8(BASE64_STANDARD.decode(encoded).unwrap()).unwrap();
+        assert_eq!(decoded, "id%3Aa%2Bb:sec%2Fret%3D1");
     }
 }

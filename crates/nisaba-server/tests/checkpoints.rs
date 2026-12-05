@@ -384,6 +384,7 @@ async fn automatic_checkpoint_after_activity_interval() {
         email: "u1@example.org".into(),
         name: "User".into(),
         is_admin: false,
+        has_password: true,
     };
     store.create_account(&user, "hash").unwrap().unwrap();
     let init = project::add_files(

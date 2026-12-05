@@ -3,6 +3,7 @@ import { Show, type JSX } from "solid-js"
 import { call } from "./api"
 import { LIMITS } from "./api.gen"
 import { Frame } from "./Frame"
+import { consumeOidcError } from "./oidc"
 import { refreshSession } from "./session"
 import { Field, Submit, createForm } from "./ui"
 
@@ -56,24 +57,8 @@ export function Setup(props: { codeNeeded: boolean }): JSX.Element {
   )
 }
 
-const OIDC_ERRORS: Record<string, string> = {
-  invitation_required: "An invitation link is required to create an account on this server.",
-  email_taken: "An account with that email already exists. Sign in with your password instead.",
-  invitation_invalid: "That invitation link is no longer valid.",
-  invalid_state: "Your sign-in session expired or did not match. Please try again.",
-  not_configured: "Single sign-on is not configured on this server.",
-  provider_error: "Could not reach the single sign-on provider. Please try again.",
-  auth_failed: "Single sign-on did not complete. Please try again.",
-}
-
-function oidcErrorMessage(): string | undefined {
-  const code = new URLSearchParams(location.search).get("oidc_error")
-  if (!code) return undefined
-  return OIDC_ERRORS[code] ?? "Single sign-on failed. Please try again."
-}
-
 export function SignIn(props: { oidcEnabled?: boolean }): JSX.Element {
-  const oidcError = oidcErrorMessage()
+  const oidcError = consumeOidcError()
   const form = createForm({
     fields: ["email", "password"],
     fieldOf: { wrong_credentials: "password" },

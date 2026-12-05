@@ -124,6 +124,7 @@ pub async fn setup(State(app): State<App>, Json(body): Json<SetupRequest>) -> An
         email,
         name,
         is_admin: true,
+        has_password: true,
     };
     match store.create_owner(&user, &hash, Some(body.setup_code.as_deref()))? {
         Setup::Created => {
@@ -277,6 +278,7 @@ pub async fn create_user(
         email,
         name,
         is_admin: body.is_admin,
+        has_password: true,
     };
     if app.store_ref().create_account(&user, &hash)?.is_err() {
         let mut fail = Fail::new(ErrorCode::EmailTaken, "another account has this email");
