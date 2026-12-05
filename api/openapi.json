@@ -194,6 +194,189 @@
         ],
         "type": "object"
       },
+      "Checkpoint": {
+        "description": "One saved point in a project's history.",
+        "properties": {
+          "author_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CheckpointKind"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "author_id",
+          "author_name",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CheckpointDetail": {
+        "description": "`GET /api/projects/{project}/checkpoints/{checkpoint}`: a project's files at\na checkpoint and how they differ from the current state.",
+        "properties": {
+          "checkpoint": {
+            "$ref": "#/components/schemas/Checkpoint"
+          },
+          "diffs": {
+            "description": "Per-file diff between the checkpoint and the current state, sorted by path.",
+            "items": {
+              "$ref": "#/components/schemas/CheckpointFileDiff"
+            },
+            "type": "array"
+          },
+          "files": {
+            "description": "Files present at the checkpoint, sorted by path.",
+            "items": {
+              "$ref": "#/components/schemas/FileEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checkpoint",
+          "files",
+          "diffs"
+        ],
+        "type": "object"
+      },
+      "CheckpointFileDiff": {
+        "description": "Comparison of one file between a checkpoint and the current project state.",
+        "properties": {
+          "checkpoint_hash": {
+            "description": "Asset SHA-256 at the checkpoint, for binary assets present in the checkpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkpoint_text": {
+            "description": "Text at the checkpoint, for text files present in the checkpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_hash": {
+            "description": "Asset SHA-256 in the current document, for binary assets present now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_text": {
+            "description": "Text in the current document, for text files present now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckpointFileStatus"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "type": "object"
+      },
+      "CheckpointFileStatus": {
+        "description": "How a file at a checkpoint compares to the current project state.",
+        "oneOf": [
+          {
+            "const": "unchanged",
+            "description": "Identical in the checkpoint and the current document.",
+            "type": "string"
+          },
+          {
+            "const": "modified",
+            "description": "Present in both, with different text or asset hash.",
+            "type": "string"
+          },
+          {
+            "const": "removed",
+            "description": "Present in the checkpoint, removed in the current document.",
+            "type": "string"
+          },
+          {
+            "const": "added",
+            "description": "Added after the checkpoint (present only in the current document).",
+            "type": "string"
+          }
+        ]
+      },
+      "CheckpointKind": {
+        "description": "How a checkpoint was created.",
+        "enum": [
+          "manual",
+          "auto",
+          "restore",
+          "import"
+        ],
+        "type": "string"
+      },
+      "CheckpointRestoreResult": {
+        "description": "`POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.",
+        "properties": {
+          "restored": {
+            "$ref": "#/components/schemas/Checkpoint",
+            "description": "The checkpoint that was restored."
+          },
+          "safety_checkpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checkpoint"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The automatic safety checkpoint saved before restoring, if the document\ndiffered from the latest checkpoint."
+          },
+          "safety_checkpoint_id": {
+            "default": null,
+            "description": "ID of the automatic safety checkpoint saved before restoring, or `null`\nwhen the document already matched the latest checkpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "restored",
+          "safety_checkpoint_id"
+        ],
+        "type": "object"
+      },
       "Credentials": {
         "additionalProperties": false,
         "description": "`POST /api/login`.",
@@ -461,6 +644,20 @@
         "required": [
           "email",
           "password"
+        ],
+        "type": "object"
+      },
+      "NewCheckpoint": {
+        "additionalProperties": false,
+        "description": "`POST /api/projects/{project}/checkpoints`.",
+        "properties": {
+          "name": {
+            "description": "A name for the checkpoint, 1 to 200 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -2807,6 +3004,475 @@
         "x-nisaba-auth": "member"
       }
     },
+    "/api/projects/{project}/checkpoints": {
+      "get": {
+        "operationId": "checkpoints_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Checkpoint"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Saved checkpoints of the project, newest first.",
+        "x-nisaba-auth": "member"
+      },
+      "post": {
+        "operationId": "checkpoint_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "name": "Before chapter rewrite"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewCheckpoint"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Saves a named manual checkpoint at the project's current version.",
+        "x-nisaba-auth": "editor"
+      }
+    },
+    "/api/projects/{project}/checkpoints/{checkpoint}": {
+      "get": {
+        "operationId": "checkpoint_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "checkpoint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckpointDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The project's files at a checkpoint and how each file differs from the current state.",
+        "x-nisaba-auth": "member"
+      }
+    },
+    "/api/projects/{project}/checkpoints/{checkpoint}/restore": {
+      "post": {
+        "operationId": "checkpoint_restore",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "checkpoint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckpointRestoreResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "project_full"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-nisaba-error-codes": [
+              "try_again"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Saves a safety checkpoint of the current state and restores the project to the chosen checkpoint as one live update without rewinding history.",
+        "x-nisaba-auth": "editor"
+      }
+    },
     "/api/projects/{project}/export.pdf": {
       "get": {
         "operationId": "export",
@@ -4125,6 +4791,7 @@
   ],
   "x-nisaba-limits": {
     "assetBytes": 33554432,
+    "checkpointNameMaxChars": 200,
     "documentBytes": 33554432,
     "emailMaxBytes": 254,
     "importBytes": 67108864,

@@ -23,6 +23,7 @@
 
 mod accounts;
 mod assets;
+mod checkpoints;
 mod log;
 mod projects;
 
@@ -77,6 +78,16 @@ CREATE TABLE IF NOT EXISTS doc_snapshots (
   project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   bytes BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS checkpoints (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT,
+  frontiers BLOB NOT NULL,
+  author_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('manual','auto','restore','import'))
+);
+CREATE INDEX IF NOT EXISTS checkpoints_project ON checkpoints(project_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS assets (
   hash TEXT PRIMARY KEY,
   size INTEGER NOT NULL

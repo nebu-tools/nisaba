@@ -73,6 +73,22 @@ impl Store {
         Ok(hash)
     }
 
+    /// Whether `project` holds an asset with `hash` and its file exists on disk.
+    pub fn has_project_asset(&self, project: &str, hash: &str) -> StoreResult<bool> {
+        if !is_hash(hash) {
+            return Ok(false);
+        }
+        let held = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM project_assets WHERE project_id = ?1 AND hash = ?2",
+                params![project, hash],
+                |_| Ok(()),
+            )
+            .optional()?)
+        })?;
+        Ok(held.is_some() && self.asset_path(hash).is_file())
+    }
+
     /// The bytes of an asset, if `project` holds it. A project holds an
     /// asset only when the bytes were uploaded to that project, so knowing a
     /// hash from elsewhere gives no access to it.

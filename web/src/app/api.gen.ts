@@ -109,6 +109,91 @@ export type CachedPackage = {
 }
 
 /**
+ * One saved point in a project's history.
+ */
+export type Checkpoint = {
+  author_id: string | null
+  author_name: string | null
+  /**
+   * Seconds since 1970.
+   */
+  created_at: number
+  id: string
+  kind: CheckpointKind
+  name: string | null
+}
+
+/**
+ * `GET /api/projects/{project}/checkpoints/{checkpoint}`: a project's files at
+ * a checkpoint and how they differ from the current state.
+ */
+export type CheckpointDetail = {
+  checkpoint: Checkpoint
+  /**
+   * Per-file diff between the checkpoint and the current state, sorted by path.
+   */
+  diffs: Array<CheckpointFileDiff>
+  /**
+   * Files present at the checkpoint, sorted by path.
+   */
+  files: Array<FileEntry>
+}
+
+/**
+ * Comparison of one file between a checkpoint and the current project state.
+ */
+export type CheckpointFileDiff = {
+  /**
+   * Asset SHA-256 at the checkpoint, for binary assets present in the checkpoint.
+   */
+  checkpoint_hash?: string | null
+  /**
+   * Text at the checkpoint, for text files present in the checkpoint.
+   */
+  checkpoint_text?: string | null
+  /**
+   * Asset SHA-256 in the current document, for binary assets present now.
+   */
+  current_hash?: string | null
+  /**
+   * Text in the current document, for text files present now.
+   */
+  current_text?: string | null
+  path: string
+  status: CheckpointFileStatus
+}
+
+/**
+ * How a file at a checkpoint compares to the current project state.
+ */
+export type CheckpointFileStatus = "unchanged" | "modified" | "removed" | "added"
+
+/**
+ * How a checkpoint was created.
+ */
+export type CheckpointKind = "manual" | "auto" | "restore" | "import"
+
+/**
+ * `POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.
+ */
+export type CheckpointRestoreResult = {
+  /**
+   * The checkpoint that was restored.
+   */
+  restored: Checkpoint
+  /**
+   * The automatic safety checkpoint saved before restoring, if the document
+   * differed from the latest checkpoint.
+   */
+  safety_checkpoint?: Checkpoint | null
+  /**
+   * ID of the automatic safety checkpoint saved before restoring, or `null`
+   * when the document already matched the latest checkpoint.
+   */
+  safety_checkpoint_id: string | null
+}
+
+/**
  * `POST /api/login`.
  */
 export type Credentials = {
@@ -238,6 +323,16 @@ export type NewAccount = {
    * At least 8 characters. The person changes it after signing in.
    */
   password: string
+}
+
+/**
+ * `POST /api/projects/{project}/checkpoints`.
+ */
+export type NewCheckpoint = {
+  /**
+   * A name for the checkpoint, 1 to 200 characters.
+   */
+  name: string
 }
 
 /**
@@ -660,6 +755,7 @@ export type CloseCode = (typeof Close)[keyof typeof Close]
 /** Fixed limits of the server. */
 export const LIMITS = {
   assetBytes: 33554432,
+  checkpointNameMaxChars: 200,
   documentBytes: 33554432,
   emailMaxBytes: 254,
   importBytes: 67108864,
@@ -931,6 +1027,54 @@ export interface Routes {
     errors: "invalid_request" | "not_signed_in" | "not_found" | "range_not_satisfiable" | "internal"
   }
   /**
+   * Saved checkpoints of the project, newest first.
+   */
+  checkpoints_list: {
+    method: "GET"
+    path: "/api/projects/{project}/checkpoints"
+    auth: "member"
+    query: never
+    body: never
+    reply: { 200: Array<Checkpoint> }
+    errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
+  }
+  /**
+   * Saves a named manual checkpoint at the project's current version.
+   */
+  checkpoint_create: {
+    method: "POST"
+    path: "/api/projects/{project}/checkpoints"
+    auth: "editor"
+    query: never
+    body: NewCheckpoint
+    reply: { 201: Checkpoint }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal" | "storage_full"
+  }
+  /**
+   * The project's files at a checkpoint and how each file differs from the current state.
+   */
+  checkpoint_get: {
+    method: "GET"
+    path: "/api/projects/{project}/checkpoints/{checkpoint}"
+    auth: "member"
+    query: never
+    body: never
+    reply: { 200: CheckpointDetail }
+    errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
+  }
+  /**
+   * Saves a safety checkpoint of the current state and restores the project to the chosen checkpoint as one live update without rewinding history.
+   */
+  checkpoint_restore: {
+    method: "POST"
+    path: "/api/projects/{project}/checkpoints/{checkpoint}/restore"
+    auth: "editor"
+    query: never
+    body: never
+    reply: { 200: CheckpointRestoreResult }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_full" | "internal" | "try_again" | "storage_full"
+  }
+  /**
    * Typesets the project as the server holds it now and answers the PDF.
    */
   export: {
@@ -1099,6 +1243,10 @@ export const ROUTES = {
   project_update: { method: "PATCH", path: "/api/projects/{project}" },
   asset_upload: { method: "POST", path: "/api/projects/{project}/assets" },
   asset_get: { method: "GET", path: "/api/projects/{project}/assets/{hash}" },
+  checkpoints_list: { method: "GET", path: "/api/projects/{project}/checkpoints" },
+  checkpoint_create: { method: "POST", path: "/api/projects/{project}/checkpoints" },
+  checkpoint_get: { method: "GET", path: "/api/projects/{project}/checkpoints/{checkpoint}" },
+  checkpoint_restore: { method: "POST", path: "/api/projects/{project}/checkpoints/{checkpoint}/restore" },
   export: { method: "GET", path: "/api/projects/{project}/export.pdf" },
   files: { method: "GET", path: "/api/projects/{project}/files" },
   members_list: { method: "GET", path: "/api/projects/{project}/members" },

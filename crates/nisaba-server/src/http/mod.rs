@@ -15,6 +15,7 @@
 //! sync endpoint writes to.
 
 mod account;
+mod checkpoints;
 mod files;
 mod projects;
 mod socket;
@@ -410,6 +411,10 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("member_update", patch(projects::set_role)),
         ("member_remove", delete(projects::remove_member)),
         ("files", get(files::files)),
+        ("checkpoints_list", get(checkpoints::list)),
+        ("checkpoint_create", post(checkpoints::create)),
+        ("checkpoint_get", get(checkpoints::get)),
+        ("checkpoint_restore", post(checkpoints::restore)),
         ("asset_upload", post(files::upload)),
         ("asset_get", get(files::asset)),
         ("export", get(files::export)),

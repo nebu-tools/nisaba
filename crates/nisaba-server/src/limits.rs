@@ -29,6 +29,10 @@ pub const PASSWORD_MAX: usize = 1024;
 pub const NAME_MAX: usize = 100;
 /// The longest project name, in characters.
 pub const PROJECT_NAME_MAX: usize = 200;
+/// The longest checkpoint name, in characters.
+pub const CHECKPOINT_NAME_MAX: usize = 200;
+/// How long editing activity runs before an automatic checkpoint is created.
+pub const AUTO_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// The longest email, in bytes.
 pub const EMAIL_MAX: usize = 254;
 /// The longest file path in a project, in bytes.

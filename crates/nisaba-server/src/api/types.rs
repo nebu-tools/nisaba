@@ -323,6 +323,118 @@ pub struct AssetQuery {
     pub path: String,
 }
 
+/// How a checkpoint was created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    Manual,
+    Auto,
+    Restore,
+    Import,
+}
+
+impl CheckpointKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Restore => "restore",
+            Self::Import => "import",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "manual" => Some(Self::Manual),
+            "auto" => Some(Self::Auto),
+            "restore" => Some(Self::Restore),
+            "import" => Some(Self::Import),
+            _ => None,
+        }
+    }
+}
+
+/// One saved point in a project's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Checkpoint {
+    pub id: String,
+    pub name: Option<String>,
+    pub kind: CheckpointKind,
+    pub author_id: Option<String>,
+    pub author_name: Option<String>,
+    /// Seconds since 1970.
+    pub created_at: i64,
+}
+
+/// `POST /api/projects/{project}/checkpoints`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewCheckpoint {
+    /// A name for the checkpoint, 1 to 200 characters.
+    pub name: String,
+}
+
+/// How a file at a checkpoint compares to the current project state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointFileStatus {
+    /// Identical in the checkpoint and the current document.
+    Unchanged,
+    /// Present in both, with different text or asset hash.
+    Modified,
+    /// Present in the checkpoint, removed in the current document.
+    Removed,
+    /// Added after the checkpoint (present only in the current document).
+    Added,
+}
+
+/// Comparison of one file between a checkpoint and the current project state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointFileDiff {
+    pub path: String,
+    pub status: CheckpointFileStatus,
+    /// Text at the checkpoint, for text files present in the checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checkpoint_text: Option<String>,
+    /// Text in the current document, for text files present now.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub current_text: Option<String>,
+    /// Asset SHA-256 at the checkpoint, for binary assets present in the checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checkpoint_hash: Option<String>,
+    /// Asset SHA-256 in the current document, for binary assets present now.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub current_hash: Option<String>,
+}
+
+/// `GET /api/projects/{project}/checkpoints/{checkpoint}`: a project's files at
+/// a checkpoint and how they differ from the current state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointDetail {
+    pub checkpoint: Checkpoint,
+    /// Files present at the checkpoint, sorted by path.
+    pub files: Vec<FileEntry>,
+    /// Per-file diff between the checkpoint and the current state, sorted by path.
+    pub diffs: Vec<CheckpointFileDiff>,
+}
+
+/// `POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointRestoreResult {
+    /// The checkpoint that was restored.
+    pub restored: Checkpoint,
+    /// The automatic safety checkpoint saved before restoring, if the document
+    /// differed from the latest checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub safety_checkpoint: Option<Checkpoint>,
+    /// ID of the automatic safety checkpoint saved before restoring, or `null`
+    /// when the document already matched the latest checkpoint.
+    #[serde(default)]
+    pub safety_checkpoint_id: Option<String>,
+}
+
 /// The query of `GET /api/projects/{project}/export.pdf`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
