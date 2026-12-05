@@ -6,15 +6,19 @@
 //! Random ids mean two people who create a file at once get two entries,
 //! never one entry that silently drops the other's text.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use loro::{
-    ExportMode, LoroDoc, LoroMap, LoroText, LoroValue, TextDelta, ValueOrContainer, VersionVector,
+    ExportMode, Frontiers, LoroDoc, LoroMap, LoroText, LoroValue, TextDelta, UpdateOptions,
+    ValueOrContainer, VersionVector,
 };
 
-use crate::api::{FileEntry, View};
+use crate::api::{CheckpointFileDiff, CheckpointFileStatus, FileEntry, View};
 use crate::limits::PATH_MAX;
 
 pub const FILES: &str = "files";
 pub const REFERENCES: &str = "references";
+pub const SETTINGS: &str = "settings";
 
 /// Reads the project's `references` map and renders it as Hayagriva YAML
 /// (`references.yml`) using `pinakes`. Returns `None` when the map has no
@@ -292,6 +296,296 @@ pub fn files_in_view_projected(
 #[must_use]
 pub fn text_in_view(text: &LoroText, view: View) -> String {
     project_text_in_view(text, view).text
+}
+
+/// Forks `current` at `frontiers_bytes` and computes both the files at that
+/// checkpoint and a per-file diff against `current`.
+pub fn diff_checkpoint(
+    current: &LoroDoc,
+    frontiers_bytes: &[u8],
+) -> Result<(Vec<FileEntry>, Vec<CheckpointFileDiff>), String> {
+    let frontiers = Frontiers::decode(frontiers_bytes).map_err(|e| e.to_string())?;
+    let forked = current.fork_at(&frontiers).map_err(|e| e.to_string())?;
+    nisaba_sync::configure_text_styles(&forked);
+    let cp_files = files(&forked);
+    let cur_files = files(current);
+
+    let mut cp_by_path: BTreeMap<String, &FileEntry> = BTreeMap::new();
+    for f in &cp_files {
+        cp_by_path.insert(f.path.clone(), f);
+    }
+    let mut cur_by_path: BTreeMap<String, &FileEntry> = BTreeMap::new();
+    for f in &cur_files {
+        cur_by_path.insert(f.path.clone(), f);
+    }
+
+    let paths: BTreeSet<String> = cp_by_path
+        .keys()
+        .chain(cur_by_path.keys())
+        .cloned()
+        .collect();
+
+    let mut diffs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let cp = cp_by_path.get(&path).copied();
+        let cur = cur_by_path.get(&path).copied();
+        let status = match (cp, cur) {
+            (Some(a), Some(b)) => {
+                if a.text == b.text && a.hash == b.hash {
+                    CheckpointFileStatus::Unchanged
+                } else {
+                    CheckpointFileStatus::Modified
+                }
+            }
+            (Some(_), None) => CheckpointFileStatus::Removed,
+            (None, Some(_)) => CheckpointFileStatus::Added,
+            (None, None) => continue,
+        };
+        diffs.push(CheckpointFileDiff {
+            path,
+            status,
+            checkpoint_text: cp.and_then(|f| f.text.clone()),
+            current_text: cur.and_then(|f| f.text.clone()),
+            checkpoint_hash: cp.and_then(|f| f.hash.clone()),
+            current_hash: cur.and_then(|f| f.hash.clone()),
+        });
+    }
+
+    Ok((cp_files, diffs))
+}
+
+/// Why building a restore update failed.
+#[derive(Debug)]
+pub enum RestoreError {
+    MissingAsset(String),
+    Internal(String),
+}
+
+struct TargetFile {
+    path: String,
+    text: Option<String>,
+    marks: Vec<(std::ops::Range<usize>, String, LoroValue)>,
+    hash: Option<String>,
+}
+
+fn extract_marks(text: &LoroText) -> Vec<(std::ops::Range<usize>, String, LoroValue)> {
+    let mut marks = Vec::new();
+    let mut pos = 0usize;
+    for delta in text.to_delta() {
+        if let TextDelta::Insert { insert, attributes } = delta {
+            let len = insert.chars().count();
+            if len > 0
+                && let Some(attrs) = attributes
+            {
+                for key in [INSERTED, DELETED] {
+                    if let Some(val) = attrs.get(key)
+                        && !matches!(val, LoroValue::Null)
+                    {
+                        marks.push((pos..pos + len, key.to_owned(), val.clone()));
+                    }
+                }
+            }
+            pos += len;
+        }
+    }
+    marks
+}
+
+fn sync_text_marks(
+    cur: &LoroText,
+    target_marks: &[(std::ops::Range<usize>, String, LoroValue)],
+) -> Result<(), String> {
+    let len = cur.len_unicode();
+    if len > 0 {
+        let existing = extract_marks(cur);
+        if !existing.is_empty() {
+            cur.unmark(0..len, INSERTED).map_err(|e| e.to_string())?;
+            cur.unmark(0..len, DELETED).map_err(|e| e.to_string())?;
+        }
+    }
+    for (range, key, val) in target_marks {
+        if range.start < range.end && range.end <= len {
+            cur.mark(range.clone(), key, val.clone())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_target_files(target: &LoroDoc) -> HashMap<String, TargetFile> {
+    let mut target_files: HashMap<String, TargetFile> = HashMap::new();
+    target.get_map(FILES).for_each(|id, value| {
+        let ValueOrContainer::Container(loro::Container::Map(entry)) = value else {
+            return;
+        };
+        let Some(ValueOrContainer::Value(LoroValue::String(path))) = entry.get("path") else {
+            return;
+        };
+        let (text, marks) = match entry.get("text") {
+            Some(ValueOrContainer::Container(loro::Container::Text(t))) => {
+                (Some(t.to_string()), extract_marks(&t))
+            }
+            _ => (None, Vec::new()),
+        };
+        let hash = match entry.get("hash") {
+            Some(ValueOrContainer::Value(LoroValue::String(h))) => Some(h.to_string()),
+            _ => None,
+        };
+        target_files.insert(
+            id.to_owned(),
+            TargetFile {
+                path: path.to_string(),
+                text,
+                marks,
+                hash,
+            },
+        );
+    });
+    target_files
+}
+
+/// Builds ONE Loro update that transforms the document in `snapshot` into the
+/// state at `frontiers_bytes` without rewinding history.
+pub fn build_restore_update(
+    snapshot: &[u8],
+    frontiers_bytes: &[u8],
+    asset_exists: impl Fn(&str) -> Result<bool, String>,
+) -> Result<Vec<u8>, RestoreError> {
+    let doc = LoroDoc::new();
+    nisaba_sync::configure_text_styles(&doc);
+    doc.import(snapshot)
+        .map_err(|e| RestoreError::Internal(e.to_string()))?;
+    doc.set_peer_id(rand::random::<u64>() | 1)
+        .map_err(|e| RestoreError::Internal(e.to_string()))?;
+
+    let frontiers =
+        Frontiers::decode(frontiers_bytes).map_err(|e| RestoreError::Internal(e.to_string()))?;
+    let target = doc
+        .fork_at(&frontiers)
+        .map_err(|e| RestoreError::Internal(e.to_string()))?;
+    nisaba_sync::configure_text_styles(&target);
+
+    // Collect target files and verify referenced assets exist in project_assets.
+    let target_files = collect_target_files(&target);
+
+    for tf in target_files.values() {
+        if let Some(ref hash) = tf.hash {
+            let exists = asset_exists(hash).map_err(RestoreError::Internal)?;
+            if !exists {
+                return Err(RestoreError::MissingAsset(hash.clone()));
+            }
+        }
+    }
+
+    let before: VersionVector = doc.oplog_vv();
+
+    // Reconcile `files` map.
+    let files_map = doc.get_map(FILES);
+    let mut current_ids = Vec::new();
+    files_map.for_each(|id, _| current_ids.push(id.to_owned()));
+    for id in current_ids {
+        if !target_files.contains_key(&id) {
+            files_map
+                .delete(&id)
+                .map_err(|e| RestoreError::Internal(e.to_string()))?;
+        }
+    }
+
+    for (id, tf) in target_files {
+        let existing_entry = match files_map.get(&id) {
+            Some(ValueOrContainer::Container(loro::Container::Map(m))) => Some(m),
+            _ => None,
+        };
+        let entry = match existing_entry {
+            Some(m) => m,
+            None => files_map
+                .insert_container(&id, LoroMap::new())
+                .map_err(|e| RestoreError::Internal(e.to_string()))?,
+        };
+        let cur_path = match entry.get("path") {
+            Some(ValueOrContainer::Value(LoroValue::String(p))) => Some(p.to_string()),
+            _ => None,
+        };
+        if cur_path.as_deref() != Some(tf.path.as_str()) {
+            entry
+                .insert("path", tf.path.as_str())
+                .map_err(|e| RestoreError::Internal(e.to_string()))?;
+        }
+        if let Some(target_text) = tf.text {
+            if entry.get("hash").is_some() {
+                entry
+                    .delete("hash")
+                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
+            }
+            let text_container = match entry.get("text") {
+                Some(ValueOrContainer::Container(loro::Container::Text(t))) => t,
+                _ => entry
+                    .insert_container("text", LoroText::new())
+                    .map_err(|e| RestoreError::Internal(e.to_string()))?,
+            };
+            if text_container.to_string() != target_text {
+                text_container
+                    .update(&target_text, UpdateOptions::default())
+                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
+            }
+            sync_text_marks(&text_container, &tf.marks).map_err(RestoreError::Internal)?;
+        } else if let Some(target_hash) = tf.hash {
+            if entry.get("text").is_some() {
+                entry
+                    .delete("text")
+                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
+            }
+            let cur_hash = match entry.get("hash") {
+                Some(ValueOrContainer::Value(LoroValue::String(h))) => Some(h.to_string()),
+                _ => None,
+            };
+            if cur_hash.as_deref() != Some(target_hash.as_str()) {
+                entry
+                    .insert("hash", target_hash.as_str())
+                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
+            }
+        }
+    }
+
+    // Reconcile `references` map (flat key -> LoroValue).
+    reconcile_flat_map(&doc.get_map(REFERENCES), &target.get_map(REFERENCES))
+        .map_err(RestoreError::Internal)?;
+    // Reconcile `settings` map (flat key -> LoroValue).
+    reconcile_flat_map(&doc.get_map(SETTINGS), &target.get_map(SETTINGS))
+        .map_err(RestoreError::Internal)?;
+
+    doc.commit();
+    if doc.oplog_vv() == before {
+        return Ok(Vec::new());
+    }
+    doc.export(ExportMode::updates(&before))
+        .map_err(|e| RestoreError::Internal(e.to_string()))
+}
+
+fn reconcile_flat_map(current: &LoroMap, target: &LoroMap) -> Result<(), String> {
+    let mut target_entries: HashMap<String, LoroValue> = HashMap::new();
+    target.for_each(|k, v| {
+        if let ValueOrContainer::Value(val) = v {
+            target_entries.insert(k.to_owned(), val);
+        }
+    });
+    let mut current_entries: HashMap<String, LoroValue> = HashMap::new();
+    current.for_each(|k, v| {
+        if let ValueOrContainer::Value(val) = v {
+            current_entries.insert(k.to_owned(), val);
+        }
+    });
+    for key in current_entries.keys() {
+        if !target_entries.contains_key(key) {
+            current.delete(key).map_err(|e| e.to_string())?;
+        }
+    }
+    for (key, val) in target_entries {
+        if current_entries.get(&key) != Some(&val) {
+            current.insert(&key, val).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Checks a file path of a project: relative, with `/` between its parts,

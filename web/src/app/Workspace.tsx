@@ -50,6 +50,7 @@ import { ApiFailure, call, localDate } from "./api"
 import type { Project, Role, User, View } from "./api.gen"
 import { keyLabel, matches, type Command } from "./commands"
 import { FileTree } from "./FileTree"
+import { HistoryPanel } from "./HistoryPanel"
 import { Members, roleLabel } from "./Members"
 import { Palette, ShortcutSheet, type PaletteEntry } from "./Palette"
 import { NameDialog } from "./Projects"
@@ -62,7 +63,7 @@ import { OutlinePanel, SearchPanel } from "./SidePanels"
 import { shownTheme, toggleTheme } from "./theme"
 import { Confirm, Icon, Menu, download } from "./ui"
 
-type Side = "files" | "outline" | "search" | "references" | "review"
+type Side = "files" | "outline" | "search" | "references" | "review" | "history"
 type Pane = "side" | "source" | "preview"
 type Open = "palette" | "files" | "shortcuts" | "members" | "rename" | "delete" | "leave"
 
@@ -129,6 +130,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
   let treeActions: { newFile: () => void; upload: () => void; focus: () => void } | undefined
   let searchActions: { focus: (query?: string) => void } | undefined
   let refActions: { focus: () => void; openImport: () => void } | undefined
+  let historyActions: { focus: () => void; refresh: () => void } | undefined
   /** When the connection was last live, or the page opened. */
   let since = Date.now()
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
@@ -447,6 +449,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "search", title: "Search in the project", group: "Go to", keys: "Mod+Shift+F", run: () => showSide("search", () => searchActions?.focus(editorSelection())) },
     { id: "references", title: "Show references", group: "Go to", keys: "Mod+Shift+B", run: () => showSide("references", () => refActions?.focus()) },
     { id: "review", title: "Show review (suggestions and comments)", group: "Go to", keys: "Mod+Shift+R", run: () => showSide("review") },
+    { id: "history", title: "History (checkpoints and versions)", group: "Go to", keys: "Mod+Shift+H", run: () => showSide("history", () => historyActions?.focus()) },
     { id: "editor", title: "Go to the editor", group: "Go to", keys: "Alt+Shift+E", run: focusEditor },
     { id: "next-problem", title: "Go to the next problem", group: "Go to", keys: "F8", run: () => stepProblem(1) },
     { id: "previous-problem", title: "Go to the previous problem", group: "Go to", keys: "Shift+F8", run: () => stepProblem(-1) },
@@ -662,7 +665,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
       download: { label: "Download my copy of this file", run: downloadCopy },
     })[action]
 
-  const railButton = (which: Side, label: string, icon: "files" | "outline" | "search" | "references" | "review", keys: string, badge?: () => number): JSX.Element => {
+  const railButton = (which: Side, label: string, icon: Side, keys: string, badge?: () => number): JSX.Element => {
     const count = (): number => badge?.() ?? 0
     return (
       <button
@@ -795,6 +798,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
         {railButton("search", "Search in project", "search", "Mod+Shift+F")}
         {railButton("references", "References", "references", "Mod+Shift+B")}
         {railButton("review", "Review", "review", "Mod+Shift+R", openReviewCount)}
+        {railButton("history", "History", "history", "Mod+Shift+H")}
         <button type="button" class="rail-button narrow-only" aria-pressed={pane() === "source"} aria-label="Source" title="Source" onClick={() => setPane("source")}>
           <Icon name="source" />
         </button>
@@ -893,6 +897,16 @@ export function Workspace(props: { project: string; user: User; file: string | u
                 onReject={onRejectSuggestion}
                 onAcceptAll={onAcceptAll}
                 onRejectAll={onRejectAll}
+              />
+            </Match>
+            <Match when={side() === "history"}>
+              <HistoryPanel
+                project={props.project}
+                canManage={canManage()}
+                online={online()}
+                onSaved={(cp) => say(`Saved checkpoint “${cp.name ?? "Checkpoint"}”.`)}
+                onRestored={(res) => say(`Restored “${res.restored.name ?? "checkpoint"}”. Undo in the editor takes it back.`)}
+                actions={(a) => (historyActions = a)}
               />
             </Match>
           </Switch>

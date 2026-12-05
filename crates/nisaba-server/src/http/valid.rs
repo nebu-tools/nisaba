@@ -1,7 +1,9 @@
 //! Checks of the fields people type. Each refusal names its field.
 
 use super::Fail;
-use crate::limits::{EMAIL_MAX, NAME_MAX, PASSWORD_MAX, PASSWORD_MIN, PROJECT_NAME_MAX};
+use crate::limits::{
+    CHECKPOINT_NAME_MAX, EMAIL_MAX, NAME_MAX, PASSWORD_MAX, PASSWORD_MIN, PROJECT_NAME_MAX,
+};
 
 /// An email, trimmed and in lower case.
 pub fn email(field: &str, email: &str) -> Result<String, Fail> {
@@ -43,6 +45,10 @@ pub fn name(field: &str, name: &str, fallback: Option<&str>) -> Result<String, F
 
 pub fn project_name(name: &str) -> Result<String, Fail> {
     text("name", name, PROJECT_NAME_MAX, None)
+}
+
+pub fn checkpoint_name(name: &str) -> Result<String, Fail> {
+    text("name", name, CHECKPOINT_NAME_MAX, None)
 }
 
 fn text(field: &str, value: &str, max: usize, fallback: Option<&str>) -> Result<String, Fail> {

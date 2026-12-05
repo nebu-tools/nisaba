@@ -246,6 +246,7 @@ pub fn description() -> Value {
             "passwordMaxBytes": limits::PASSWORD_MAX,
             "nameMaxChars": limits::NAME_MAX,
             "projectNameMaxChars": limits::PROJECT_NAME_MAX,
+            "checkpointNameMaxChars": limits::CHECKPOINT_NAME_MAX,
             "emailMaxBytes": limits::EMAIL_MAX,
             "pathMaxBytes": limits::PATH_MAX,
             "sessionSeconds": secs(limits::SESSION_TTL),

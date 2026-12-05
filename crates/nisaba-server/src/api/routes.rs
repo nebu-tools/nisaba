@@ -10,9 +10,9 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 
 use super::types::{
     AccountChange, AdminFonts, AdminPackages, ApiError, AssetAdded, AssetQuery, CachedPackage,
-    Credentials, ErrorCode, ExportQuery, FileEntry, Health, Member, NewAccount, NewMember,
-    NewProject, PackageAddRequest, PasswordChange, Project, ProjectChange, RoleChange, Session,
-    SetupRequest, User,
+    Checkpoint, CheckpointDetail, CheckpointRestoreResult, Credentials, ErrorCode, ExportQuery,
+    FileEntry, Health, Member, NewAccount, NewCheckpoint, NewMember, NewProject, PackageAddRequest,
+    PasswordChange, Project, ProjectChange, RoleChange, Session, SetupRequest, User,
 };
 
 /// Who may call a route.
@@ -552,6 +552,63 @@ pub const ROUTES: &[Route] = &[
         ok: (200, Reply::List(ty!(FileEntry))),
         also: &[],
         errors: &[],
+        example: None,
+    },
+    Route {
+        id: "checkpoints_list",
+        method: "GET",
+        path: "/api/projects/{project}/checkpoints",
+        summary: "Saved checkpoints of the project, newest first.",
+        auth: M,
+        query: None,
+        body: Body::None,
+        ok: (200, Reply::List(ty!(Checkpoint))),
+        also: &[],
+        errors: &[],
+        example: None,
+    },
+    Route {
+        id: "checkpoint_create",
+        method: "POST",
+        path: "/api/projects/{project}/checkpoints",
+        summary: "Saves a named manual checkpoint at the project's current version.",
+        auth: Editor,
+        query: None,
+        body: Body::Json {
+            ty: ty!(NewCheckpoint),
+            max: MAX_BODY,
+        },
+        ok: (201, Reply::Json(ty!(Checkpoint))),
+        also: &[],
+        errors: &[E::InvalidField, E::StorageFull],
+        example: Some(r#"{"name":"Before chapter rewrite"}"#),
+    },
+    Route {
+        id: "checkpoint_get",
+        method: "GET",
+        path: "/api/projects/{project}/checkpoints/{checkpoint}",
+        summary: "The project's files at a checkpoint and how each file differs from the current \
+                  state.",
+        auth: M,
+        query: None,
+        body: Body::None,
+        ok: (200, Reply::Json(ty!(CheckpointDetail))),
+        also: &[],
+        errors: &[],
+        example: None,
+    },
+    Route {
+        id: "checkpoint_restore",
+        method: "POST",
+        path: "/api/projects/{project}/checkpoints/{checkpoint}/restore",
+        summary: "Saves a safety checkpoint of the current state and restores the project to the \
+                  chosen checkpoint as one live update without rewinding history.",
+        auth: Editor,
+        query: None,
+        body: Body::None,
+        ok: (200, Reply::Json(ty!(CheckpointRestoreResult))),
+        also: &[],
+        errors: &[E::ProjectFull, E::TryAgain, E::StorageFull],
         example: None,
     },
     Route {

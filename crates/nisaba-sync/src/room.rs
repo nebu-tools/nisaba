@@ -146,6 +146,8 @@ pub struct Room<S> {
     quota: Arc<Mutex<Quota>>,
     state: Mutex<State>,
     next_peer: AtomicU64,
+    /// Counts updates actually imported into the document since the room opened.
+    edits: AtomicU64,
     /// Set by [`Room::close`]: the room takes no update and no session.
     closed: AtomicBool,
     /// The log is long enough to compact. Changed under the write lock.
@@ -194,6 +196,7 @@ impl<S: RoomStore> Room<S> {
                 sessions: HashMap::new(),
             }),
             next_peer: AtomicU64::new(1),
+            edits: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             due: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
@@ -250,8 +253,11 @@ impl<S: RoomStore> Room<S> {
         Ok((peer, rx))
     }
 
-    pub fn leave(&self, peer: Peer) {
-        self.lock().sessions.remove(&peer);
+    /// Removes `peer` from the room and returns how many peers remain.
+    pub fn leave(&self, peer: Peer) -> usize {
+        let mut st = self.lock();
+        st.sessions.remove(&peer);
+        st.sessions.len()
     }
 
     /// Handles one frame from a joined client. Replies go to its queue.
@@ -314,6 +320,18 @@ impl<S: RoomStore> Room<S> {
 
     pub fn snapshot(&self) -> SyncResult<Vec<u8>> {
         Ok(self.lock().doc.export(ExportMode::Snapshot)?)
+    }
+
+    /// The document's current Loro frontiers, encoded as bytes.
+    #[must_use]
+    pub fn frontiers(&self) -> Vec<u8> {
+        self.lock().doc.oplog_frontiers().encode()
+    }
+
+    /// Number of updates imported into this room's document since it opened.
+    #[must_use]
+    pub fn edits(&self) -> u64 {
+        self.edits.load(Ordering::Acquire)
     }
 
     /// How many bytes the project may still grow by: neither stored nor
@@ -464,6 +482,7 @@ impl<S: RoomStore> Room<S> {
         let version = {
             let mut st = self.lock();
             st.doc.import(update)?;
+            self.edits.fetch_add(1, Ordering::AcqRel);
             fan_out(&mut st, &Arc::new(Frame::Update(update.to_vec())), from);
             st.doc.oplog_vv().encode()
         };

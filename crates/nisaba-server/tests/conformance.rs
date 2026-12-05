@@ -163,6 +163,7 @@ struct Fixture {
     keeper: reqwest::Client,
     keeper_id: String,
     project: String,
+    checkpoint: String,
     hash: String,
     font: String,
 }
@@ -170,6 +171,10 @@ struct Fixture {
 const ADMIN: &str = "curator@example.org";
 const ADMIN_PASSWORD: &str = "barnacle tide";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds the shared conformance fixture"
+)]
 async fn fixture(op: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (url, registry) = registry().await;
@@ -186,6 +191,7 @@ async fn fixture(op: &str) -> Fixture {
             keeper_id: String::new(),
             admin,
             project: String::new(),
+            checkpoint: String::new(),
             hash: String::new(),
             font: String::new(),
         };
@@ -221,6 +227,16 @@ async fn fixture(op: &str) -> Fixture {
     }
     let project = project_of(&admin, &base, "= Rock pools").await;
     let hash = upload_dot(&admin, &base, &project).await;
+    let cp: Value = admin
+        .post(format!("{base}/api/projects/{project}/checkpoints"))
+        .json(&json!({"name": "Fixture checkpoint"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let checkpoint = cp["id"].as_str().unwrap().to_owned();
     let res = admin
         .post(format!("{base}/api/projects/{project}/members"))
         .json(&json!({"email": "keeper@example.org", "role": "viewer"}))
@@ -256,6 +272,7 @@ async fn fixture(op: &str) -> Fixture {
         keeper,
         keeper_id: ids["keeper@example.org"].clone(),
         project,
+        checkpoint,
         hash,
         font,
     }
@@ -272,6 +289,14 @@ fn fill(path: &str, f: &Fixture, missing: bool) -> String {
             "00000000000000000000000000000000"
         } else {
             &f.project
+        },
+    )
+    .replace(
+        "{checkpoint}",
+        if missing {
+            "00000000000000000000000000000000"
+        } else {
+            &f.checkpoint
         },
     )
     .replace("{user}", if missing { nobody } else { &f.keeper_id })

@@ -25,6 +25,7 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use crate::access::{End as Ended, Grant};
+use crate::api::CheckpointKind;
 use crate::store::Store;
 
 /// A client that sends nothing for this long is gone. Clients send a
@@ -53,11 +54,22 @@ pub type ProjectRoom = Room<Store>;
 
 type Slot = Arc<OnceCell<Arc<ProjectRoom>>>;
 
+/// Editing activity for automatic checkpoints on one open project.
+#[derive(Default)]
+struct Activity {
+    /// `room.edits()` when the room opened or was last checkpointed.
+    checkpointed_edits: u64,
+    /// When the first uncheckpointed edit was observed.
+    first_edit: Option<Instant>,
+}
+
 /// The open rooms, one per project.
 #[derive(Clone)]
 pub struct Rooms {
     store: Arc<Store>,
     open: Arc<Mutex<HashMap<String, Slot>>>,
+    activity: Arc<Mutex<HashMap<String, Activity>>>,
+    auto_checkpoint_interval: Duration,
     /// Bytes that unfinished multi-part frames may hold across all sockets.
     transfers: Arc<Semaphore>,
     /// Set when the server stops; sockets close with 1012.
@@ -67,9 +79,24 @@ pub struct Rooms {
 impl Rooms {
     #[must_use]
     pub fn new(store: Store, transfer_bytes: usize) -> Self {
+        Self::with_auto_checkpoint_interval(
+            store,
+            transfer_bytes,
+            crate::limits::AUTO_CHECKPOINT_INTERVAL,
+        )
+    }
+
+    #[must_use]
+    pub fn with_auto_checkpoint_interval(
+        store: Store,
+        transfer_bytes: usize,
+        auto_checkpoint_interval: Duration,
+    ) -> Self {
         Self {
             store: Arc::new(store),
             open: Arc::default(),
+            activity: Arc::default(),
+            auto_checkpoint_interval,
             transfers: Arc::new(Semaphore::new(transfer_bytes.min(Semaphore::MAX_PERMITS))),
             stopping: Arc::new(watch::channel(false).0),
         }
@@ -111,6 +138,7 @@ impl Rooms {
     /// Closes and forgets the room of a deleted project. Waits for the
     /// update it is writing.
     pub async fn evict(&self, project: &str) {
+        self.activity_lock().remove(project);
         let slot = self.lock().remove(project);
         if let Some(room) = slot.as_ref().and_then(|s| s.get()) {
             room.close().await;
@@ -124,11 +152,117 @@ impl Rooms {
     pub fn sweep(&self) -> usize {
         let mut open = self.lock();
         let before = open.len();
-        open.retain(|_, slot| match slot.get() {
-            Some(room) => Arc::strong_count(room) > 1 || room.is_compacting(),
-            None => Arc::strong_count(slot) > 1,
+        let mut removed = Vec::new();
+        open.retain(|project, slot| {
+            let keep = match slot.get() {
+                Some(room) => Arc::strong_count(room) > 1 || room.is_compacting(),
+                None => Arc::strong_count(slot) > 1,
+            };
+            if !keep {
+                removed.push(project.clone());
+            }
+            keep
         });
-        before - open.len()
+        drop(open);
+        if !removed.is_empty() {
+            let mut activity = self.activity_lock();
+            for project in removed {
+                activity.remove(&project);
+            }
+        }
+        before - self.len()
+    }
+
+    /// Records that an update was accepted in `project`, starting the
+    /// automatic-checkpoint timer if one is not already running.
+    pub fn note_edit(&self, project: &str, edits: u64) {
+        let mut map = self.activity_lock();
+        let entry = map.entry(project.to_owned()).or_default();
+        if edits > entry.checkpointed_edits && entry.first_edit.is_none() {
+            entry.first_edit = Some(Instant::now());
+        }
+    }
+
+    /// Records that `project` has been checkpointed at `edits`, resetting its
+    /// automatic-checkpoint timer.
+    pub fn note_checkpointed(&self, project: &str, edits: u64) {
+        let mut map = self.activity_lock();
+        let entry = map.entry(project.to_owned()).or_default();
+        if edits >= entry.checkpointed_edits {
+            entry.checkpointed_edits = edits;
+            entry.first_edit = None;
+        }
+    }
+
+    /// Saves an automatic checkpoint for `project` when uncheckpointed edits
+    /// occurred in `room` (for example, when the last client leaves).
+    pub async fn checkpoint_if_dirty(&self, project: &str, room: &ProjectRoom) {
+        let edits = room.edits();
+        let dirty = {
+            let mut map = self.activity_lock();
+            let entry = map.entry(project.to_owned()).or_default();
+            if edits > entry.checkpointed_edits {
+                entry.checkpointed_edits = edits;
+                entry.first_edit = None;
+                true
+            } else {
+                false
+            }
+        };
+        if !dirty {
+            return;
+        }
+        let frontiers = room.frontiers();
+        let store = Arc::clone(&self.store);
+        let project_id = project.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            store.create_checkpoint_if_changed(
+                &project_id,
+                None,
+                &frontiers,
+                None,
+                CheckpointKind::Auto,
+            )
+        })
+        .await
+        {
+            Ok(Ok(Some(_))) => {
+                tracing::debug!(project, "saved automatic checkpoint");
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(project, error = %e, "failed to save automatic checkpoint");
+            }
+            Err(e) => {
+                tracing::warn!(project, error = %e, "automatic checkpoint task failed");
+            }
+        }
+    }
+
+    /// Saves automatic checkpoints for any open project whose editing activity
+    /// has reached `auto_checkpoint_interval`.
+    pub async fn checkpoint_due(&self) {
+        let candidates: Vec<(String, Arc<ProjectRoom>)> = {
+            let open = self.lock();
+            let activity = self.activity_lock();
+            open.iter()
+                .filter_map(|(project, slot)| {
+                    let room = slot.get()?;
+                    let act = activity.get(project)?;
+                    let since = act.first_edit?;
+                    if since.elapsed() >= self.auto_checkpoint_interval
+                        && room.edits() > act.checkpointed_edits
+                    {
+                        Some((project.clone(), Arc::clone(room)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for (project, room) in candidates {
+            self.checkpoint_if_dirty(&project, &room).await;
+        }
     }
 
     /// How many rooms are open.
@@ -142,13 +276,14 @@ impl Rooms {
         self.len() == 0
     }
 
-    /// Sweeps every `every`.
+    /// Sweeps idle rooms and writes due automatic checkpoints every `every`.
     pub fn spawn_sweeper(&self, every: Duration) {
         let rooms = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
             loop {
                 tick.tick().await;
+                rooms.checkpoint_due().await;
                 let _closed = rooms.sweep();
             }
         });
@@ -182,6 +317,12 @@ impl Rooms {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
         self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn activity_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Activity>> {
+        self.activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -357,8 +498,13 @@ pub async fn run(mut socket: impl Socket, rooms: Rooms, project: String, grant: 
                     Err(e) => break End::Refused(e),
                 };
                 let held = transfer.take().map(|t| t.held);
+                let is_update = matches!(frame, Frame::Update(_));
                 match room.receive(peer, frame, held).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if is_update {
+                            rooms.note_edit(&project, room.edits());
+                        }
+                    }
                     Err(SyncError::Ended | SyncError::Forbidden) if grant.ended().is_some() => {
                         break End::Ended(grant.ended().unwrap_or(crate::access::End {
                             code: close::SIGNED_OUT,
@@ -376,7 +522,10 @@ pub async fn run(mut socket: impl Socket, rooms: Rooms, project: String, grant: 
             }
         }
     };
-    room.leave(peer);
+    let remaining = room.leave(peer);
+    if remaining == 0 {
+        rooms.checkpoint_if_dirty(&project, &room).await;
+    }
     // Whatever was on its way in, and the grant, are given back before the
     // close, which may wait on the client.
     drop((transfer, parts, ending, grant));
