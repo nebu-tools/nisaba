@@ -174,7 +174,7 @@ impl Grants {
                 if state.ended.is_some() {
                     return false;
                 }
-                if state.role.writes() && !role.writes() {
+                if role.sync_rank() < state.role.sync_rank() {
                     state.ended = Some(End {
                         code: close::FORBIDDEN,
                         reason: "your role in this project changed; you may no longer edit it",
@@ -249,9 +249,10 @@ impl Grant {
     #[must_use]
     pub fn access(&self) -> nisaba_sync::Access {
         let state = self.state.clone();
+        let user_id = self.user.id.clone();
         Arc::new(move || {
             let state = state.borrow();
-            state.end().is_none().then(|| state.role.sync())
+            state.end().is_none().then(|| state.role.sync(&user_id))
         })
     }
 

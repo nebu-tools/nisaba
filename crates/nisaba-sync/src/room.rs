@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use loro::{ExportMode, LoroDoc, VersionVector};
 use tokio::sync::mpsc;
 
+use crate::commenter::{check_commenter_update, configure_text_styles};
 use crate::error::SyncError;
 use crate::protocol::{Frame, PROTOCOL_VERSION};
 use crate::store::{LogSize, RoomStore};
@@ -41,12 +42,12 @@ use crate::store::{LogSize, RoomStore};
 type SyncResult<T> = Result<T, SyncError>;
 
 /// A member's role, as far as the room cares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
     Editor,
-    /// May only add comments and suggestions. Until the server checks that an
-    /// update holds nothing else, the room refuses a commenter's updates.
-    Commenter,
+    /// May only suggest changes (`ins`/`del` marks) and manage comments under
+    /// `threads`, authenticated as the given account ID.
+    Commenter(String),
     Viewer,
 }
 
@@ -58,7 +59,7 @@ pub type Access = Arc<dyn Fn() -> Option<Role> + Send + Sync>;
 /// An [`Access`] that never ends, for updates the server makes itself.
 #[must_use]
 pub fn always(role: Role) -> Access {
-    Arc::new(move || Some(role))
+    Arc::new(move || Some(role.clone()))
 }
 
 /// A session in a room. Its numbers are never reused.
@@ -158,6 +159,7 @@ impl<S: RoomStore> Room<S> {
     pub async fn open(project: &str, store: Arc<S>, limits: Limits) -> SyncResult<Self> {
         let stored = blocking(&store, project, S::load).await?;
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         if let Some(snapshot) = &stored.snapshot {
             doc.import(snapshot)?;
         }
@@ -392,17 +394,24 @@ impl<S: RoomStore> Room<S> {
     ) -> SyncResult<Vec<u8>> {
         // When the store refuses an append that the role still allows, the
         // project itself is gone.
-        let refusal = |access: &Access| match access() {
+        let refusal = |access: &Access, commenter_uid: Option<&str>| match access() {
             None => SyncError::Ended,
             Some(Role::Editor) => SyncError::Closed,
+            Some(Role::Commenter(ref u)) if commenter_uid == Some(u.as_str()) => SyncError::Closed,
             Some(_) => SyncError::Forbidden,
         };
-        if access() != Some(Role::Editor) {
-            return Err(refusal(access));
-        }
+        let initial_role = access();
+        let commenter_uid = match &initial_role {
+            None => return Err(SyncError::Ended),
+            Some(Role::Viewer) => return Err(SyncError::Forbidden),
+            Some(Role::Editor) => None,
+            Some(Role::Commenter(uid)) => Some(uid.clone()),
+        };
         let meta = LoroDoc::decode_import_blob_meta(update, true)?;
         // A throwaway import proves the bytes decode before they reach the log.
-        LoroDoc::new().import(update)?;
+        let probe = LoroDoc::new();
+        configure_text_styles(&probe);
+        probe.import(update)?;
 
         let mut log = self.write.lock().await;
         if self.closed.load(Ordering::Acquire) {
@@ -410,6 +419,10 @@ impl<S: RoomStore> Room<S> {
         }
         if self.lock().doc.oplog_vv().includes_vv(&meta.partial_end_vv) {
             return Ok(self.lock().doc.oplog_vv().encode());
+        }
+        if let Some(ref uid) = commenter_uid {
+            let st = self.lock();
+            check_commenter_update(&st.doc, update, uid)?;
         }
         // The update holds exactly its own length while it is written, so
         // no Begin can take that space in the meantime.
@@ -425,14 +438,19 @@ impl<S: RoomStore> Room<S> {
         }
         let bytes = update.to_vec();
         let admit = Arc::clone(access);
+        let admit_uid = commenter_uid.clone();
         // The store asks `admit` inside its own lock, in the step that
         // appends, so access cannot end between the check and the write.
         if !blocking(&self.store, &self.project, move |s, p| {
-            s.append(p, &bytes, &|| admit() == Some(Role::Editor))
+            s.append(p, &bytes, &|| match (&admit_uid, admit()) {
+                (_, Some(Role::Editor)) => true,
+                (Some(uid), Some(Role::Commenter(ref cur))) => cur == uid,
+                _ => false,
+            })
         })
         .await?
         {
-            return Err(refusal(access));
+            return Err(refusal(access, commenter_uid.as_deref()));
         }
         log.size.entries += 1;
         log.size.bytes += update.len();
@@ -614,6 +632,7 @@ mod tests {
         welcome(&mut rx_b);
 
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         let update = edit(&doc, "hello");
         room.receive(a, Frame::Update(update.clone()), None)
             .await
@@ -651,6 +670,7 @@ mod tests {
     async fn a_new_client_catches_up_and_reopening_restores_the_text() {
         let store = Arc::new(MemoryStore::default());
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         {
             let room = room(&store, Limits::default()).await;
             room.apply_edit(&edit(&doc, "one ")).await.unwrap();
@@ -669,6 +689,7 @@ mod tests {
         let store = Arc::new(MemoryStore::default());
         let room = room(&store, Limits::default()).await;
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         room.apply_edit(&edit(&doc, "x")).await.unwrap();
         let (_p, mut rx) = room
             .join(hello(&doc.oplog_vv().encode()), editor())
@@ -684,6 +705,7 @@ mod tests {
             ..Limits::default()
         };
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         {
             let room = room(&store, limits.clone()).await;
             for word in ["a", "b", "c", "d"] {
@@ -707,6 +729,7 @@ mod tests {
             ..Limits::default()
         };
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         // Text that does not compress, so snapshots stay as large as the edits.
         let mut seed = 1u32;
         let mut page = || -> String {
@@ -742,7 +765,7 @@ mod tests {
     async fn viewers_and_commenters_may_not_write() {
         let store = Arc::new(MemoryStore::default());
         let room = room(&store, Limits::default()).await;
-        for role in [Role::Viewer, Role::Commenter] {
+        for role in [Role::Viewer, Role::Commenter("c1".into())] {
             let (p, _rx) = room.join(hello(&[]), always(role)).unwrap();
             let err = room
                 .receive(p, Frame::Update(edit(&LoroDoc::new(), "x")), None)
@@ -791,6 +814,7 @@ mod tests {
         let room = room(&store, limits).await;
         let (_slow, mut rx) = room.join(hello(&[]), editor()).unwrap();
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         for word in ["a", "b", "c"] {
             room.apply_edit(&edit(&doc, word)).await.unwrap();
         }
@@ -961,7 +985,7 @@ mod tests {
             let role = Arc::new(Mutex::new(Some(Role::Editor)));
             let access: Access = {
                 let role = Arc::clone(&role);
-                Arc::new(move || *role.lock().unwrap())
+                Arc::new(move || role.lock().unwrap().clone())
             };
             let (a, mut rx_a) = room.join(hello(&[]), access).unwrap();
             let (_b, mut rx_b) = room.join(hello(&[]), editor()).unwrap();
@@ -1005,11 +1029,12 @@ mod tests {
         let role = Arc::new(Mutex::new(Some(Role::Viewer)));
         let access: Access = {
             let role = Arc::clone(&role);
-            Arc::new(move || *role.lock().unwrap())
+            Arc::new(move || role.lock().unwrap().clone())
         };
         let (a, mut rx) = room.join(hello(&[]), access).unwrap();
         welcome(&mut rx);
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         let first = edit(&doc, "one");
         let err = room
             .receive(a, Frame::Update(first.clone()), None)
@@ -1019,7 +1044,7 @@ mod tests {
         *role.lock().unwrap() = Some(Role::Editor);
         room.receive(a, Frame::Update(first), None).await.unwrap();
         assert!(matches!(*rx.try_recv().unwrap(), Frame::Ack(_)));
-        *role.lock().unwrap() = Some(Role::Commenter);
+        *role.lock().unwrap() = Some(Role::Commenter("c1".into()));
         let err = room
             .receive(a, Frame::Update(edit(&doc, "two")), None)
             .await
@@ -1085,6 +1110,7 @@ mod tests {
         let (a, mut rx) = room.join(hello(&[]), editor()).unwrap();
         welcome(&mut rx);
         let doc = LoroDoc::new();
+        configure_text_styles(&doc);
         for word in ["a", "b"] {
             room.receive(a, Frame::Update(edit(&doc, word)), None)
                 .await

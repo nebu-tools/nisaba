@@ -6,11 +6,13 @@
 //! update durable. The transport (a WebSocket in `nisaba-server`) decodes
 //! frames, passes them to the room and writes the room's replies back.
 
+mod commenter;
 mod error;
 mod protocol;
 mod room;
 mod store;
 
+pub use commenter::{DELETED, INSERTED, check_commenter_update, configure_text_styles};
 pub use error::{FrameError, SyncError};
 pub use protocol::{
     Assembler, FRAMES, FieldKind, Frame, FrameType, HEARTBEAT_SECONDS, HELLO_SECONDS, IDLE_SECONDS,
