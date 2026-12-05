@@ -501,9 +501,9 @@ describe("what reaches the screen", () => {
       missing_packages: [],
     })
     expect(feed.accepts(layout(1))).toBe(false)
-    expect(feed.accepts({ type: "page", id: 1, index: 0, bitmap })).toBe(false)
+    expect(feed.accepts({ type: "page", id: 1, index: 0, bitmap, runs: [], pageSize: [595, 842] })).toBe(false)
     expect(feed.accepts(layout(2))).toBe(true)
-    expect(feed.accepts({ type: "page", id: 2, index: 0, bitmap })).toBe(true)
+    expect(feed.accepts({ type: "page", id: 2, index: 0, bitmap, runs: [], pageSize: [595, 842] })).toBe(true)
     expect(feed.accepts({ type: "failed", message: "x" })).toBe(true)
   })
 })

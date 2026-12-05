@@ -1434,6 +1434,8 @@ a.row-main:hover .row-title {
 }
 
 .page {
+  position: relative;
+  overflow: hidden;
   margin: 0 auto 16px;
   max-width: 100%;
   background: #fff;
@@ -1444,6 +1446,67 @@ a.row-main:hover .row-title {
   display: block;
   width: 100%;
   height: auto;
+}
+
+.page-text {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+  line-height: 1;
+}
+
+.page-text span {
+  position: absolute;
+  white-space: pre;
+  color: transparent;
+  transform-origin: 0 0;
+  font-family: var(--display);
+}
+
+.page-text span::selection {
+  background: rgb(39 69 143 / 28%);
+  color: transparent;
+}
+
+.preview-jump-marker {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  border: 2px solid var(--accent);
+  pointer-events: none;
+  z-index: 2;
+  animation: preview-jump-pulse 2.2s ease-out forwards;
+}
+
+@keyframes preview-jump-pulse {
+  0% {
+    transform: scale(1.6);
+    opacity: 1;
+  }
+  20% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  75% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-jump-marker {
+    animation: none;
+  }
 }
 
 .dimmed .page {

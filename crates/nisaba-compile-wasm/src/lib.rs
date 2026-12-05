@@ -89,6 +89,35 @@ impl JsLiveCompiler {
         };
         self.inner.pdf(kind).map_err(|e| JsError::new(&e))
     }
+
+    /// Returns the text runs on page `index` of the last good layout as JSON `Vec<TextRun>`.
+    pub fn page_text(&self, index: usize) -> Result<String, JsError> {
+        serde_json::to_string(&self.inner.page_text(index))
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Maps `(x, y)` in Typst points on page `index` to JSON `{"path": ..., "offset": ...}`
+    /// (UTF-16 offset), or `None` when nothing in the project matches.
+    pub fn source_at(&self, index: usize, x: f32, y: f32) -> Result<Option<String>, JsError> {
+        self.inner
+            .source_at(index, x, y)
+            .map(|(path, offset)| {
+                serde_json::to_string(&serde_json::json!({ "path": path, "offset": offset }))
+                    .map_err(|e| JsError::new(&e.to_string()))
+            })
+            .transpose()
+    }
+
+    /// Maps a UTF-16 offset in `path` to JSON `[{"page": ..., "x": ..., "y": ...}]`.
+    pub fn preview_at(&self, path: &str, offset: usize) -> Result<String, JsError> {
+        let locations: Vec<serde_json::Value> = self
+            .inner
+            .preview_at(path, offset)
+            .into_iter()
+            .map(|(page, x, y)| serde_json::json!({ "page": page, "x": x, "y": y }))
+            .collect();
+        serde_json::to_string(&locations).map_err(|e| JsError::new(&e.to_string()))
+    }
 }
 
 /// Builds `references.yml` (Hayagriva YAML) from `entries_json`, a JSON array

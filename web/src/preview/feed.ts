@@ -152,7 +152,16 @@ export class Feed {
    * layout or page of an older one, as from a worker that was replaced or a
    * compile the watchdog gave up on, must not reach the screen. */
   accepts(msg: FromWorker): boolean {
-    if (msg.type === "loading" || msg.type === "pdf" || msg.type === "fetched" || msg.type === "import-refs" || msg.type === "extract-bib") return true
+    if (
+      msg.type === "loading" ||
+      msg.type === "pdf" ||
+      msg.type === "fetched" ||
+      msg.type === "import-refs" ||
+      msg.type === "extract-bib" ||
+      msg.type === "source-at" ||
+      msg.type === "preview-at"
+    )
+      return true
     return msg.type === "failed" || msg.id === this.id
   }
 

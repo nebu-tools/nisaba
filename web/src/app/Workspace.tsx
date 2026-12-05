@@ -43,6 +43,7 @@ import {
   rejectSuggestion,
   replyThread,
   setThreadResolved,
+  toProjectedOffset,
   type SuggestionSpan,
 } from "../sync/review"
 import { describe, type BannerAction } from "../sync/status"
@@ -486,6 +487,23 @@ export function Workspace(props: { project: string; user: User; file: string | u
     setPane("source")
     editor?.focus()
   }
+  const jumpToPreview = async (): Promise<void> => {
+    const file = currentFile()
+    if (!file?.text) return say("Open a text file to jump to the preview.", true)
+    if (!preview) return say("The preview is not ready yet.", true)
+    const raw = file.text.toString()
+    const main = editor?.view?.state.selection.main
+    const originalOffset = main ? cmToLoroOffset(raw, main.head) : selection.head
+    let projectedOffset = originalOffset
+    if (reviewView() !== "written") {
+      const proj = index.project(file.id, reviewView())
+      if (proj) projectedOffset = toProjectedOffset(proj, originalOffset)
+    }
+    setShowPreview(true)
+    setPane("preview")
+    const found = await preview.jumpToSource(file.path, projectedOffset)
+    if (!found) say("No matching place in the preview for this position.")
+  }
   const showSide = (which: Side, then?: () => void): void => {
     setSide(which)
     setPane("side")
@@ -501,6 +519,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "review", title: "Show review (suggestions and comments)", group: "Go to", keys: "Mod+Shift+R", run: () => showSide("review") },
     { id: "history", title: "History (checkpoints and versions)", group: "Go to", keys: "Mod+Shift+H", run: () => showSide("history", () => historyActions?.focus()) },
     { id: "editor", title: "Go to the editor", group: "Go to", keys: "Alt+Shift+E", run: focusEditor },
+    { id: "jump-preview", title: "Jump to preview", group: "Go to", keys: "Alt+Shift+J", run: () => void jumpToPreview() },
     { id: "next-problem", title: "Go to the next problem", group: "Go to", keys: "F8", run: () => stepProblem(1) },
     { id: "previous-problem", title: "Go to the previous problem", group: "Go to", keys: "Shift+F8", run: () => stepProblem(-1) },
     { id: "goto-line", title: "Go to a line", group: "Go to", run: () => (setPane("source"), editor?.run("goto-line")) },
@@ -679,7 +698,18 @@ export function Workspace(props: { project: string; user: User; file: string | u
         previewElement,
         index,
         props.project,
-        { problems: setProblems, failed: setPreviewError, loading: setLoadingBytes, pages: setPageCount },
+        {
+          problems: setProblems,
+          failed: setPreviewError,
+          loading: setLoadingBytes,
+          pages: setPageCount,
+          jumpToSource: (path, offset) => {
+            const file = index.at(path)
+            if (!file?.text) return
+            openFile(file.id, { from: offset, to: offset })
+            editor?.focus()
+          },
+        },
         opened,
         () => rawReferences(sync.doc),
       )

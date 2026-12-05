@@ -127,6 +127,23 @@ export function toOriginalRange(proj: ProjectedText, start: number, end: number)
   return { start: origStart, end: origEnd }
 }
 
+/** Maps a UTF-16 offset in original text forward to its UTF-16 offset in projected text. */
+export function toProjectedOffset(proj: ProjectedText, originalOffset: number): number {
+  if (proj.segments.length === 0) return 0
+  const clamped = Math.max(0, originalOffset)
+  for (const seg of proj.segments) {
+    if (clamped < seg.originalStart) {
+      return seg.projectedStart
+    }
+    const segEnd = seg.originalStart + seg.length
+    if (clamped <= segEnd) {
+      return seg.projectedStart + (clamped - seg.originalStart)
+    }
+  }
+  const last = proj.segments[proj.segments.length - 1]!
+  return last.projectedStart + last.length
+}
+
 // ---- Tracked change spans & accept / reject -------------------------------
 
 export interface SuggestionSpan {

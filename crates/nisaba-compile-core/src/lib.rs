@@ -19,6 +19,9 @@
 
 pub mod packages;
 pub mod references;
+mod text_layer;
+
+pub use text_layer::TextRun;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -411,6 +414,24 @@ impl LiveCompiler {
         typst_pdf::pdf(document, &options).map_err(|errors| join(&errors))
     }
 
+    /// Extracts all text runs on page `index` of the last good layout.
+    #[must_use]
+    pub fn page_text(&self, index: usize) -> Vec<TextRun> {
+        text_layer::page_text(self.document.as_ref(), index)
+    }
+
+    /// Maps a point `(x, y)` in Typst points on page `index` to `(path, utf16_offset)`.
+    #[must_use]
+    pub fn source_at(&self, index: usize, x: f32, y: f32) -> Option<(String, usize)> {
+        text_layer::source_at(&self.world, self.document.as_ref(), index, x, y)
+    }
+
+    /// Maps a UTF-16 offset in `path` to `(page_index, x_pt, y_pt)` locations in the last good layout.
+    #[must_use]
+    pub fn preview_at(&self, path: &str, offset: usize) -> Vec<(usize, f32, f32)> {
+        text_layer::preview_at(&self.world, self.document.as_ref(), path, offset)
+    }
+
     /// The entry file this compiler is rooted at.
     #[must_use]
     pub fn entry(&self) -> &str {
@@ -493,8 +514,7 @@ impl ProjectWorld {
             _ => None,
         });
         let range = self.range(diag.span);
-        let to_utf16 =
-            |byte: usize| text.map(|text| text[..byte.min(text.len())].encode_utf16().count());
+        let to_utf16 = |byte: usize| text.map(|text| text_layer::byte_to_utf16(text, byte));
         Problem {
             severity,
             message: diag.message.to_string(),

@@ -8,18 +8,19 @@ Nisaba is a self-hosted editor in which several people write one Typst document 
 
 ## Current state
 
-Nisaba is not ready for use. The server and the core of the web client are complete for their first stage. This much runs today:
+This much runs today:
 
 - One server program, `nisaba`, that keeps its data in one directory: an SQLite database and the asset, font and package files. Only one server process uses a directory at a time.
 - First-run setup of an administrator account, protected by a one-time setup code when the server can be reached from other machines, or with `nisaba setup` from the server's terminal.
-- Sign-in with email and password, sign-out, sign-out everywhere, and password changes. A session ends 30 days after the client last renewed it, and at most 90 days after sign-in. Failed sign-ins slow down the email they were for, and the server refuses password work beyond a short queue. SECURITY.md says what this does not cover.
-- Accounts that the administrator makes, lists and deletes.
-- Projects that their owners create, rename and delete, and members with the roles owner, editor, commenter and viewer. A role change or a removal reaches an open connection at once. A commenter cannot change the document yet.
+- Sign-in with email and password or optional OIDC, one-time project invitations, password-reset links, sign-out, sign-out everywhere, and password changes. A session ends 30 days after the client last renewed it, and at most 90 days after sign-in. Failed sign-ins slow down the email they were for, and the server refuses password work beyond a short queue. SECURITY.md says what this does not cover.
+- An administration screen for accounts, password-reset links, OIDC settings, fonts, and the Typst package cache.
+- Projects that their owners create, rename, export/import as `.zip` archives (with epoch tracking and close code 4409 when a project is replaced), and delete, with member roles owner, editor, commenter and viewer. A role change or removal reaches an open connection at once, and the server enforces commenter permissions.
 - Live editing of the project's files by several people at once, with sync over a WebSocket. Each person sees the others' cursors. Large changes go in parts of 1 MiB.
-- A web client with these screens: first-run setup, sign-in, the project list, the account, the administrator's accounts, and the workspace of a project. It has a light and a dark theme and follows the system until you pick one.
-- In the workspace: a file tree that creates, renames, moves, deletes and uploads files; a source editor with Typst colours, find and replace, and several cursors; a search across the project with replace; an outline; a command palette and a sheet of every key. Every action can be reached by keyboard.
-- A preview that compiles in the browser and draws each page on a canvas. Problems are listed under it; choosing one opens the file and line it comes from, and the editor underlines it.
-- A top bar that always says whether your changes have reached the server, and a line of explanation when the connection is lost, the server restarts, your role changes, you are signed out or removed, or the project is full.
+- Tracked changes (`ins`/`del` marks) with suggesting mode, accept/reject actions, review views ("As written", "With suggestions applied", "Original"), and anchored comment threads.
+- Reference management through `pinakes` (import with duplicate detection, generated `references.yml`, and `@` citation completion), plus checkpoints, a history panel, diffs, and non-destructive restore.
+- A web client with light and dark themes, file tree, Typst source editor, project search and replace, outline, command palette, and keyboard shortcut sheet. Every action can be reached by keyboard.
+- A browser preview with a selectable text layer, click-to-source and jump-to-preview navigation, Typst package caching, and project font support. Problems are listed under it; choosing one opens the file and line it comes from, and the editor underlines it.
+- A top bar that always says whether your changes have reached the server, and a line of explanation when the connection is lost, the server restarts, your role changes, you are signed out or removed, the project is replaced, or the project is full.
 - Edits made offline are kept in the browser, per account, and survive a reload and a closed tab. A project you opened before opens and typesets without the server, and your changes are sent when it returns.
 - A PDF download in the workspace: from the server when it holds all your changes, otherwise made in the browser.
 - PDF export from the server, in a child process with memory, time and parallel limits, as plain PDF or PDF/A-2b, and in the three views of tracked changes. The export uses the embedded fonts, fonts the administrator puts in the data directory, the project's own font files, and Typst packages from the server's cache, which the server fills from the package registry. On Linux 6.2 or newer the child is sandboxed with Landlock and seccomp. A server that cannot apply that sandbox refuses exports unless it was started with `--allow-unsandboxed-export`.
@@ -30,16 +31,11 @@ A project's text and history may grow to 32 MiB. Assets do not count toward that
 
 This does not exist yet:
 
-- Invitations and sign-in through OIDC. Until then the administrator makes accounts and an owner adds them to a project by email.
-- Tracked changes and comments in the client, the check of a commenter's changes, references, checkpoints, history and restore.
-- Deleting an asset's bytes. Archived projects, the rest of the administration screen (fonts, packages, server settings), and package management beyond `nisaba packages add`.
+- Deleting an asset's bytes, and archived projects.
 - A choice of entry file. The entry file is always `main.typ`.
-- Archive export and import (`.nisaba`), and close code 4409 for a project that was replaced.
-- Selectable text in the preview and the jumps between source and preview.
 - Named steps while the typesetter loads. The preview says "Loading the typesetter…" with the megabytes received.
-- Typst packages and a project's own fonts in the browser preview. The export has both.
-- A choice of PDF/A or of the view of tracked changes in the client; the export route takes both.
-- Editor preferences, and password-reset links.
+- A choice of PDF/A in the client export dialog; the export route supports `standard=pdf-a-2b`.
+- Editor preferences.
 - Editing on a phone. A phone can read a document and its source.
 
 [DESIGN.md](DESIGN.md) describes the whole design and the order of the work.
