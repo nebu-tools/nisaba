@@ -137,18 +137,15 @@ pub async fn import_replace(
     .await
     .map_err(Fail::internal)??;
 
-    let room = app.rooms().get(&project).await.map_err(refused_update)?;
-    let current_snapshot = room.snapshot().map_err(refused_update)?;
-    let (current_frontiers, _) = room.frontiers_and_edits();
-
-    let replaced = app.store_ref().replace_project_document(
-        &project,
-        &current_snapshot,
-        &current_frontiers,
-        &caller.user.id,
-        &imported.snapshot,
-        &held,
-    )?;
+    let store = app.store_ref().clone();
+    let project_id = project.clone();
+    let author_id = caller.user.id.clone();
+    let new_snapshot = imported.snapshot;
+    let replaced = tokio::task::spawn_blocking(move || {
+        store.replace_project_document(&project_id, &author_id, &new_snapshot, &held)
+    })
+    .await
+    .map_err(Fail::internal)??;
     if replaced.is_none() {
         return Err(Fail::not_found("project"));
     }

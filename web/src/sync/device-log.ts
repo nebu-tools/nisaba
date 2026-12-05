@@ -126,14 +126,38 @@ export class DeviceLog {
   }
 
   /**
-   * Records that this account opened the project here, under its current name.
-   * Preserves any existing stored `epoch` so an offline device log never
-   * silently adopts a new epoch after the project was replaced on the server.
+   * Binds this device log to `epoch` once the sync server has accepted that
+   * epoch in `Welcome`. Never overwrites an already-recorded epoch; clearing
+   * the device log via `forget()` is required before binding to a new epoch.
    */
-  async noteOpened(name: string, role: Role, epoch?: string, now = Date.now()): Promise<void> {
-    const existing = (await request(this.db.transaction("held").objectStore("held").get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
-    const keptEpoch = existing?.epoch ?? epoch
+  async setEpoch(epoch: string): Promise<void> {
+    if (!epoch) return
     const tx = this.db.transaction("held", "readwrite")
+    const store = tx.objectStore("held")
+    const existing = (await request(store.get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+    if (existing?.epoch) return done(tx)
+    const row: Held = {
+      owner: this.owner,
+      user: this.user,
+      project: this.project,
+      name: existing?.name ?? "",
+      role: existing?.role ?? "viewer",
+      openedAt: existing?.openedAt ?? Date.now(),
+      epoch,
+    }
+    store.put(row)
+    return done(tx)
+  }
+
+  /**
+   * Records that this account opened the project here, under its current name
+   * and role. Never sets or modifies the device log's `epoch`, which is owned
+   * strictly by the sync handshake (`setEpoch`).
+   */
+  async noteOpened(name: string, role: Role, now = Date.now()): Promise<void> {
+    const tx = this.db.transaction("held", "readwrite")
+    const store = tx.objectStore("held")
+    const existing = (await request(store.get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
     const row: Held = {
       owner: this.owner,
       user: this.user,
@@ -141,9 +165,9 @@ export class DeviceLog {
       name,
       role,
       openedAt: now,
-      ...(keptEpoch ? { epoch: keptEpoch } : {}),
+      ...(existing?.epoch ? { epoch: existing.epoch } : {}),
     }
-    tx.objectStore("held").put(row)
+    store.put(row)
     return done(tx)
   }
 

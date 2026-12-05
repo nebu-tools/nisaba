@@ -856,3 +856,67 @@ async fn archive_safety_limits_and_malformed_inputs() {
         .unwrap();
     assert_eq!(res.status(), 413);
 }
+
+#[tokio::test]
+async fn repetitive_text_file_round_trips_with_and_without_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path());
+    let base = &server.base;
+    let (owner, _) = sign_up(base).await;
+
+    let repeated = "a".repeat(100 * 1024);
+    let project_id = project_with(
+        &owner,
+        base,
+        json!([
+            {"path": "main.typ", "text": "= Repetitive\n"},
+            {"path": "repeated.txt", "text": repeated},
+        ]),
+    )
+    .await;
+
+    for query in ["?history=true", "?history=false"] {
+        let zip_bytes = owner
+            .get(format!(
+                "{base}/api/projects/{project_id}/archive.zip{query}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+
+        let res = owner
+            .post(format!("{base}/api/projects/import"))
+            .body(zip_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            201,
+            "import failed for {query}: {}",
+            res.text().await.unwrap_or_default()
+        );
+        let imported: Value = res.json().await.unwrap();
+        let imported_id = imported["id"].as_str().unwrap();
+
+        let files: Value = owner
+            .get(format!("{base}/api/projects/{imported_id}/files"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rep = files
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "repeated.txt")
+            .expect("repeated.txt");
+        assert_eq!(rep["text"].as_str().unwrap().len(), 100 * 1024);
+        assert_eq!(rep["text"].as_str().unwrap(), repeated);
+    }
+}

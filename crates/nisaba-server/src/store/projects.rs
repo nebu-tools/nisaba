@@ -1,8 +1,10 @@
 //! Projects and their members.
 
+use loro::ExportMode;
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::{Store, StoreResult, new_epoch, new_id, now_secs};
+use super::log::load_doc_in_tx;
+use super::{Store, StoreError, StoreResult, new_epoch, new_id, now_secs};
 use crate::api::{CheckpointKind, Member, Project, Role};
 
 /// Why the store refused a change to accounts, projects or members.
@@ -131,6 +133,18 @@ impl Store {
         })
     }
 
+    /// The current epoch of a project, if it exists.
+    pub fn project_epoch(&self, project_id: &str) -> StoreResult<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT epoch FROM projects WHERE id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+    }
+
     pub fn rename_project(&self, project_id: &str, name: &str) -> StoreResult<()> {
         self.write(|c| {
             c.execute(
@@ -142,23 +156,25 @@ impl Store {
     }
 
     /// Atomically replaces a project's document with an imported snapshot:
-    /// 1. Saves the current snapshot in `checkpoint_snapshots`, points all
-    ///    existing project checkpoints with `snapshot_id IS NULL` to it, and
-    ///    records a `kind = "import"` checkpoint for the pre-import state.
-    /// 2. Replaces `doc_snapshots` with `new_snapshot` and clears `doc_updates`.
-    /// 3. Records any new `assets` and `project_assets` rows (preserving old
+    /// 1. Inside a single `BEGIN IMMEDIATE` transaction, loads the committed
+    ///    `doc_snapshots` + `doc_updates` to export the authoritative pre-import
+    ///    `(snapshot, frontiers)` pair so no acknowledged edit is omitted and
+    ///    frontiers always match the snapshot.
+    /// 2. Saves that snapshot in `checkpoint_snapshots`, points all existing
+    ///    project checkpoints with `snapshot_id IS NULL` to it, and records a
+    ///    `kind = "import"` checkpoint for the pre-import state.
+    /// 3. Replaces `doc_snapshots` with `new_snapshot` and clears `doc_updates`.
+    /// 4. Records any new `assets` and `project_assets` rows (preserving old
     ///    `project_assets` so pre-import checkpoints remain inspectable and
     ///    restorable).
-    /// 4. Bumps `projects.epoch` and `updated_at`.
-    /// 5. Under the same write lock, closes every active sync grant for the
+    /// 5. Bumps `projects.epoch` and `updated_at`.
+    /// 6. Under the same write lock, closes every active sync grant for the
     ///    project with close code `4409`.
     ///
     /// Returns `Ok(Some(new_epoch))`, or `Ok(None)` if the project does not exist.
     pub fn replace_project_document(
         &self,
         project_id: &str,
-        current_snapshot: &[u8],
-        current_frontiers: &[u8],
         author_id: &str,
         new_snapshot: &[u8],
         assets: &[(String, u64)],
@@ -176,6 +192,11 @@ impl Store {
             if !exists {
                 return Ok(None);
             }
+            let current_doc = load_doc_in_tx(&tx, project_id)?;
+            let current_snapshot = current_doc
+                .export(ExportMode::Snapshot)
+                .map_err(|e| StoreError::Other(format!("failed to export pre-import snapshot: {e}")))?;
+            let current_frontiers = current_doc.oplog_frontiers().encode();
             let now = now_secs();
             let snap_id = new_id();
             tx.execute(

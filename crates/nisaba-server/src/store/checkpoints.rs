@@ -30,71 +30,115 @@ fn checkpoint_row(r: &Row<'_>) -> rusqlite::Result<Checkpoint> {
     })
 }
 
+/// Outcome of attempting to insert a checkpoint against a project's epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointInsert {
+    /// A new checkpoint row was inserted.
+    Created(Checkpoint),
+    /// Frontiers matched the latest checkpoint; returns that checkpoint's ID.
+    Unchanged(String),
+    /// The project does not exist.
+    NotFound,
+    /// The project's epoch changed since the frontiers were captured.
+    EpochMismatch,
+}
+
 impl Store {
-    /// Saves a checkpoint for `project_id`. Returns `Ok(None)` if the project
-    /// does not exist.
+    /// Saves a checkpoint for `project_id` if its epoch still matches
+    /// `expected_epoch`.
     pub fn create_checkpoint(
         &self,
         project_id: &str,
+        expected_epoch: &str,
         name: Option<&str>,
         frontiers: &[u8],
         author_id: Option<&str>,
         kind: CheckpointKind,
-    ) -> StoreResult<Option<Checkpoint>> {
-        self.insert_checkpoint(project_id, name, frontiers, author_id, kind, false)
-            .map(|(created, _)| created)
+    ) -> StoreResult<CheckpointInsert> {
+        self.insert_checkpoint(
+            project_id,
+            expected_epoch,
+            name,
+            frontiers,
+            author_id,
+            kind,
+            false,
+        )
     }
 
-    /// Saves a checkpoint only when `frontiers` differs from the latest
-    /// checkpoint of `project_id`. Returns `Ok(None)` if unchanged or if the
-    /// project does not exist.
+    /// Saves a checkpoint only when `expected_epoch` matches the project's
+    /// current epoch and `frontiers` differs from the latest checkpoint.
     pub fn create_checkpoint_if_changed(
         &self,
         project_id: &str,
+        expected_epoch: &str,
         name: Option<&str>,
         frontiers: &[u8],
         author_id: Option<&str>,
         kind: CheckpointKind,
-    ) -> StoreResult<Option<Checkpoint>> {
-        self.insert_checkpoint(project_id, name, frontiers, author_id, kind, true)
-            .map(|(created, _)| created)
+    ) -> StoreResult<CheckpointInsert> {
+        self.insert_checkpoint(
+            project_id,
+            expected_epoch,
+            name,
+            frontiers,
+            author_id,
+            kind,
+            true,
+        )
     }
 
-    /// Saves a safety checkpoint when `frontiers` differs from the latest
-    /// checkpoint, or returns the existing latest checkpoint's ID when
-    /// `frontiers` already matches it so callers always have a revert target.
+    /// Saves a safety checkpoint when `expected_epoch` matches and `frontiers`
+    /// differs from the latest checkpoint, or returns `Unchanged(latest_id)`
+    /// when `frontiers` already matches it so callers always have a revert target.
     pub fn ensure_safety_checkpoint(
         &self,
         project_id: &str,
+        expected_epoch: &str,
         name: Option<&str>,
         frontiers: &[u8],
         author_id: Option<&str>,
         kind: CheckpointKind,
-    ) -> StoreResult<(Option<Checkpoint>, Option<String>)> {
-        self.insert_checkpoint(project_id, name, frontiers, author_id, kind, true)
+    ) -> StoreResult<CheckpointInsert> {
+        self.insert_checkpoint(
+            project_id,
+            expected_epoch,
+            name,
+            frontiers,
+            author_id,
+            kind,
+            true,
+        )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal checkpoint insert helper"
+    )]
     fn insert_checkpoint(
         &self,
         project_id: &str,
+        expected_epoch: &str,
         name: Option<&str>,
         frontiers: &[u8],
         author_id: Option<&str>,
         kind: CheckpointKind,
         skip_if_unchanged: bool,
-    ) -> StoreResult<(Option<Checkpoint>, Option<String>)> {
+    ) -> StoreResult<CheckpointInsert> {
         self.write(|c| {
-            let tx = c.transaction()?;
-            let exists = tx
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current_epoch: Option<String> = tx
                 .query_row(
-                    "SELECT 1 FROM projects WHERE id = ?1",
+                    "SELECT epoch FROM projects WHERE id = ?1",
                     [project_id],
-                    |_| Ok(()),
+                    |r| r.get(0),
                 )
-                .optional()?
-                .is_some();
-            if !exists {
-                return Ok((None, None));
+                .optional()?;
+            let Some(current_epoch) = current_epoch else {
+                return Ok(CheckpointInsert::NotFound);
+            };
+            if current_epoch != expected_epoch {
+                return Ok(CheckpointInsert::EpochMismatch);
             }
             if skip_if_unchanged {
                 let latest: Option<(String, Vec<u8>)> = tx
@@ -109,7 +153,7 @@ impl Store {
                 if let Some((latest_id, latest_frontiers)) = latest
                     && latest_frontiers.as_slice() == frontiers
                 {
-                    return Ok((None, Some(latest_id)));
+                    return Ok(CheckpointInsert::Unchanged(latest_id));
                 }
             }
             let id = new_id();
@@ -127,8 +171,10 @@ impl Store {
                 )
                 .optional()?;
             tx.commit()?;
-            let revert_id = created.as_ref().map(|c| c.id.clone());
-            Ok((created, revert_id))
+            Ok(match created {
+                Some(cp) => CheckpointInsert::Created(cp),
+                None => CheckpointInsert::NotFound,
+            })
         })
     }
 
@@ -200,46 +246,55 @@ mod tests {
         let alice = test_user("u1", "alice@example.org", "Alice");
         store.create_account(&alice, "hash").unwrap().unwrap();
         store.create_project("p1", "Rock pools", "u1").unwrap();
+        let epoch = store.project_epoch("p1").unwrap().unwrap();
 
-        let first = store
-            .create_checkpoint_if_changed("p1", None, b"f1", None, CheckpointKind::Auto)
+        let CheckpointInsert::Created(first) = store
+            .create_checkpoint_if_changed("p1", &epoch, None, b"f1", None, CheckpointKind::Auto)
             .unwrap()
-            .expect("first auto checkpoint");
+        else {
+            panic!("expected first auto checkpoint");
+        };
         assert_eq!(first.kind, CheckpointKind::Auto);
         assert_eq!(first.author_id, None);
         assert_eq!(first.author_name, None);
 
         // Same frontiers: skipped by create_checkpoint_if_changed.
         let dup = store
-            .create_checkpoint_if_changed("p1", None, b"f1", None, CheckpointKind::Auto)
+            .create_checkpoint_if_changed("p1", &epoch, None, b"f1", None, CheckpointKind::Auto)
             .unwrap();
-        assert!(dup.is_none());
+        assert_eq!(dup, CheckpointInsert::Unchanged(first.id.clone()));
 
         // Manual checkpoint with same frontiers is still allowed.
-        let manual = store
+        let CheckpointInsert::Created(manual) = store
             .create_checkpoint(
                 "p1",
+                &epoch,
                 Some("Draft 1"),
                 b"f1",
                 Some("u1"),
                 CheckpointKind::Manual,
             )
             .unwrap()
-            .expect("manual checkpoint");
+        else {
+            panic!("expected manual checkpoint");
+        };
         assert_eq!(manual.name.as_deref(), Some("Draft 1"));
         assert_eq!(manual.author_name.as_deref(), Some("Alice"));
 
         // Different frontiers: created.
-        let second = store
+        let CheckpointInsert::Created(second) = store
             .create_checkpoint_if_changed(
                 "p1",
+                &epoch,
                 Some("Before restore"),
                 b"f2",
                 Some("u1"),
                 CheckpointKind::Restore,
             )
             .unwrap()
-            .expect("restore checkpoint");
+        else {
+            panic!("expected restore checkpoint");
+        };
         assert_eq!(second.kind, CheckpointKind::Restore);
 
         // Newest first.
@@ -257,5 +312,72 @@ mod tests {
         // Deleting the project cascades checkpoints.
         store.delete_project("p1").unwrap();
         assert!(store.list_checkpoints("p1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_epoch_checkpoint_insert_is_rejected_after_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let alice = test_user("u1", "alice@example.org", "Alice");
+        store.create_account(&alice, "hash").unwrap().unwrap();
+        store.create_project("p1", "Rock pools", "u1").unwrap();
+
+        let old_epoch = store.project_epoch("p1").unwrap().unwrap();
+        let doc = loro::LoroDoc::new();
+        nisaba_sync::configure_text_styles(&doc);
+        doc.get_text("main").insert(0, "new doc").unwrap();
+        doc.commit();
+        let new_snap = doc.export(loro::ExportMode::Snapshot).unwrap();
+
+        let new_epoch = store
+            .replace_project_document("p1", "u1", &new_snap, &[])
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_epoch, old_epoch);
+
+        assert_eq!(
+            store
+                .create_checkpoint(
+                    "p1",
+                    &old_epoch,
+                    Some("Stale manual"),
+                    b"stale-frontiers",
+                    Some("u1"),
+                    CheckpointKind::Manual,
+                )
+                .unwrap(),
+            CheckpointInsert::EpochMismatch
+        );
+        assert_eq!(
+            store
+                .create_checkpoint_if_changed(
+                    "p1",
+                    &old_epoch,
+                    None,
+                    b"stale-frontiers",
+                    None,
+                    CheckpointKind::Auto,
+                )
+                .unwrap(),
+            CheckpointInsert::EpochMismatch
+        );
+        assert_eq!(
+            store
+                .ensure_safety_checkpoint(
+                    "p1",
+                    &old_epoch,
+                    Some("Before restore"),
+                    b"stale-frontiers",
+                    Some("u1"),
+                    CheckpointKind::Restore,
+                )
+                .unwrap(),
+            CheckpointInsert::EpochMismatch
+        );
+
+        // Only the pre-import safety checkpoint exists; no uninspectable row was inserted.
+        let list = store.list_checkpoints("p1").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, CheckpointKind::Import);
     }
 }

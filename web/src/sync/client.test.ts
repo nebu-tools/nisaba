@@ -46,10 +46,21 @@ class FakeLog {
   next = 0
   compactions = 0
   epoch: string | undefined
+  name = ""
+  role = "viewer"
   /** Keys of entries another tab wrote. */
   foreign = new Set<number>()
   getEpoch(): Promise<string | undefined> {
     return Promise.resolve(this.epoch)
+  }
+  setEpoch(epoch: string): Promise<void> {
+    if (!this.epoch && epoch) this.epoch = epoch
+    return Promise.resolve()
+  }
+  noteOpened(name: string, role: string): Promise<void> {
+    this.name = name
+    this.role = role
+    return Promise.resolve()
   }
   load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[] }> {
     const keys = [...this.rows.keys()]
@@ -620,6 +631,43 @@ describe("sync client", () => {
     })
     expect(delays).toEqual([])
     expect(sockets.length).toBe(1)
+  })
+
+  it("fresh client sends expectedEpoch and persists it only on Welcome, not on 4409", async () => {
+    // 1. Rejected with 4409 before Welcome -> epoch is NOT persisted.
+    const rejectedLog = new FakeLog()
+    const rejected = setup({ log: rejectedLog })
+    expect(await rejected.client.prepare()).toBeUndefined()
+    await rejected.client.start("epoch-e1")
+    expect(rejected.epochs).toEqual(["epoch-e1"])
+    expect(rejectedLog.epoch).toBeUndefined()
+    rejected.sockets[0]!.open()
+    rejected.sockets[0]!.close(Close.replaced, "replaced")
+    await flush()
+    expect(rejectedLog.epoch).toBeUndefined()
+    expect(rejected.client.status().link).toMatchObject({ kind: "ended", why: "replaced" })
+
+    // 2. Accepted with Welcome -> epoch IS persisted and noteOpened never overwrites it.
+    const acceptedLog = new FakeLog()
+    const accepted = setup({ log: acceptedLog })
+    expect(await accepted.client.prepare()).toBeUndefined()
+    await accepted.client.start("epoch-e2")
+    expect(accepted.epochs).toEqual(["epoch-e2"])
+    expect(acceptedLog.epoch).toBeUndefined()
+    welcome(accepted.sockets[0]!)
+    await flush()
+    expect(acceptedLog.epoch).toBe("epoch-e2")
+
+    // Metadata updates via noteOpened never alter the stored epoch.
+    await acceptedLog.noteOpened("Renamed Project", "owner")
+    expect(acceptedLog.epoch).toBe("epoch-e2")
+
+    // Returning client with stored epoch ignores a newer expectedEpoch passed to start().
+    const returning = setup({ log: acceptedLog })
+    expect(await returning.client.prepare()).toBe("epoch-e2")
+    await returning.client.start("epoch-e3")
+    expect(returning.epochs).toEqual(["epoch-e2"])
+    expect(acceptedLog.epoch).toBe("epoch-e2")
   })
 
   it("encodes nothing unexpected for a heartbeat", () => {

@@ -84,6 +84,8 @@ export interface ClientHost {
   idle(f: () => void): void
   /** Verifies that the active browser session still matches this client's account before opening a socket. */
   verifyAccount?(): Promise<"match" | "mismatch" | "unreachable">
+  /** Fetches the project's current epoch when the device log has none yet. */
+  fetchEpoch?(): Promise<{ kind: "epoch"; epoch: string } | { kind: "not-found" } | { kind: "unreachable" }>
 }
 
 export function browserHost(user: string, project: string): ClientHost {
@@ -108,6 +110,24 @@ export function browserHost(user: string, project: string): ClientHost {
         return data.user?.id === user ? "match" : "mismatch"
       } catch {
         return "unreachable"
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    },
+    fetchEpoch: async () => {
+      const controller = typeof AbortController === "function" ? new AbortController() : undefined
+      const timer = controller ? setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS) : undefined
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(project)}`, {
+          cache: "no-store",
+          signal: controller?.signal ?? null,
+        })
+        if (res.status === 404) return { kind: "not-found" }
+        if (!res.ok) return { kind: "unreachable" }
+        const data = (await res.json()) as { epoch?: string }
+        return data.epoch ? { kind: "epoch", epoch: data.epoch } : { kind: "unreachable" }
+      } catch {
+        return { kind: "unreachable" }
       } finally {
         if (timer !== undefined) clearTimeout(timer)
       }
@@ -149,7 +169,9 @@ export class SyncClient {
   private lastHeard = 0
   private connectSeq = 0
   private stopped = false
+  private prepared = false
   private epoch: string | undefined
+  private epochPersisted = false
   private readonly listeners = new Set<(status: SyncStatus) => void>()
   private readonly presenceListeners = new Set<(state: Uint8Array) => void>()
 
@@ -162,10 +184,21 @@ export class SyncClient {
     this.loaded = new Promise((resolve) => (this.ready = resolve))
   }
 
-  async start(): Promise<void> {
+  /**
+   * Opens the device log, loads any cached blobs into `doc`, and returns the
+   * stored epoch if this device already holds one. Safe to call before
+   * `start()`; `start()` also calls it if it has not run yet.
+   */
+  async prepare(): Promise<string | undefined> {
+    if (this.prepared) return this.epoch
+    this.prepared = true
     try {
       this.device = await this.host.openLog()
-      this.epoch = await this.device.getEpoch()
+      const storedEpoch = await this.device.getEpoch()
+      if (storedEpoch) {
+        this.epoch = storedEpoch
+        this.epochPersisted = true
+      }
       const { keys, blobs } = await this.device.load()
       for (const key of keys) this.read.add(key)
       if (blobs.length > 0) {
@@ -176,7 +209,22 @@ export class SyncClient {
     } catch {
       this.device = undefined
     }
+    return this.epoch
+  }
+
+  /**
+   * Starts syncing. When the device log already holds a stored epoch, that
+   * epoch is always used and `expectedEpoch` is ignored. Otherwise
+   * `expectedEpoch` (fetched from `project_get`) is sent as `?epoch=` and
+   * persisted to the device log only after the server accepts it in `Welcome`.
+   */
+  async start(expectedEpoch?: string): Promise<void> {
+    if (!this.prepared) await this.prepare()
     if (this.stopped) return
+    if (!this.epoch && expectedEpoch) {
+      this.epoch = expectedEpoch
+      this.epochPersisted = false
+    }
     this.doc.subscribeLocalUpdates((update) => {
       this.pendingSince ??= this.host.now()
       this.keep(update)
@@ -263,11 +311,6 @@ export class SyncClient {
       this.flush()
     }
     this.emit()
-  }
-
-  /** Records the project's epoch if this client does not already hold one. */
-  noteEpoch(epoch: string): void {
-    if (!this.epoch && epoch) this.epoch = epoch
   }
 
   /** Connects now instead of at the end of the backoff. */
@@ -364,7 +407,7 @@ export class SyncClient {
     if (this.stopped) return
     this.host.clearTimeout(this.verifyTimer)
     const seq = ++this.connectSeq
-    if (this.host.verifyAccount) {
+    if (this.host.verifyAccount || (!this.epoch && this.host.fetchEpoch)) {
       void this.verifyAndConnect(seq)
       return
     }
@@ -372,25 +415,49 @@ export class SyncClient {
   }
 
   private async verifyAndConnect(seq: number): Promise<void> {
-    let timer: unknown
-    const result = await Promise.race([
-      this.host.verifyAccount!().catch(() => "unreachable" as const),
-      new Promise<"unreachable">((resolve) => {
-        timer = this.host.setTimeout(() => resolve("unreachable"), VERIFY_TIMEOUT_MS)
-        this.verifyTimer = timer
-      }),
-    ]).finally(() => {
-      this.host.clearTimeout(timer)
-      if (this.verifyTimer === timer) this.verifyTimer = undefined
-    })
-    if (this.stopped || seq !== this.connectSeq) return
-    if (result === "mismatch") {
-      this.end("signed-out", "another account is signed in")
-      return
+    if (this.host.verifyAccount) {
+      let timer: unknown
+      const result = await Promise.race([
+        this.host.verifyAccount().catch(() => "unreachable" as const),
+        new Promise<"unreachable">((resolve) => {
+          timer = this.host.setTimeout(() => resolve("unreachable"), VERIFY_TIMEOUT_MS)
+          this.verifyTimer = timer
+        }),
+      ]).finally(() => {
+        this.host.clearTimeout(timer)
+        if (this.verifyTimer === timer) this.verifyTimer = undefined
+      })
+      if (this.stopped || seq !== this.connectSeq) return
+      if (result === "mismatch") {
+        this.end("signed-out", "another account is signed in")
+        return
+      }
+      if (result === "unreachable") {
+        this.scheduleReconnect(Close.lost)
+        return
+      }
     }
-    if (result === "unreachable") {
-      this.scheduleReconnect(Close.lost)
-      return
+    if (!this.epoch && this.host.fetchEpoch) {
+      let timer: unknown
+      const fetched = await Promise.race([
+        this.host.fetchEpoch().catch(() => ({ kind: "unreachable" as const })),
+        new Promise<{ kind: "unreachable" }>((resolve) => {
+          timer = this.host.setTimeout(() => resolve({ kind: "unreachable" }), VERIFY_TIMEOUT_MS)
+          this.verifyTimer = timer
+        }),
+      ]).finally(() => {
+        this.host.clearTimeout(timer)
+        if (this.verifyTimer === timer) this.verifyTimer = undefined
+      })
+      if (this.stopped || seq !== this.connectSeq) return
+      if (fetched.kind === "unreachable") {
+        this.scheduleReconnect(Close.lost)
+        return
+      }
+      if (fetched.kind === "epoch") {
+        this.epoch = fetched.epoch
+        this.epochPersisted = false
+      }
     }
     this.openSocket()
   }
@@ -477,6 +544,12 @@ export class SyncClient {
   private receive(frame: Frame): void {
     switch (frame.type) {
       case "welcome": {
+        if (this.epoch && !this.epochPersisted && this.device) {
+          this.epochPersisted = true
+          void this.device.setEpoch(this.epoch).catch(() => {
+            this.epochPersisted = false
+          })
+        }
         if (frame.catchUp.length > 0) this.importRemote(frame.catchUp)
         this.acked = VersionVector.decode(frame.version)
         this.welcomed = true

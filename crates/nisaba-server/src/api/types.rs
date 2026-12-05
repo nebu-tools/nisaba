@@ -740,6 +740,7 @@ pub enum ErrorCode {
     LastOwner,
     SoleOwner,
     LastAdmin,
+    ProjectReplaced,
     InvitationExpired,
     InvitationUsed,
     ResetExpired,
@@ -779,6 +780,7 @@ impl ErrorCode {
         Self::LastOwner,
         Self::SoleOwner,
         Self::LastAdmin,
+        Self::ProjectReplaced,
         Self::InvitationExpired,
         Self::InvitationUsed,
         Self::ResetExpired,
@@ -820,6 +822,7 @@ impl ErrorCode {
             Self::LastOwner => "last_owner",
             Self::SoleOwner => "sole_owner",
             Self::LastAdmin => "last_admin",
+            Self::ProjectReplaced => "project_replaced",
             Self::InvitationExpired => "invitation_expired",
             Self::InvitationUsed => "invitation_used",
             Self::ResetExpired => "reset_expired",
@@ -857,7 +860,8 @@ impl ErrorCode {
             | Self::AlreadyMember
             | Self::LastOwner
             | Self::SoleOwner
-            | Self::LastAdmin => 409,
+            | Self::LastAdmin
+            | Self::ProjectReplaced => 409,
             Self::InvitationExpired
             | Self::InvitationUsed
             | Self::ResetExpired
@@ -911,6 +915,9 @@ impl ErrorCode {
                  another owner first."
             }
             Self::LastAdmin => "The server would have no administrator left.",
+            Self::ProjectReplaced => {
+                "The project was replaced by an archive import; reload and try again."
+            }
             Self::InvitationExpired => "This invitation has expired.",
             Self::InvitationUsed => "This invitation has already been used.",
             Self::ResetExpired => "This password-reset link has expired.",

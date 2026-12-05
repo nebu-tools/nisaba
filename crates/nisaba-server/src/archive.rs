@@ -12,6 +12,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read as _, Write as _};
 
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 use loro::cursor::{Cursor as LoroCursor, Side};
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,13 @@ pub const ARCHIVE_VERSION: u32 = 1;
 /// Minimum decompressed size before enforcing the 100:1 compression ratio
 /// check, so tiny legitimate JSON/text files never false-positive.
 const RATIO_MIN_BYTES: u64 = 4096;
+
+/// Whether an entry of `uncompressed` bytes stored in `compressed` bytes
+/// exceeds `max_ratio`:1.
+fn exceeds_compression_ratio(uncompressed: u64, compressed: u64, max_ratio: u64) -> bool {
+    uncompressed > RATIO_MIN_BYTES
+        && (compressed == 0 || uncompressed > compressed.saturating_mul(max_ratio))
+}
 
 /// File extensions treated as editable UTF-8 text in files-only import
 /// (matches `web/src/sync/files.ts`).
@@ -211,7 +220,20 @@ fn write_entry(
     bytes: &[u8],
     opts: SimpleFileOptions,
 ) -> Result<(), String> {
-    zip.start_file(path, opts).map_err(|e| e.to_string())?;
+    let mut entry_opts = opts;
+    if (bytes.len() as u64) > RATIO_MIN_BYTES {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(bytes).map_err(|e| e.to_string())?;
+        let compressed = enc.finish().map_err(|e| e.to_string())?;
+        // Leave a small margin below `ARCHIVE_MAX_RATIO` so legitimate highly
+        // repetitive files are stored uncompressed and always pass import.
+        let safe_ratio = limits::ARCHIVE_MAX_RATIO.saturating_sub(5).max(1);
+        if exceeds_compression_ratio(bytes.len() as u64, compressed.len() as u64, safe_ratio) {
+            entry_opts = entry_opts.compression_method(CompressionMethod::Stored);
+        }
+    }
+    zip.start_file(path, entry_opts)
+        .map_err(|e| e.to_string())?;
     zip.write_all(bytes).map_err(|e| e.to_string())
 }
 
@@ -559,10 +581,7 @@ fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ArchiveEr
                     "archive exceeds the 500 MiB uncompressed size limit".into(),
                 ));
             }
-            if entry_bytes > RATIO_MIN_BYTES
-                && (compressed == 0
-                    || entry_bytes > compressed.saturating_mul(limits::ARCHIVE_MAX_RATIO))
-            {
+            if exceeds_compression_ratio(entry_bytes, compressed, limits::ARCHIVE_MAX_RATIO) {
                 return Err(ArchiveError::Invalid(format!(
                     "entry {normalized} exceeds the {}:1 compression ratio limit",
                     limits::ARCHIVE_MAX_RATIO

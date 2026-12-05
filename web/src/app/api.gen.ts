@@ -284,7 +284,7 @@ export type Credentials = {
  * The stable error codes. `ERROR_STATUS` gives the HTTP status of each,
  * and the API description what each means.
  */
-export type ErrorCode = "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "wrong_setup_code" | "cross_origin" | "forbidden" | "not_found" | "method_not_allowed" | "setup_done" | "email_taken" | "already_member" | "last_owner" | "sole_owner" | "last_admin" | "invitation_expired" | "invitation_used" | "reset_expired" | "reset_used" | "payload_too_large" | "project_full" | "range_not_satisfiable" | "compile_failed" | "export_out_of_memory" | "export_out_of_time" | "too_many_attempts" | "internal" | "package_unavailable" | "busy" | "try_again" | "export_busy" | "exports_off" | "stopping" | "web_client_missing" | "storage_full"
+export type ErrorCode = "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "wrong_setup_code" | "cross_origin" | "forbidden" | "not_found" | "method_not_allowed" | "setup_done" | "email_taken" | "already_member" | "last_owner" | "sole_owner" | "last_admin" | "project_replaced" | "invitation_expired" | "invitation_used" | "reset_expired" | "reset_used" | "payload_too_large" | "project_full" | "range_not_satisfiable" | "compile_failed" | "export_out_of_memory" | "export_out_of_time" | "too_many_attempts" | "internal" | "package_unavailable" | "busy" | "try_again" | "export_busy" | "exports_off" | "stopping" | "web_client_missing" | "storage_full"
 
 export type ExportMode = "sandboxed" | "unsandboxed" | "off"
 
@@ -798,6 +798,10 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
    * The server would have no administrator left.
    */
   last_admin: 409,
+  /**
+   * The project was replaced by an archive import; reload and try again.
+   */
+  project_replaced: 409,
   /**
    * This invitation has expired.
    */
@@ -1431,7 +1435,7 @@ export interface Routes {
     query: never
     body: NewCheckpoint
     reply: { 201: Checkpoint }
-    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal" | "storage_full"
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_replaced" | "payload_too_large" | "internal" | "storage_full"
   }
   /**
    * The project's files at a checkpoint and how each file differs from the current state.
@@ -1455,7 +1459,7 @@ export interface Routes {
     query: never
     body: never
     reply: { 200: CheckpointRestoreResult }
-    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_full" | "internal" | "try_again" | "storage_full"
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_replaced" | "project_full" | "internal" | "try_again" | "storage_full"
   }
   /**
    * Typesets the project as the server holds it now and answers the PDF.

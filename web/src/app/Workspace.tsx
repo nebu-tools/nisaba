@@ -215,14 +215,13 @@ export function Workspace(props: { project: string; user: User; file: string | u
   // ---- The project and the person's role -------------------------------
 
   /** Asks the server for the project. The role decides whether this client sends its changes. */
-  const loadProject = async (): Promise<void> => {
+  const loadProject = async (): Promise<Project | undefined> => {
     try {
       const answer = await call("project_get", { params: { project: props.project } })
       setProject(answer)
       setMissing(undefined)
-      sync.noteEpoch(answer.epoch)
       sync.setAccess(canSyncWrite(answer.role) ? "write" : "read")
-      void sync.device?.noteOpened(answer.name, answer.role, answer.epoch).catch(() => {})
+      void sync.device?.noteOpened(answer.name, answer.role).catch(() => {})
       void call("members_list", { params: { project: props.project } })
         .then((list) => {
           const map: Record<string, string> = { [props.user.id]: props.user.name }
@@ -230,6 +229,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
           setMemberNames(map)
         })
         .catch(() => {})
+      return answer
     } catch (error) {
       if (error instanceof ApiFailure && error.code === "not_found") setMissing(error.message)
       else if (!project()) {
@@ -240,6 +240,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
           sync.setAccess(canSyncWrite(held.role) ? "write" : "read")
         }
       }
+      return undefined
     }
   }
 
@@ -449,7 +450,16 @@ export function Workspace(props: { project: string; user: User; file: string | u
   const clearAndReload = async (): Promise<void> => {
     sync.stop()
     try {
-      await sync.device?.forget()
+      if (sync.device) {
+        await sync.device.forget()
+      } else {
+        const log = await DeviceLog.open(props.user.id, props.project)
+        try {
+          await log.forget()
+        } finally {
+          log.close()
+        }
+      }
     } catch {
       // Ignore IndexedDB errors when clearing local cache.
     }
@@ -641,8 +651,16 @@ export function Workspace(props: { project: string; user: User; file: string | u
     })
 
     void (async () => {
-      await sync.start()
-      void loadProject()
+      const storedEpoch = await sync.prepare()
+      if (gone) return
+      if (storedEpoch) {
+        await sync.start()
+        void loadProject()
+      } else {
+        const initial = await loadProject()
+        if (gone || missing()) return
+        await sync.start(initial?.epoch)
+      }
       await sync.loaded
       if (gone) return
       setLoaded(true)

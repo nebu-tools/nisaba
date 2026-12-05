@@ -828,7 +828,7 @@ pub const ROUTES: &[Route] = &[
         },
         ok: (201, Reply::Json(ty!(Checkpoint))),
         also: &[],
-        errors: &[E::InvalidField, E::StorageFull],
+        errors: &[E::InvalidField, E::ProjectReplaced, E::StorageFull],
         example: Some(r#"{"name":"Before chapter rewrite"}"#),
     },
     Route {
@@ -856,7 +856,12 @@ pub const ROUTES: &[Route] = &[
         body: Body::None,
         ok: (200, Reply::Json(ty!(CheckpointRestoreResult))),
         also: &[],
-        errors: &[E::ProjectFull, E::TryAgain, E::StorageFull],
+        errors: &[
+            E::ProjectReplaced,
+            E::ProjectFull,
+            E::TryAgain,
+            E::StorageFull,
+        ],
         example: None,
     },
     Route {

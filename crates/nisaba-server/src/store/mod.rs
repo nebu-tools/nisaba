@@ -39,7 +39,7 @@ use crate::access::Grants;
 
 pub use accounts::{SessionInfo, Setup, new_id};
 pub use assets::is_hash;
-pub use checkpoints::StoredCheckpoint;
+pub use checkpoints::{CheckpointInsert, StoredCheckpoint};
 pub use invitations::{InvitationRefusal, ResetRefusal};
 pub use oidc::OidcConfig;
 pub use projects::Refusal;

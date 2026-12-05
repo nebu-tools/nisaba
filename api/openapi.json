@@ -569,6 +569,7 @@
           "last_owner",
           "sole_owner",
           "last_admin",
+          "project_replaced",
           "invitation_expired",
           "invitation_used",
           "reset_expired",
@@ -4843,6 +4844,19 @@
               "not_found"
             ]
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-nisaba-error-codes": [
+              "project_replaced"
+            ]
+          },
           "413": {
             "content": {
               "application/json": {
@@ -5069,6 +5083,19 @@
             "description": "Not Found",
             "x-nisaba-error-codes": [
               "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-nisaba-error-codes": [
+              "project_replaced"
             ]
           },
           "413": {
@@ -6857,6 +6884,11 @@
     {
       "code": "last_admin",
       "meaning": "The server would have no administrator left.",
+      "status": 409
+    },
+    {
+      "code": "project_replaced",
+      "meaning": "The project was replaced by an archive import; reload and try again.",
       "status": 409
     },
     {
