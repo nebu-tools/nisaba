@@ -313,6 +313,51 @@ impl<S: RoomStore> Room<S> {
         Ok(())
     }
 
+    /// Atomically captures `(snapshot, frontiers, edits)` under the room's
+    /// write lock, runs `prepare` to produce an update and caller metadata
+    /// (such as a safety checkpoint), and applies the update if non-empty
+    /// without letting any concurrent write interleave between capture and
+    /// import.
+    ///
+    /// Returns `(output, edits_after)` where `edits_after` is the exact edit
+    /// count immediately after this operation completes.
+    pub async fn apply_atomic<T, E, F, Fut>(
+        self: &Arc<Self>,
+        access: &Access,
+        prepare: F,
+    ) -> Result<(T, u64), E>
+    where
+        E: From<SyncError>,
+        F: FnOnce(Vec<u8>, Vec<u8>, u64) -> Fut,
+        Fut: std::future::Future<Output = Result<(Vec<u8>, T), E>>,
+    {
+        let commenter_uid = check_access(access)?;
+        let mut log = self.write.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SyncError::Closed.into());
+        }
+        let (snapshot, frontiers, edits) = self.snapshot_with_frontiers_and_edits()?;
+        let (update, output) = prepare(snapshot, frontiers, edits).await?;
+        if update.is_empty() {
+            return Ok((output, edits));
+        }
+        let meta = probe_update(&update)?;
+        let (_, edits_after) = self
+            .write_update_locked(
+                &mut log,
+                &update,
+                &meta,
+                None,
+                None,
+                access,
+                commenter_uid.as_deref(),
+            )
+            .await?;
+        drop(log);
+        self.compact_if_due();
+        Ok((output, edits_after))
+    }
+
     /// Reads the document.
     pub fn read<T>(&self, f: impl FnOnce(&LoroDoc) -> T) -> T {
         f(&self.lock().doc)
@@ -326,6 +371,27 @@ impl<S: RoomStore> Room<S> {
     #[must_use]
     pub fn frontiers(&self) -> Vec<u8> {
         self.lock().doc.oplog_frontiers().encode()
+    }
+
+    /// Atomically reads the document's encoded frontiers and edit count under
+    /// the room's state lock.
+    #[must_use]
+    pub fn frontiers_and_edits(&self) -> (Vec<u8>, u64) {
+        let st = self.lock();
+        (
+            st.doc.oplog_frontiers().encode(),
+            self.edits.load(Ordering::Acquire),
+        )
+    }
+
+    /// Atomically reads the document's snapshot, encoded frontiers, and edit
+    /// count under the room's state lock.
+    pub fn snapshot_with_frontiers_and_edits(&self) -> SyncResult<(Vec<u8>, Vec<u8>, u64)> {
+        let st = self.lock();
+        let snapshot = st.doc.export(ExportMode::Snapshot)?;
+        let frontiers = st.doc.oplog_frontiers().encode();
+        let edits = self.edits.load(Ordering::Acquire);
+        Ok((snapshot, frontiers, edits))
     }
 
     /// Number of updates imported into this room's document since it opened.
@@ -410,6 +476,34 @@ impl<S: RoomStore> Room<S> {
         held: Option<Reservation>,
         access: &Access,
     ) -> SyncResult<Vec<u8>> {
+        let commenter_uid = check_access(access)?;
+        let meta = probe_update(update)?;
+        let mut log = self.write.lock().await;
+        let (version, _) = self
+            .write_update_locked(
+                &mut log,
+                update,
+                &meta,
+                from,
+                held,
+                access,
+                commenter_uid.as_deref(),
+            )
+            .await?;
+        Ok(version)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal write-locked path")]
+    async fn write_update_locked(
+        &self,
+        log: &mut Log,
+        update: &[u8],
+        meta: &loro::ImportBlobMetadata,
+        from: Option<Peer>,
+        held: Option<Reservation>,
+        access: &Access,
+        commenter_uid: Option<&str>,
+    ) -> SyncResult<(Vec<u8>, u64)> {
         // When the store refuses an append that the role still allows, the
         // project itself is gone.
         let refusal = |access: &Access, commenter_uid: Option<&str>| match access() {
@@ -418,29 +512,20 @@ impl<S: RoomStore> Room<S> {
             Some(Role::Commenter(ref u)) if commenter_uid == Some(u.as_str()) => SyncError::Closed,
             Some(_) => SyncError::Forbidden,
         };
-        let initial_role = access();
-        let commenter_uid = match &initial_role {
-            None => return Err(SyncError::Ended),
-            Some(Role::Viewer) => return Err(SyncError::Forbidden),
-            Some(Role::Editor) => None,
-            Some(Role::Commenter(uid)) => Some(uid.clone()),
-        };
-        let meta = LoroDoc::decode_import_blob_meta(update, true)?;
-        // A throwaway import proves the bytes decode before they reach the log.
-        let probe = LoroDoc::new();
-        configure_text_styles(&probe);
-        probe.import(update)?;
-
-        let mut log = self.write.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(SyncError::Closed);
         }
-        if self.lock().doc.oplog_vv().includes_vv(&meta.partial_end_vv) {
-            return Ok(self.lock().doc.oplog_vv().encode());
-        }
-        if let Some(ref uid) = commenter_uid {
+        {
             let st = self.lock();
-            check_commenter_update(&st.doc, update, uid)?;
+            if st.doc.oplog_vv().includes_vv(&meta.partial_end_vv) {
+                return Ok((
+                    st.doc.oplog_vv().encode(),
+                    self.edits.load(Ordering::Acquire),
+                ));
+            }
+            if let Some(uid) = commenter_uid {
+                check_commenter_update(&st.doc, update, uid)?;
+            }
         }
         // The update holds exactly its own length while it is written, so
         // no Begin can take that space in the meantime.
@@ -456,7 +541,7 @@ impl<S: RoomStore> Room<S> {
         }
         let bytes = update.to_vec();
         let admit = Arc::clone(access);
-        let admit_uid = commenter_uid.clone();
+        let admit_uid = commenter_uid.map(str::to_owned);
         // The store asks `admit` inside its own lock, in the step that
         // appends, so access cannot end between the check and the write.
         if !blocking(&self.store, &self.project, move |s, p| {
@@ -468,7 +553,7 @@ impl<S: RoomStore> Room<S> {
         })
         .await?
         {
-            return Err(refusal(access, commenter_uid.as_deref()));
+            return Err(refusal(access, commenter_uid));
         }
         log.size.entries += 1;
         log.size.bytes += update.len();
@@ -479,15 +564,15 @@ impl<S: RoomStore> Room<S> {
             held.len = 0;
         }
 
-        let version = {
+        let (version, edits_after) = {
             let mut st = self.lock();
             st.doc.import(update)?;
-            self.edits.fetch_add(1, Ordering::AcqRel);
+            let edits_after = self.edits.fetch_add(1, Ordering::AcqRel) + 1;
             fan_out(&mut st, &Arc::new(Frame::Update(update.to_vec())), from);
-            st.doc.oplog_vv().encode()
+            (st.doc.oplog_vv().encode(), edits_after)
         };
         self.due.store(self.is_due(&log.size), Ordering::Release);
-        Ok(version)
+        Ok((version, edits_after))
     }
 
     fn is_due(&self, size: &LogSize) -> bool {
@@ -563,6 +648,24 @@ impl<S: RoomStore> Room<S> {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
+}
+
+fn check_access(access: &Access) -> SyncResult<Option<String>> {
+    match access() {
+        None => Err(SyncError::Ended),
+        Some(Role::Viewer) => Err(SyncError::Forbidden),
+        Some(Role::Editor) => Ok(None),
+        Some(Role::Commenter(uid)) => Ok(Some(uid)),
+    }
+}
+
+fn probe_update(update: &[u8]) -> SyncResult<loro::ImportBlobMetadata> {
+    let meta = LoroDoc::decode_import_blob_meta(update, true)?;
+    // A throwaway import proves the bytes decode before they reach the log.
+    let probe = LoroDoc::new();
+    configure_text_styles(&probe);
+    probe.import(update)?;
+    Ok(meta)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1196,5 +1299,81 @@ mod tests {
                 assert_eq!(room.space(), if fits { 0 } else { max });
             }
         }
+    }
+
+    #[tokio::test]
+    async fn apply_atomic_serializes_concurrent_writes_and_captures_consistent_base() {
+        let store = Arc::new(MemoryStore::default());
+        let room = room(&store, Limits::default()).await;
+        let doc = LoroDoc::new();
+        configure_text_styles(&doc);
+        room.apply_edit(&edit(&doc, "v1")).await.unwrap();
+        assert_eq!(room.edits(), 1);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let room_restore = Arc::clone(&room);
+        let restore_task = tokio::spawn(async move {
+            room_restore
+                .apply_atomic(&editor(), move |snapshot, frontiers, edits| async move {
+                    let _ = entered_tx.send(());
+                    release_rx.await.unwrap();
+                    // Captured snapshot and frontiers must match each other at edits == 1.
+                    let check = LoroDoc::new();
+                    configure_text_styles(&check);
+                    check.import(&snapshot).unwrap();
+                    assert_eq!(check.oplog_frontiers().encode(), frontiers);
+                    assert_eq!(check.get_text("main").to_string(), "v1");
+                    assert_eq!(edits, 1);
+
+                    // Build a server-side restore update from the captured snapshot.
+                    let before = check.oplog_vv();
+                    let t = check.get_text("main");
+                    t.delete(0, t.len_unicode()).unwrap();
+                    t.insert(0, "restored").unwrap();
+                    check.commit();
+                    let update = check.export(ExportMode::updates(&before)).unwrap();
+                    Ok::<_, SyncError>((update, frontiers))
+                })
+                .await
+        });
+
+        // Wait until apply_atomic holds the write lock.
+        entered_rx.await.unwrap();
+
+        // Launch a concurrent write; it must wait until apply_atomic finishes.
+        let concurrent_doc = LoroDoc::new();
+        configure_text_styles(&concurrent_doc);
+        let concurrent_update = edit(&concurrent_doc, "+concurrent");
+        let room_concurrent = Arc::clone(&room);
+        let concurrent_task =
+            tokio::spawn(async move { room_concurrent.apply_edit(&concurrent_update).await });
+
+        // Give the concurrent task a chance to attempt acquiring the write lock.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !concurrent_task.is_finished(),
+            "concurrent write must block while apply_atomic holds the write lock"
+        );
+
+        // Release apply_atomic and wait for both to finish.
+        release_tx.send(()).unwrap();
+        let (captured_frontiers, edits_after) = restore_task.await.unwrap().unwrap();
+        concurrent_task.await.unwrap().unwrap();
+
+        // apply_atomic observed edits == 1 and returned edits_after == 2 (not 3!).
+        assert_eq!(edits_after, 2);
+        assert_eq!(room.edits(), 3);
+        let (f_now, e_now) = room.frontiers_and_edits();
+        assert_eq!(e_now, 3);
+        assert_ne!(f_now, captured_frontiers);
+
+        // The concurrent edit was NOT lost or overwritten by the restore.
+        let final_text = room.read(|d| d.get_text("main").to_string());
+        assert!(
+            final_text.contains("restored") && final_text.contains("+concurrent"),
+            "unexpected final text: {final_text:?}"
+        );
     }
 }

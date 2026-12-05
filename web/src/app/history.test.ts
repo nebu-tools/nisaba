@@ -40,6 +40,40 @@ describe("history diffLines", () => {
     ])
     expect(diffLines("a\n", "")).toEqual([{ kind: "del", oldLine: 1, text: "a" }])
   })
+
+  test("preserves final-newline changes on single-line and multi-line text", () => {
+    const addedNl = diffLines("text", "text\n")
+    expect(diffStats(addedNl)).toEqual({ added: 1, removed: 1 })
+    expect(addedNl).toEqual([
+      { kind: "del", oldLine: 1, text: "text" },
+      { kind: "context", text: "\\ No newline at end of file" },
+      { kind: "add", newLine: 1, text: "text" },
+    ])
+
+    const removedNl = diffLines("text\n", "text")
+    expect(diffStats(removedNl)).toEqual({ added: 1, removed: 1 })
+    expect(removedNl).toEqual([
+      { kind: "del", oldLine: 1, text: "text" },
+      { kind: "add", newLine: 1, text: "text" },
+      { kind: "context", text: "\\ No newline at end of file" },
+    ])
+
+    const multiAddedNl = diffLines("a\nb", "a\nb\n")
+    expect(diffStats(multiAddedNl)).toEqual({ added: 1, removed: 1 })
+    expect(multiAddedNl).toEqual([
+      { kind: "context", oldLine: 1, newLine: 1, text: "a" },
+      { kind: "del", oldLine: 2, text: "b" },
+      { kind: "context", text: "\\ No newline at end of file" },
+      { kind: "add", newLine: 2, text: "b" },
+    ])
+
+    const bothWithoutNl = diffLines("a\nb", "a\nb")
+    expect(diffStats(bothWithoutNl)).toEqual({ added: 0, removed: 0 })
+    expect(bothWithoutNl).toEqual([
+      { kind: "context", oldLine: 1, newLine: 1, text: "a" },
+      { kind: "context", oldLine: 2, newLine: 2, text: "b" },
+    ])
+  })
 })
 
 describe("history labels and formatting", () => {

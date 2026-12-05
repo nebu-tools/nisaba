@@ -2323,6 +2323,27 @@ button.small {
   min-width: 0;
 }
 
+.history-restore-banner {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper-2, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.history-restore-text {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
+.history-restore-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
 .history-scroll {
   flex: 1;
   min-height: 0;

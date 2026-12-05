@@ -33,8 +33,7 @@ pub async fn create(
     let (caller, _) = member(&app, &headers, &project, Need::Editor)?;
     let name = valid::checkpoint_name(&body.name)?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
-    let frontiers = room.frontiers();
-    let edits = room.edits();
+    let (frontiers, edits) = room.frontiers_and_edits();
     let checkpoint = app
         .store_ref()
         .create_checkpoint(
@@ -45,7 +44,7 @@ pub async fn create(
             CheckpointKind::Manual,
         )?
         .ok_or_else(|| Fail::not_found("project"))?;
-    app.rooms().note_checkpointed(&project, edits);
+    app.rooms().note_checkpointed(&project, &room, edits);
     tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint saved");
     Ok((StatusCode::CREATED, axum::Json(checkpoint)).into_response())
 }
@@ -73,6 +72,20 @@ pub async fn get(
     .into_response())
 }
 
+struct AtomicFail(Fail);
+
+impl From<nisaba_sync::SyncError> for AtomicFail {
+    fn from(e: nisaba_sync::SyncError) -> Self {
+        Self(refused_update(e))
+    }
+}
+
+impl From<Fail> for AtomicFail {
+    fn from(f: Fail) -> Self {
+        Self(f)
+    }
+}
+
 /// `POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.
 pub async fn restore(
     State(app): State<App>,
@@ -88,37 +101,52 @@ pub async fn restore(
         .get_checkpoint(&project, &checkpoint_id)?
         .ok_or_else(|| Fail::not_found("checkpoint"))?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
-    let current_frontiers = room.frontiers();
-    let snapshot = room.snapshot().map_err(refused_update)?;
-    let update = project::build_restore_update(&snapshot, &target_frontiers, |hash| {
-        store
-            .has_project_asset(&project, hash)
-            .map_err(|e| e.to_string())
-    })
-    .map_err(|e| match e {
-        project::RestoreError::MissingAsset(_) => Fail::new(
-            ErrorCode::InvalidRequest,
-            "an asset referenced by this checkpoint is no longer available",
-        ),
-        project::RestoreError::Internal(msg) => Fail::internal(msg),
-    })?;
-    let safety_checkpoint = store.create_checkpoint_if_changed(
-        &project,
-        Some("Before restore"),
-        &current_frontiers,
-        Some(&caller.user.id),
-        CheckpointKind::Restore,
-    )?;
-    if !update.is_empty() {
-        room.apply(&update, &grant.access())
-            .await
-            .map_err(refused_update)?;
-    }
-    app.rooms().note_checkpointed(&project, room.edits());
+    let store_clone = store.clone();
+    let project_id = project.clone();
+    let caller_id = caller.user.id.clone();
+    let (safety_checkpoint, edits_after) = room
+        .apply_atomic(&grant.access(), move |snapshot, current_frontiers, _| {
+            let store = store_clone;
+            let project_id = project_id;
+            let caller_id = caller_id;
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let update =
+                        project::build_restore_update(&snapshot, &target_frontiers, |hash| {
+                            store
+                                .has_project_asset(&project_id, hash)
+                                .map_err(|e| e.to_string())
+                        })
+                        .map_err(|e| match e {
+                            project::RestoreError::MissingAsset(_) => Fail::new(
+                                ErrorCode::InvalidRequest,
+                                "an asset referenced by this checkpoint is no longer available",
+                            ),
+                            project::RestoreError::Internal(msg) => Fail::internal(msg),
+                        })?;
+                    let safety_checkpoint = store.create_checkpoint_if_changed(
+                        &project_id,
+                        Some("Before restore"),
+                        &current_frontiers,
+                        Some(&caller_id),
+                        CheckpointKind::Restore,
+                    )?;
+                    Ok::<_, Fail>((update, safety_checkpoint))
+                })
+                .await
+                .map_err(|e| AtomicFail(Fail::internal(e.to_string())))?
+                .map_err(AtomicFail)
+            }
+        })
+        .await
+        .map_err(|e| e.0)?;
+    app.rooms().note_checkpointed(&project, &room, edits_after);
     tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint restored");
+    let safety_checkpoint_id = safety_checkpoint.as_ref().map(|c| c.id.clone());
     Ok(axum::Json(CheckpointRestoreResult {
         restored: checkpoint,
         safety_checkpoint,
+        safety_checkpoint_id,
     })
     .into_response())
 }

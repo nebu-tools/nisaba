@@ -46,7 +46,9 @@ test.describe("checkpoints, history panel, and restore", () => {
     await page.locator(".history-item", { hasText: "Initial draft" }).click()
     await expect(page.locator(".history-files")).toContainText("main.typ")
     await expect(page.locator(".history-files")).toContainText("Changed")
-    await expect(page.locator(".history-diff .diff-line.add")).toContainText("Crabs hide under stones.")
+    await expect(
+      page.locator(".history-diff .diff-line.add", { hasText: "Crabs hide under stones." }),
+    ).toBeVisible()
 
     // Toggle to "At checkpoint" full file view and verify it shows the original text only.
     await page.getByRole("button", { name: "At checkpoint", exact: true }).click()
@@ -62,6 +64,9 @@ test.describe("checkpoints, history panel, and restore", () => {
     await page.getByRole("button", { name: "Restore this version", exact: true }).click()
     const dialog = page.locator("dialog[open]")
     await expect(dialog).toBeVisible()
+    // Copy must not falsely promise editor Undo; it should point to the safety checkpoint in History.
+    await expect(dialog).not.toContainText(/undo/i)
+    await expect(dialog).toContainText(/safety checkpoint/i)
     await dialog.getByRole("button", { name: "Restore version", exact: true }).click()
     await expect(dialog).toHaveCount(0)
 
@@ -70,8 +75,19 @@ test.describe("checkpoints, history panel, and restore", () => {
     expect(await editorText(page)).toContain("Limpets graze on algae.")
     await expect(saveState(page)).toHaveText("Saved")
 
+    // Restore banner offers a one-click "Revert restore" action using the safety checkpoint.
+    const banner = page.locator(".history-restore-banner")
+    await expect(banner).toBeVisible()
+    const axeAfterRestore = await new AxeBuilder({ page }).include(".history-panel").analyze()
+    expect(axeAfterRestore.violations).toEqual([])
+
     // Go back to checkpoint list: a "Before restore" safety checkpoint was created!
     await page.getByRole("button", { name: /All checkpoints/ }).click()
     await expect(page.locator(".history-item", { hasText: "Before restore" })).toBeVisible()
+
+    // Click "Revert restore" to jump back to the pre-restore content in one step.
+    await banner.getByRole("button", { name: "Revert restore", exact: true }).click()
+    await expect.poll(() => editorText(page)).toContain("Crabs hide under stones.")
+    await expect(saveState(page)).toHaveText("Saved")
   })
 })

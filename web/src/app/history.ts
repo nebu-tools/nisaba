@@ -13,13 +13,33 @@ export interface DiffLine {
   text: string
 }
 
-/** Split text into lines, treating empty string as 0 lines. */
-function splitLines(text: string): string[] {
+/** Split text into raw lines, keeping any trailing "\n" attached so EOL changes diff cleanly. */
+function splitRawLines(text: string): string[] {
   if (text.length === 0) return []
-  const lines = text.split("\n")
-  // Drop a single trailing empty element from a trailing newline so line counts match editors.
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop()
-  return lines
+  const out: string[] = []
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n") {
+      out.push(text.slice(start, i + 1))
+      start = i + 1
+    }
+  }
+  if (start < text.length) out.push(text.slice(start))
+  return out
+}
+
+function pushDiffLine(
+  out: DiffLine[],
+  kind: DiffLine["kind"],
+  raw: string,
+  lineNumbers: { oldLine?: number; newLine?: number },
+): void {
+  const hasNewline = raw.endsWith("\n")
+  const text = hasNewline ? raw.slice(0, -1) : raw
+  out.push({ kind, ...lineNumbers, text })
+  if (kind !== "context" && !hasNewline) {
+    out.push({ kind: "context", text: "\\ No newline at end of file" })
+  }
 }
 
 /**
@@ -27,11 +47,12 @@ function splitLines(text: string): string[] {
  *
  * Lines present only in `checkpointText` are marked `"del"` (removed since the
  * checkpoint); lines present only in `currentText` are marked `"add"` (added
- * since the checkpoint).
+ * since the checkpoint). Trailing-newline differences are preserved so files
+ * differing only by a final newline are never reported as identical.
  */
 export function diffLines(checkpointText: string, currentText: string): DiffLine[] {
-  const oldLines = splitLines(checkpointText)
-  const newLines = splitLines(currentText)
+  const oldLines = splitRawLines(checkpointText)
+  const newLines = splitRawLines(currentText)
   const m = oldLines.length
   const n = newLines.length
 
@@ -50,7 +71,7 @@ export function diffLines(checkpointText: string, currentText: string): DiffLine
 
   const out: DiffLine[] = []
   for (let i = 0; i < prefix; i++) {
-    out.push({ kind: "context", oldLine: i + 1, newLine: i + 1, text: oldLines[i]! })
+    pushDiffLine(out, "context", oldLines[i]!, { oldLine: i + 1, newLine: i + 1 })
   }
 
   const midOld = oldLines.slice(prefix, m - suffix)
@@ -61,10 +82,10 @@ export function diffLines(checkpointText: string, currentText: string): DiffLine
   // Guard against quadratic memory on huge edits (e.g. > 2M DP cells).
   if (mo * mn > 2_000_000) {
     for (let i = 0; i < mo; i++) {
-      out.push({ kind: "del", oldLine: prefix + i + 1, text: midOld[i]! })
+      pushDiffLine(out, "del", midOld[i]!, { oldLine: prefix + i + 1 })
     }
     for (let j = 0; j < mn; j++) {
-      out.push({ kind: "add", newLine: prefix + j + 1, text: midNew[j]! })
+      pushDiffLine(out, "add", midNew[j]!, { newLine: prefix + j + 1 })
     }
   } else if (mo > 0 || mn > 0) {
     // Standard LCS table on the differing middle slice.
@@ -87,28 +108,26 @@ export function diffLines(checkpointText: string, currentText: string): DiffLine
     let j = 0
     while (i < mo && j < mn) {
       if (midOld[i] === midNew[j]) {
-        out.push({
-          kind: "context",
+        pushDiffLine(out, "context", midOld[i]!, {
           oldLine: prefix + i + 1,
           newLine: prefix + j + 1,
-          text: midOld[i]!,
         })
         i++
         j++
       } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + j + 1]!) {
-        out.push({ kind: "del", oldLine: prefix + i + 1, text: midOld[i]! })
+        pushDiffLine(out, "del", midOld[i]!, { oldLine: prefix + i + 1 })
         i++
       } else {
-        out.push({ kind: "add", newLine: prefix + j + 1, text: midNew[j]! })
+        pushDiffLine(out, "add", midNew[j]!, { newLine: prefix + j + 1 })
         j++
       }
     }
     while (i < mo) {
-      out.push({ kind: "del", oldLine: prefix + i + 1, text: midOld[i]! })
+      pushDiffLine(out, "del", midOld[i]!, { oldLine: prefix + i + 1 })
       i++
     }
     while (j < mn) {
-      out.push({ kind: "add", newLine: prefix + j + 1, text: midNew[j]! })
+      pushDiffLine(out, "add", midNew[j]!, { newLine: prefix + j + 1 })
       j++
     }
   }
@@ -116,7 +135,7 @@ export function diffLines(checkpointText: string, currentText: string): DiffLine
   for (let k = 0; k < suffix; k++) {
     const oi = m - suffix + k
     const ni = n - suffix + k
-    out.push({ kind: "context", oldLine: oi + 1, newLine: ni + 1, text: oldLines[oi]! })
+    pushDiffLine(out, "context", oldLines[oi]!, { oldLine: oi + 1, newLine: ni + 1 })
   }
 
   return out

@@ -905,7 +905,13 @@ export function Workspace(props: { project: string; user: User; file: string | u
                 canManage={canManage()}
                 online={online()}
                 onSaved={(cp) => say(`Saved checkpoint “${cp.name ?? "Checkpoint"}”.`)}
-                onRestored={(res) => say(`Restored “${res.restored.name ?? "checkpoint"}”. Undo in the editor takes it back.`)}
+                onRestored={(res) =>
+                  say(
+                    res.safety_checkpoint_id
+                      ? `Restored “${res.restored.name ?? "checkpoint"}”. A safety checkpoint was saved in History so you can revert it.`
+                      : `Restored “${res.restored.name ?? "checkpoint"}”.`,
+                  )
+                }
                 actions={(a) => (historyActions = a)}
               />
             </Match>

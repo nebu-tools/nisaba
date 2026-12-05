@@ -429,6 +429,10 @@ pub struct CheckpointRestoreResult {
     /// differed from the latest checkpoint.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub safety_checkpoint: Option<Checkpoint>,
+    /// ID of the automatic safety checkpoint saved before restoring, or `null`
+    /// when the document already matched the latest checkpoint.
+    #[serde(default)]
+    pub safety_checkpoint_id: Option<String>,
 }
 
 /// The query of `GET /api/projects/{project}/export.pdf`.

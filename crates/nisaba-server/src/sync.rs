@@ -63,12 +63,19 @@ struct Activity {
     first_edit: Option<Instant>,
 }
 
+/// One open project entry in [`Rooms`]: its lazily-initialized room slot paired
+/// with its automatic-checkpoint activity under the same lock.
+#[derive(Default)]
+struct Entry {
+    slot: Slot,
+    activity: Activity,
+}
+
 /// The open rooms, one per project.
 #[derive(Clone)]
 pub struct Rooms {
     store: Arc<Store>,
-    open: Arc<Mutex<HashMap<String, Slot>>>,
-    activity: Arc<Mutex<HashMap<String, Activity>>>,
+    open: Arc<Mutex<HashMap<String, Entry>>>,
     auto_checkpoint_interval: Duration,
     /// Bytes that unfinished multi-part frames may hold across all sockets.
     transfers: Arc<Semaphore>,
@@ -95,7 +102,6 @@ impl Rooms {
         Self {
             store: Arc::new(store),
             open: Arc::default(),
-            activity: Arc::default(),
             auto_checkpoint_interval,
             transfers: Arc::new(Semaphore::new(transfer_bytes.min(Semaphore::MAX_PERMITS))),
             stopping: Arc::new(watch::channel(false).0),
@@ -110,7 +116,7 @@ impl Rooms {
         if stopping {
             return Err(SyncError::Closed);
         }
-        let slot = Arc::clone(self.lock().entry(project.to_owned()).or_default());
+        let slot = Arc::clone(&self.lock().entry(project.to_owned()).or_default().slot);
         let room = slot
             .get_or_try_init(|| async {
                 Room::open(project, Arc::clone(&self.store), crate::limits::room())
@@ -126,7 +132,7 @@ impl Rooms {
                 let mut open = self.lock();
                 if open
                     .get(project)
-                    .is_some_and(|s| Arc::ptr_eq(s, &slot) && s.get().is_none())
+                    .is_some_and(|e| Arc::ptr_eq(&e.slot, &slot) && e.slot.get().is_none())
                 {
                     open.remove(project);
                 }
@@ -138,9 +144,8 @@ impl Rooms {
     /// Closes and forgets the room of a deleted project. Waits for the
     /// update it is writing.
     pub async fn evict(&self, project: &str) {
-        self.activity_lock().remove(project);
-        let slot = self.lock().remove(project);
-        if let Some(room) = slot.as_ref().and_then(|s| s.get()) {
+        let entry = self.lock().remove(project);
+        if let Some(room) = entry.as_ref().and_then(|e| e.slot.get()) {
             room.close().await;
         }
     }
@@ -151,68 +156,77 @@ impl Rooms {
     #[must_use]
     pub fn sweep(&self) -> usize {
         let mut open = self.lock();
-        let before = open.len();
-        let mut removed = Vec::new();
-        open.retain(|project, slot| {
-            let keep = match slot.get() {
+        let mut removed = 0;
+        open.retain(|_, entry| {
+            let keep = match entry.slot.get() {
                 Some(room) => Arc::strong_count(room) > 1 || room.is_compacting(),
-                None => Arc::strong_count(slot) > 1,
+                None => Arc::strong_count(&entry.slot) > 1,
             };
             if !keep {
-                removed.push(project.clone());
+                removed += 1;
             }
             keep
         });
-        drop(open);
-        if !removed.is_empty() {
-            let mut activity = self.activity_lock();
-            for project in removed {
-                activity.remove(&project);
-            }
-        }
-        before - self.len()
+        removed
     }
 
     /// Records that an update was accepted in `project`, starting the
     /// automatic-checkpoint timer if one is not already running.
     pub fn note_edit(&self, project: &str, edits: u64) {
-        let mut map = self.activity_lock();
-        let entry = map.entry(project.to_owned()).or_default();
-        if edits > entry.checkpointed_edits && entry.first_edit.is_none() {
-            entry.first_edit = Some(Instant::now());
+        let mut open = self.lock();
+        let Some(entry) = open.get_mut(project) else {
+            return;
+        };
+        if edits > entry.activity.checkpointed_edits && entry.activity.first_edit.is_none() {
+            entry.activity.first_edit = Some(Instant::now());
         }
     }
 
-    /// Records that `project` has been checkpointed at `edits`, resetting its
-    /// automatic-checkpoint timer.
-    pub fn note_checkpointed(&self, project: &str, edits: u64) {
-        let mut map = self.activity_lock();
-        let entry = map.entry(project.to_owned()).or_default();
-        if edits >= entry.checkpointed_edits {
-            entry.checkpointed_edits = edits;
-            entry.first_edit = None;
+    /// Records that `project` has been checkpointed at `edits`, advancing its
+    /// watermark and clearing or preserving its automatic-checkpoint timer
+    /// depending on whether newer edits already exist in `room`.
+    pub fn note_checkpointed(&self, project: &str, room: &ProjectRoom, edits: u64) {
+        let current_edits = room.edits();
+        let mut open = self.lock();
+        let Some(entry) = open.get_mut(project) else {
+            return;
+        };
+        if !entry
+            .slot
+            .get()
+            .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), room))
+        {
+            return;
+        }
+        if edits >= entry.activity.checkpointed_edits {
+            entry.activity.checkpointed_edits = edits;
+        }
+        if current_edits > entry.activity.checkpointed_edits {
+            if entry.activity.first_edit.is_none() {
+                entry.activity.first_edit = Some(Instant::now());
+            }
+        } else {
+            entry.activity.first_edit = None;
         }
     }
 
     /// Saves an automatic checkpoint for `project` when uncheckpointed edits
     /// occurred in `room` (for example, when the last client leaves).
     pub async fn checkpoint_if_dirty(&self, project: &str, room: &ProjectRoom) {
-        let edits = room.edits();
+        let (frontiers, edits) = room.frontiers_and_edits();
         let dirty = {
-            let mut map = self.activity_lock();
-            let entry = map.entry(project.to_owned()).or_default();
-            if edits > entry.checkpointed_edits {
-                entry.checkpointed_edits = edits;
-                entry.first_edit = None;
-                true
-            } else {
-                false
-            }
+            let open = self.lock();
+            open.get(project).is_some_and(|entry| {
+                entry
+                    .slot
+                    .get()
+                    .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), room))
+                    && edits > entry.activity.checkpointed_edits
+            })
         };
         if !dirty {
             return;
         }
-        let frontiers = room.frontiers();
         let store = Arc::clone(&self.store);
         let project_id = project.to_owned();
         match tokio::task::spawn_blocking(move || {
@@ -227,13 +241,18 @@ impl Rooms {
         .await
         {
             Ok(Ok(Some(_))) => {
+                self.note_checkpointed(project, room, edits);
                 tracing::debug!(project, "saved automatic checkpoint");
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => {
+                self.note_checkpointed(project, room, edits);
+            }
             Ok(Err(e)) => {
+                self.note_edit(project, edits);
                 tracing::warn!(project, error = %e, "failed to save automatic checkpoint");
             }
             Err(e) => {
+                self.note_edit(project, edits);
                 tracing::warn!(project, error = %e, "automatic checkpoint task failed");
             }
         }
@@ -244,14 +263,12 @@ impl Rooms {
     pub async fn checkpoint_due(&self) {
         let candidates: Vec<(String, Arc<ProjectRoom>)> = {
             let open = self.lock();
-            let activity = self.activity_lock();
             open.iter()
-                .filter_map(|(project, slot)| {
-                    let room = slot.get()?;
-                    let act = activity.get(project)?;
-                    let since = act.first_edit?;
+                .filter_map(|(project, entry)| {
+                    let room = entry.slot.get()?;
+                    let since = entry.activity.first_edit?;
                     if since.elapsed() >= self.auto_checkpoint_interval
-                        && room.edits() > act.checkpointed_edits
+                        && room.edits() > entry.activity.checkpointed_edits
                     {
                         Some((project.clone(), Arc::clone(room)))
                     } else {
@@ -301,7 +318,7 @@ impl Rooms {
         let rooms: Vec<_> = self
             .lock()
             .values()
-            .filter_map(|s| s.get().cloned())
+            .filter_map(|e| e.slot.get().cloned())
             .collect();
         for room in &rooms {
             room.close().await;
@@ -315,14 +332,8 @@ impl Rooms {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
         self.open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn activity_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Activity>> {
-        self.activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -895,5 +906,146 @@ mod tests {
         doc.import(&catch_up).unwrap();
         assert_eq!(doc.get_text("main").to_string(), big);
         assert!(!session.is_finished());
+    }
+
+    #[tokio::test]
+    async fn failed_auto_checkpoint_preserves_dirty_state_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .create_account(
+                &crate::api::User {
+                    id: "u".into(),
+                    email: "u@example.org".into(),
+                    name: "U".into(),
+                    is_admin: false,
+                },
+                "x",
+            )
+            .unwrap()
+            .unwrap();
+        store.create_project("p", "P", "u").unwrap();
+        let rooms =
+            Rooms::with_auto_checkpoint_interval(store.clone(), BUDGET, Duration::from_millis(20));
+
+        let room = rooms.get("p").await.unwrap();
+        room.apply(
+            &edit("hello"),
+            &nisaba_sync::always(nisaba_sync::Role::Editor),
+        )
+        .await
+        .unwrap();
+        rooms.note_edit("p", room.edits());
+
+        // Inject a transient SQLite failure on checkpoint inserts.
+        let conn = rusqlite::Connection::open(dir.path().join("nisaba.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_cp BEFORE INSERT ON checkpoints
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        rooms.checkpoint_due().await;
+        assert!(
+            store.list_checkpoints("p").unwrap().is_empty(),
+            "checkpoint insert should have failed"
+        );
+
+        // Clear the transient failure; the next sweep must retry without any new edit.
+        conn.execute_batch("DROP TRIGGER fail_cp;").unwrap();
+        rooms.checkpoint_due().await;
+        let list = store.list_checkpoints("p").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, CheckpointKind::Auto);
+    }
+
+    #[tokio::test]
+    async fn note_checkpointed_preserves_timer_when_newer_edits_exist() {
+        let s = setup(BUDGET);
+        let rooms = Rooms::with_auto_checkpoint_interval(
+            s.store.clone(),
+            BUDGET,
+            Duration::from_millis(20),
+        );
+        let room = rooms.get("p").await.unwrap();
+        room.apply(
+            &edit("one"),
+            &nisaba_sync::always(nisaba_sync::Role::Editor),
+        )
+        .await
+        .unwrap();
+        let edits_at_manual = room.edits();
+        rooms.note_edit("p", edits_at_manual);
+
+        // Simulate a concurrent edit arriving before note_checkpointed runs for the manual save.
+        room.apply(
+            &edit("two"),
+            &nisaba_sync::always(nisaba_sync::Role::Editor),
+        )
+        .await
+        .unwrap();
+        rooms.note_checkpointed("p", &room, edits_at_manual);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        rooms.checkpoint_due().await;
+        let list = s.store.list_checkpoints("p").unwrap();
+        assert_eq!(
+            list.len(),
+            1,
+            "the edit after the manual checkpoint must still be auto-checkpointed"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_concurrent_room_replacement_never_panics_and_preserves_activity() {
+        let s = setup(BUDGET);
+        let rooms = Rooms::with_auto_checkpoint_interval(
+            s.store.clone(),
+            BUDGET,
+            Duration::from_millis(20),
+        );
+
+        // Open and drop "p" so it is idle and eligible for sweep.
+        let idle = rooms.get("p").await.unwrap();
+        drop(idle);
+        assert_eq!(rooms.sweep(), 1);
+        assert_eq!(rooms.len(), 0);
+
+        // Reopen "p", record an edit, and race sweeps while opening/dropping "q".
+        let active = rooms.get("p").await.unwrap();
+        active
+            .apply(
+                &edit("keep me"),
+                &nisaba_sync::always(nisaba_sync::Role::Editor),
+            )
+            .await
+            .unwrap();
+        rooms.note_edit("p", active.edits());
+
+        let sweeper = rooms.clone();
+        let sweep_task = tokio::spawn(async move {
+            for _ in 0..50 {
+                let _ = sweeper.sweep();
+                tokio::task::yield_now().await;
+            }
+        });
+        let opener = rooms.clone();
+        let open_task = tokio::spawn(async move {
+            for _ in 0..50 {
+                let q = opener.get("q").await.unwrap();
+                drop(q);
+                tokio::task::yield_now().await;
+            }
+        });
+        sweep_task.await.unwrap();
+        open_task.await.unwrap();
+
+        // Active room "p" must still have its activity intact and auto-checkpoint when due.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        rooms.checkpoint_due().await;
+        let list = s.store.list_checkpoints("p").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, CheckpointKind::Auto);
     }
 }

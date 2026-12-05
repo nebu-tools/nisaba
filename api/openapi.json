@@ -361,10 +361,19 @@
               }
             ],
             "description": "The automatic safety checkpoint saved before restoring, if the document\ndiffered from the latest checkpoint."
+          },
+          "safety_checkpoint_id": {
+            "default": null,
+            "description": "ID of the automatic safety checkpoint saved before restoring, or `null`\nwhen the document already matched the latest checkpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "restored"
+          "restored",
+          "safety_checkpoint_id"
         ],
         "type": "object"
       },

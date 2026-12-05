@@ -102,6 +102,20 @@ async fn manual_checkpoints_roles_diff_and_non_destructive_restore() {
         assert_eq!(list[0]["id"], v1_id);
     }
 
+    // Restoring when current frontiers already match the latest checkpoint
+    // creates no safety checkpoint and returns safety_checkpoint_id: null.
+    let res_noop = owner
+        .post(format!(
+            "{base}/api/projects/{project}/checkpoints/{v1_id}/restore"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_noop.status(), 200);
+    let restored_noop: Value = res_noop.json().await.unwrap();
+    assert!(restored_noop["safety_checkpoint_id"].is_null());
+    assert!(restored_noop.get("safety_checkpoint").is_none());
+
     // Connect a live peer and edit: modify main.typ, delete notes.typ, add extra.typ.
     let mut peer = Peer::connect(base, &owner_cookie, &project, 101).await;
     {
@@ -180,6 +194,7 @@ async fn manual_checkpoints_roles_diff_and_non_destructive_restore() {
     let safety = &restored["safety_checkpoint"];
     assert_eq!(safety["kind"], "restore");
     let safety_id = safety["id"].as_str().unwrap().to_owned();
+    assert_eq!(restored["safety_checkpoint_id"], safety_id);
 
     // Live peer receives the restore as a single normal Frame::Update!
     let In::Frame(Frame::Update(_)) = peer.recv().await else {

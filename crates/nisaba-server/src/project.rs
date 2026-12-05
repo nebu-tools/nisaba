@@ -8,9 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use loro::cursor::{Cursor, Side};
 use loro::{
-    ExportMode, Frontiers, LoroDoc, LoroMap, LoroText, LoroValue, TextDelta, UpdateOptions,
-    ValueOrContainer, VersionVector,
+    ContainerTrait as _, ExportMode, Frontiers, LoroDoc, LoroMap, LoroText, LoroValue, TextDelta,
+    UpdateOptions, ValueOrContainer, VersionVector,
 };
 
 use crate::api::{CheckpointFileDiff, CheckpointFileStatus, FileEntry, View};
@@ -19,6 +20,7 @@ use crate::limits::PATH_MAX;
 pub const FILES: &str = "files";
 pub const REFERENCES: &str = "references";
 pub const SETTINGS: &str = "settings";
+pub const THREADS: &str = "threads";
 
 /// Reads the project's `references` map and renders it as Hayagriva YAML
 /// (`references.yml`) using `pinakes`. Returns `None` when the map has no
@@ -478,73 +480,12 @@ pub fn build_restore_update(
     }
 
     let before: VersionVector = doc.oplog_vv();
+    let replaced_text_files =
+        reconcile_files(&doc, target_files).map_err(RestoreError::Internal)?;
 
-    // Reconcile `files` map.
-    let files_map = doc.get_map(FILES);
-    let mut current_ids = Vec::new();
-    files_map.for_each(|id, _| current_ids.push(id.to_owned()));
-    for id in current_ids {
-        if !target_files.contains_key(&id) {
-            files_map
-                .delete(&id)
-                .map_err(|e| RestoreError::Internal(e.to_string()))?;
-        }
-    }
-
-    for (id, tf) in target_files {
-        let existing_entry = match files_map.get(&id) {
-            Some(ValueOrContainer::Container(loro::Container::Map(m))) => Some(m),
-            _ => None,
-        };
-        let entry = match existing_entry {
-            Some(m) => m,
-            None => files_map
-                .insert_container(&id, LoroMap::new())
-                .map_err(|e| RestoreError::Internal(e.to_string()))?,
-        };
-        let cur_path = match entry.get("path") {
-            Some(ValueOrContainer::Value(LoroValue::String(p))) => Some(p.to_string()),
-            _ => None,
-        };
-        if cur_path.as_deref() != Some(tf.path.as_str()) {
-            entry
-                .insert("path", tf.path.as_str())
-                .map_err(|e| RestoreError::Internal(e.to_string()))?;
-        }
-        if let Some(target_text) = tf.text {
-            if entry.get("hash").is_some() {
-                entry
-                    .delete("hash")
-                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
-            }
-            let text_container = match entry.get("text") {
-                Some(ValueOrContainer::Container(loro::Container::Text(t))) => t,
-                _ => entry
-                    .insert_container("text", LoroText::new())
-                    .map_err(|e| RestoreError::Internal(e.to_string()))?,
-            };
-            if text_container.to_string() != target_text {
-                text_container
-                    .update(&target_text, UpdateOptions::default())
-                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
-            }
-            sync_text_marks(&text_container, &tf.marks).map_err(RestoreError::Internal)?;
-        } else if let Some(target_hash) = tf.hash {
-            if entry.get("text").is_some() {
-                entry
-                    .delete("text")
-                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
-            }
-            let cur_hash = match entry.get("hash") {
-                Some(ValueOrContainer::Value(LoroValue::String(h))) => Some(h.to_string()),
-                _ => None,
-            };
-            if cur_hash.as_deref() != Some(target_hash.as_str()) {
-                entry
-                    .insert("hash", target_hash.as_str())
-                    .map_err(|e| RestoreError::Internal(e.to_string()))?;
-            }
-        }
+    if !replaced_text_files.is_empty() {
+        doc.commit();
+        reanchor_threads(&doc, &target, &replaced_text_files).map_err(RestoreError::Internal)?;
     }
 
     // Reconcile `references` map (flat key -> LoroValue).
@@ -560,6 +501,193 @@ pub fn build_restore_update(
     }
     doc.export(ExportMode::updates(&before))
         .map_err(|e| RestoreError::Internal(e.to_string()))
+}
+
+fn reconcile_files(
+    doc: &LoroDoc,
+    target_files: HashMap<String, TargetFile>,
+) -> Result<HashMap<String, LoroText>, String> {
+    let files_map = doc.get_map(FILES);
+    let mut current_ids = Vec::new();
+    files_map.for_each(|id, _| current_ids.push(id.to_owned()));
+    for id in current_ids {
+        if !target_files.contains_key(&id) {
+            files_map.delete(&id).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut replaced_text_files: HashMap<String, LoroText> = HashMap::new();
+    for (id, tf) in target_files {
+        let existing_entry = match files_map.get(&id) {
+            Some(ValueOrContainer::Container(loro::Container::Map(m))) => Some(m),
+            _ => None,
+        };
+        let entry = match existing_entry {
+            Some(m) => m,
+            None => files_map
+                .insert_container(&id, LoroMap::new())
+                .map_err(|e| e.to_string())?,
+        };
+        let cur_path = match entry.get("path") {
+            Some(ValueOrContainer::Value(LoroValue::String(p))) => Some(p.to_string()),
+            _ => None,
+        };
+        if cur_path.as_deref() != Some(tf.path.as_str()) {
+            entry
+                .insert("path", tf.path.as_str())
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(target_text) = tf.text {
+            if entry.get("hash").is_some() {
+                entry.delete("hash").map_err(|e| e.to_string())?;
+            }
+            let (text_container, replaced) = match entry.get("text") {
+                Some(ValueOrContainer::Container(loro::Container::Text(t))) => (t, false),
+                _ => (
+                    entry
+                        .insert_container("text", LoroText::new())
+                        .map_err(|e| e.to_string())?,
+                    true,
+                ),
+            };
+            if text_container.to_string() != target_text {
+                text_container
+                    .update(&target_text, UpdateOptions::default())
+                    .map_err(|e| e.to_string())?;
+            }
+            sync_text_marks(&text_container, &tf.marks)?;
+            if replaced {
+                replaced_text_files.insert(id, text_container);
+            }
+        } else if let Some(target_hash) = tf.hash {
+            if entry.get("text").is_some() {
+                entry.delete("text").map_err(|e| e.to_string())?;
+            }
+            let cur_hash = match entry.get("hash") {
+                Some(ValueOrContainer::Value(LoroValue::String(h))) => Some(h.to_string()),
+                _ => None,
+            };
+            if cur_hash.as_deref() != Some(target_hash.as_str()) {
+                entry
+                    .insert("hash", target_hash.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(replaced_text_files)
+}
+
+/// Re-anchors comment threads whose file received a new `LoroText` container
+/// during restore (e.g. a file that was deleted after the checkpoint and
+/// recreated by restore). Threads whose cursors resolve on the target
+/// checkpoint's `LoroText` container are re-anchored at those exact Unicode
+/// offsets on the new container; threads created after the checkpoint whose
+/// anchor cannot be resolved on the target text collapse to offset 0 on the new
+/// container so they appear under "Text removed" instead of pointing at a dead
+/// container.
+fn reanchor_threads(
+    doc: &LoroDoc,
+    target: &LoroDoc,
+    replaced_text_files: &HashMap<String, LoroText>,
+) -> Result<(), String> {
+    let threads_map = doc.get_map(THREADS);
+    let target_threads = target.get_map(THREADS);
+    let target_files = target.get_map(FILES);
+
+    let mut to_reanchor: Vec<(String, String, LoroMap)> = Vec::new();
+    threads_map.for_each(|tid, val| {
+        let ValueOrContainer::Container(loro::Container::Map(thread)) = val else {
+            return;
+        };
+        let Some(ValueOrContainer::Value(LoroValue::String(file_id))) = thread.get("file") else {
+            return;
+        };
+        if replaced_text_files.contains_key(file_id.as_str()) {
+            to_reanchor.push((tid.to_owned(), file_id.to_string(), thread));
+        }
+    });
+
+    for (tid, file_id, thread) in to_reanchor {
+        let new_text = &replaced_text_files[&file_id];
+        let target_text = match target_files.get(&file_id) {
+            Some(ValueOrContainer::Container(loro::Container::Map(entry))) => {
+                match entry.get("text") {
+                    Some(ValueOrContainer::Container(loro::Container::Text(t))) => Some(t),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        let start_bytes = match thread.get("start") {
+            Some(ValueOrContainer::Value(LoroValue::Binary(b))) => Some(b),
+            _ => None,
+        };
+        let end_bytes = match thread.get("end") {
+            Some(ValueOrContainer::Value(LoroValue::Binary(b))) => Some(b),
+            _ => None,
+        };
+        let quote = match thread.get("quote") {
+            Some(ValueOrContainer::Value(LoroValue::String(q))) => Some(q.to_string()),
+            _ => None,
+        };
+
+        let existed_at_target = target_threads.get(&tid).is_some();
+        let resolved = target_text.as_ref().and_then(|tt| {
+            let start_c = Cursor::decode(start_bytes.as_deref()?).ok()?;
+            let end_c = Cursor::decode(end_bytes.as_deref()?).ok()?;
+            if start_c.container != tt.id() || end_c.container != tt.id() {
+                return None;
+            }
+            let s = target.get_cursor_pos(&start_c).ok()?.current.pos;
+            let e = target.get_cursor_pos(&end_c).ok()?.current.pos;
+            let max_len = new_text.len_unicode();
+            let s = s.min(max_len);
+            let e = e.min(max_len);
+            let (start_pos, end_pos) = if s <= e { (s, e) } else { (e, s) };
+            if !existed_at_target
+                && let Some(ref q) = quote
+                && !q.is_empty()
+            {
+                let target_str = tt.to_string();
+                let slice: String = target_str
+                    .chars()
+                    .skip(start_pos)
+                    .take(end_pos - start_pos)
+                    .collect();
+                if slice != *q {
+                    return None;
+                }
+            }
+            Some((start_pos, end_pos))
+        });
+
+        let (new_start, new_end) = if let Some((start_pos, end_pos)) = resolved {
+            (
+                new_text
+                    .get_cursor(start_pos, Side::Right)
+                    .or_else(|| new_text.get_cursor(start_pos, Side::Middle)),
+                new_text
+                    .get_cursor(end_pos, Side::Left)
+                    .or_else(|| new_text.get_cursor(end_pos, Side::Middle)),
+            )
+        } else {
+            let collapsed = new_text
+                .get_cursor(0, Side::Middle)
+                .or_else(|| new_text.get_cursor(0, Side::Right));
+            (collapsed.clone(), collapsed)
+        };
+
+        let encoded_start = new_start.map_or_else(Vec::new, |c| c.encode());
+        let encoded_end = new_end.map_or_else(Vec::new, |c| c.encode());
+        thread
+            .insert("start", encoded_start)
+            .map_err(|e| e.to_string())?;
+        thread
+            .insert("end", encoded_end)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn reconcile_flat_map(current: &LoroMap, target: &LoroMap) -> Result<(), String> {
@@ -747,5 +875,124 @@ mod tests {
         assert_eq!(original.text, "Start  End");
         // "End" in original is UTF-16 [7, 10) -> original UTF-16 [21, 24)
         assert_eq!(original.to_original_range(7, 10), (21, 24));
+    }
+
+    #[test]
+    fn restore_deleted_file_reanchors_comment_cursors_and_tracks_prefix_inserts() {
+        let doc = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&doc);
+
+        // 1. Create file + text.
+        let files = doc.get_map(FILES);
+        let entry = files.insert_container("f1", LoroMap::new()).unwrap();
+        entry.insert("path", "main.typ").unwrap();
+        let text = entry.insert_container("text", LoroText::new()).unwrap();
+        text.insert(0, "Hello world, crabs live here.").unwrap();
+        doc.commit();
+
+        // 2. Create comment thread t1 anchored on "crabs" (Unicode offsets 13..18).
+        let threads = doc.get_map(THREADS);
+        let t1 = threads.insert_container("t1", LoroMap::new()).unwrap();
+        t1.insert("file", "f1").unwrap();
+        let s1 = text.get_cursor(13, Side::Right).unwrap();
+        let e1 = text.get_cursor(18, Side::Left).unwrap();
+        t1.insert("start", s1.encode()).unwrap();
+        t1.insert("end", e1.encode()).unwrap();
+        t1.insert("quote", "crabs").unwrap();
+        t1.insert("resolved", false).unwrap();
+        doc.commit();
+
+        // 3. Save checkpoint frontiers.
+        let checkpoint_frontiers = doc.oplog_frontiers().encode();
+
+        // 4. Add text after checkpoint and anchor thread t2 on that new text.
+        let tail_start = text.len_unicode();
+        text.insert(tail_start, " Extra tail.").unwrap();
+        doc.commit();
+        let t2 = threads.insert_container("t2", LoroMap::new()).unwrap();
+        t2.insert("file", "f1").unwrap();
+        let s2 = text.get_cursor(tail_start + 7, Side::Right).unwrap();
+        let e2 = text.get_cursor(tail_start + 11, Side::Left).unwrap();
+        t2.insert("start", s2.encode()).unwrap();
+        t2.insert("end", e2.encode()).unwrap();
+        t2.insert("quote", "tail").unwrap();
+        t2.insert("resolved", false).unwrap();
+        doc.commit();
+
+        // 5. Delete the file.
+        files.delete("f1").unwrap();
+        doc.commit();
+
+        // 6. Restore to the checkpoint.
+        let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+        let update = build_restore_update(&snapshot, &checkpoint_frontiers, |_| Ok(true)).unwrap();
+        assert!(!update.is_empty());
+        doc.import(&update).unwrap();
+
+        // 7. Insert prefix text into the newly restored LoroText container.
+        let ValueOrContainer::Container(loro::Container::Map(restored_entry)) =
+            doc.get_map(FILES).get("f1").unwrap()
+        else {
+            panic!("restored file entry missing");
+        };
+        let ValueOrContainer::Container(loro::Container::Text(restored_text)) =
+            restored_entry.get("text").unwrap()
+        else {
+            panic!("restored file text missing");
+        };
+        let prefix = "PREFIX: ";
+        restored_text.insert(0, prefix).unwrap();
+        doc.commit();
+
+        // 8. Verify t1 moved by prefix length and still anchors "crabs" on the new container.
+        let ValueOrContainer::Container(loro::Container::Map(t1_after)) =
+            doc.get_map(THREADS).get("t1").unwrap()
+        else {
+            panic!("t1 missing");
+        };
+        let ValueOrContainer::Value(LoroValue::Binary(s1_bytes)) = t1_after.get("start").unwrap()
+        else {
+            panic!("t1 start missing");
+        };
+        let ValueOrContainer::Value(LoroValue::Binary(e1_bytes)) = t1_after.get("end").unwrap()
+        else {
+            panic!("t1 end missing");
+        };
+        let c_start = Cursor::decode(&s1_bytes).unwrap();
+        let c_end = Cursor::decode(&e1_bytes).unwrap();
+        assert_eq!(c_start.container, restored_text.id());
+        assert_eq!(c_end.container, restored_text.id());
+        let p_start = doc.get_cursor_pos(&c_start).unwrap().current.pos;
+        let p_end = doc.get_cursor_pos(&c_end).unwrap().current.pos;
+        assert_eq!(p_start, 13 + prefix.chars().count());
+        assert_eq!(p_end, 18 + prefix.chars().count());
+        let full = restored_text.to_string();
+        let anchored: String = full.chars().skip(p_start).take(p_end - p_start).collect();
+        assert_eq!(anchored, "crabs");
+
+        // 9. Verify t2 (created after checkpoint on text not in checkpoint) collapsed to 0..0 on the new container.
+        let ValueOrContainer::Container(loro::Container::Map(t2_after)) =
+            doc.get_map(THREADS).get("t2").unwrap()
+        else {
+            panic!("t2 missing");
+        };
+        let ValueOrContainer::Value(LoroValue::Binary(s2_bytes)) = t2_after.get("start").unwrap()
+        else {
+            panic!("t2 start missing");
+        };
+        let ValueOrContainer::Value(LoroValue::Binary(e2_bytes)) = t2_after.get("end").unwrap()
+        else {
+            panic!("t2 end missing");
+        };
+        let post_start_cursor = Cursor::decode(&s2_bytes).unwrap();
+        let post_end_cursor = Cursor::decode(&e2_bytes).unwrap();
+        assert_eq!(post_start_cursor.container, restored_text.id());
+        assert_eq!(post_end_cursor.container, restored_text.id());
+        let post_start_pos = doc.get_cursor_pos(&post_start_cursor).unwrap().current.pos;
+        let post_end_pos = doc.get_cursor_pos(&post_end_cursor).unwrap().current.pos;
+        assert_eq!(
+            post_start_pos, post_end_pos,
+            "t2 should collapse so it shows under Text removed"
+        );
     }
 }

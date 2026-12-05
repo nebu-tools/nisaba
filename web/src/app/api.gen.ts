@@ -186,6 +186,11 @@ export type CheckpointRestoreResult = {
    * differed from the latest checkpoint.
    */
   safety_checkpoint?: Checkpoint | null
+  /**
+   * ID of the automatic safety checkpoint saved before restoring, or `null`
+   * when the document already matched the latest checkpoint.
+   */
+  safety_checkpoint_id: string | null
 }
 
 /**

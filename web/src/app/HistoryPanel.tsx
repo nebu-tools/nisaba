@@ -38,6 +38,9 @@ export function HistoryPanel(props: {
   const [selectedPath, setSelectedPath] = createSignal<string>()
   const [viewMode, setViewMode] = createSignal<"diff" | "full">("diff")
   const [confirmRestore, setConfirmRestore] = createSignal(false)
+  const [lastRestore, setLastRestore] = createSignal<{ restoredName: string; safetyId: string }>()
+  const [reverting, setReverting] = createSignal(false)
+  const [revertError, setRevertError] = createSignal<string>()
 
   let nameInput: HTMLInputElement | undefined
 
@@ -82,6 +85,8 @@ export function HistoryPanel(props: {
       () => {
         setSelectedId(undefined)
         setDetail(undefined)
+        setLastRestore(undefined)
+        setRevertError(undefined)
         void loadList()
       },
     ),
@@ -144,10 +149,40 @@ export function HistoryPanel(props: {
       params: { project: props.project, checkpoint: d.checkpoint.id },
     })
     setConfirmRestore(false)
+    setRevertError(undefined)
+    if (res.safety_checkpoint_id) {
+      setLastRestore({
+        restoredName: checkpointLabel(res.restored),
+        safetyId: res.safety_checkpoint_id,
+      })
+    } else {
+      setLastRestore(undefined)
+    }
     props.onRestored(res)
     await loadList()
     // Refresh the selected checkpoint detail so the diff reflects the restored state.
     await loadDetail(d.checkpoint.id)
+  }
+
+  const doRevertRestore = async (): Promise<void> => {
+    const info = lastRestore()
+    if (!info || reverting()) return
+    setReverting(true)
+    setRevertError(undefined)
+    try {
+      const res = await call("checkpoint_restore", {
+        params: { project: props.project, checkpoint: info.safetyId },
+      })
+      setLastRestore(undefined)
+      props.onRestored(res)
+      await loadList()
+      const currentSelected = selectedId()
+      if (currentSelected) await loadDetail(currentSelected)
+    } catch (err) {
+      setRevertError(err instanceof ApiFailure ? err.message : "Could not revert restore.")
+    } finally {
+      setReverting(false)
+    }
   }
 
   return (
@@ -196,6 +231,45 @@ export function HistoryPanel(props: {
             )}
           </Show>
         </form>
+      </Show>
+
+      <Show when={lastRestore()}>
+        {(info) => (
+          <div class="history-restore-banner" role="status">
+            <p class="history-restore-text">
+              Restored “{info().restoredName}”. A safety checkpoint was saved before restoring.
+            </p>
+            <div class="history-restore-actions">
+              <Show when={props.canManage}>
+                <button
+                  type="button"
+                  class="quiet small"
+                  disabled={!props.online || reverting()}
+                  onClick={() => void doRevertRestore()}
+                >
+                  {reverting() ? "Reverting…" : "Revert restore"}
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="quiet small"
+                onClick={() => {
+                  setLastRestore(undefined)
+                  setRevertError(undefined)
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+            <Show when={revertError()}>
+              {(msg) => (
+                <p class="field-error" role="alert">
+                  {msg()}
+                </p>
+              )}
+            </Show>
+          </div>
+        )}
       </Show>
 
       <div class="history-scroll">
@@ -427,7 +501,7 @@ export function HistoryPanel(props: {
         {(d) => (
           <Confirm
             title="Restore this version?"
-            text={`This will save a safety checkpoint of the current project first, then restore “${checkpointLabel(d().checkpoint)}” as a live edit. Everyone connected will receive the change and can undo it.`}
+            text={`This will save a safety checkpoint of the current project first, then restore “${checkpointLabel(d().checkpoint)}” as a live edit. Everyone connected will receive the change, and you can revert to the safety checkpoint from History.`}
             action="Restore version"
             onClose={() => setConfirmRestore(false)}
             run={doRestore}
