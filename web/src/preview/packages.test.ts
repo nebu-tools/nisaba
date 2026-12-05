@@ -35,22 +35,16 @@ describe("packageUrl", () => {
   })
 })
 
-describe("applyFile project font loading", () => {
-  function makeCompiler(): FileCompiler & { addedFonts: Uint8Array[] } {
-    const addedFonts: Uint8Array[] = []
+describe("applyFile routing and font paths", () => {
+  function makeCompiler(): FileCompiler {
     return {
-      addedFonts,
       write_text: vi.fn(),
       write_bytes: vi.fn(),
       remove: vi.fn(),
-      add_font_file(bytes: Uint8Array) {
-        addedFonts.push(bytes)
-        return 1
-      },
     }
   }
 
-  it("registers font extensions case-insensitively and ignores non-font assets", () => {
+  it("recognises font extensions case-insensitively and forwards bytes/text/remove to the compiler", () => {
     expect(isFontPath("fonts/Custom.TTF")).toBe(true)
     expect(isFontPath("a.otf")).toBe(true)
     expect(isFontPath("b.ttc")).toBe(true)
@@ -59,25 +53,13 @@ describe("applyFile project font loading", () => {
     expect(isFontPath("web.woff2")).toBe(false)
 
     const compiler = makeCompiler()
-    const seen = new Set<string>()
-    applyFile(compiler, { type: "bytes", path: "fig.png", bytes: new Uint8Array([1, 2, 3]) }, seen)
-    applyFile(compiler, { type: "bytes", path: "fonts/Body.TTF", bytes: new Uint8Array([4, 5, 6]) }, seen)
-    expect(compiler.addedFonts).toHaveLength(1)
-  })
-
-  it("deduplicates repeated writes of the same font bytes", () => {
-    const compiler = makeCompiler()
-    const seen = new Set<string>()
-    const fontA = new Uint8Array([10, 20, 30, 40])
-    const fontB = new Uint8Array([10, 20, 30, 41])
-
-    applyFile(compiler, { type: "bytes", path: "a.ttf", bytes: fontA }, seen)
-    applyFile(compiler, { type: "bytes", path: "a.ttf", bytes: fontA }, seen)
-    applyFile(compiler, { type: "bytes", path: "copy.otf", bytes: fontA }, seen)
-    applyFile(compiler, { type: "bytes", path: "b.ttf", bytes: fontB, hash: "hash-b" }, seen)
-    applyFile(compiler, { type: "bytes", path: "b.ttf", bytes: fontB, hash: "hash-b" }, seen)
-
-    expect(compiler.addedFonts).toHaveLength(2)
+    const bytes = new Uint8Array([4, 5, 6])
+    applyFile(compiler, { type: "text", path: "main.typ", text: "hi" })
+    applyFile(compiler, { type: "bytes", path: "fonts/Body.TTF", bytes })
+    applyFile(compiler, { type: "remove", path: "fonts/Body.TTF" })
+    expect(compiler.write_text).toHaveBeenCalledWith("main.typ", "hi")
+    expect(compiler.write_bytes).toHaveBeenCalledWith("fonts/Body.TTF", bytes)
+    expect(compiler.remove).toHaveBeenCalledWith("fonts/Body.TTF")
   })
 })
 
@@ -199,5 +181,38 @@ describe("compileWithDeps", () => {
 
     expect(result.ok).toBe(false)
     expect(loaded.size).toBe(3)
+  })
+
+  it("counts packages already used in the compile against the cap", async () => {
+    const loaded = new Set<string>()
+    const compiler: DepsCompiler = {
+      set_today: vi.fn(),
+      add_font: vi.fn(),
+      add_package_archive(spec) {
+        loaded.add(spec)
+      },
+      compile() {
+        return JSON.stringify(
+          emptyCompiled({
+            ok: false,
+            used_packages: ["@preview/a:0.1.0", "@preview/b:0.1.0", "@preview/c:0.1.0"],
+            missing_packages: ["@preview/d:0.1.0"],
+          }),
+        )
+      },
+    }
+
+    const fetchPackage = vi.fn(async () => new Uint8Array([1]))
+    const result = await compileWithDeps(compiler, {
+      catalogue: [],
+      cache: memoryPackageCache(),
+      fetchFont: vi.fn(),
+      fetchPackage,
+      maxPackages: 3,
+    })
+
+    expect(result.ok).toBe(false)
+    expect(loaded.size).toBe(0)
+    expect(fetchPackage).not.toHaveBeenCalled()
   })
 })

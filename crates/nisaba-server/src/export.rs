@@ -448,14 +448,6 @@ pub fn embedded_fonts() -> Result<(Vec<FontEntry>, Vec<Vec<u8>>), String> {
     Ok((catalogue, data))
 }
 
-/// Whether a project file is a font Typst may read.
-fn is_font(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    [".ttf", ".otf", ".ttc", ".otc"]
-        .iter()
-        .any(|e| lower.ends_with(e))
-}
-
 /// Compiles a request with `fonts`, the embedded catalogue and its bytes.
 /// The export child runs this; it reads nothing from disk.
 pub fn compile(
@@ -482,11 +474,6 @@ pub fn compile(
     let (year, month, day) = request.today;
     compiler.set_today(year, month, day);
     for (path, contents) in request.files {
-        if is_font(&path)
-            && let FileContents::Bytes(bytes) = &contents
-        {
-            compiler.add_font_file(bytes.clone());
-        }
         compiler.write(&path, contents);
     }
     for (spec, files) in request.packages {

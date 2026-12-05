@@ -13,17 +13,48 @@ pub const PACKAGE_UNPACKED_MAX: u64 = 64 << 20;
 /// The most files a package archive may hold.
 pub const PACKAGE_FILES_MAX: usize = 4096;
 
+/// Wraps a decompressed stream so no tar metadata (GNU long-name/long-link,
+/// PAX extended headers) or skipped entries can allocate past `remaining` bytes.
+struct BudgetReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for BudgetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max = usize::try_from(self.remaining.saturating_add(1)).unwrap_or(usize::MAX);
+        let limit = buf.len().min(max);
+        let n = self.inner.read(&mut buf[..limit])?;
+        if (n as u64) > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("it unpacks to more than {} MiB", PACKAGE_UNPACKED_MAX >> 20),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 /// Unpacks a `.tar.gz` Typst package archive into `(relative_path, bytes)` pairs.
 ///
 /// Refuses archives that exceed [`PACKAGE_MAX`] compressed bytes, unpack to
-/// more than [`PACKAGE_UNPACKED_MAX`] bytes or [`PACKAGE_FILES_MAX`] files,
-/// contain absolute paths, `..` traversal, or symlinks/hardlinks escaping the
-/// package root, or lack a top-level `typst.toml`.
+/// more than [`PACKAGE_UNPACKED_MAX`] bytes (including tar headers and
+/// GNU/PAX metadata) or [`PACKAGE_FILES_MAX`] files, contain absolute paths,
+/// `..` traversal, or symlinks/hardlinks escaping the package root, or lack a
+/// top-level `typst.toml`.
 pub fn unpack(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if bytes.len() > PACKAGE_MAX {
         return Err(format!("it is larger than {} MiB", PACKAGE_MAX >> 20));
     }
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let reader = BudgetReader {
+        inner: flate2::read::GzDecoder::new(bytes),
+        remaining: PACKAGE_UNPACKED_MAX,
+    };
+    let mut archive = tar::Archive::new(reader);
     let mut files = Vec::new();
     let mut total = 0u64;
     for entry in archive.entries().map_err(|e| e.to_string())? {
@@ -216,5 +247,51 @@ mod tests {
         let big = vec![b'a'; usize::try_from(PACKAGE_UNPACKED_MAX).unwrap() + 1];
         let err = unpack(&make_archive(&[("typst.toml", b""), ("big.txt", &big)])).unwrap_err();
         assert!(err.contains("64 MiB"), "{err}");
+    }
+
+    #[test]
+    fn rejects_oversized_gnu_long_link_and_pax_metadata() {
+        // GNU long-link metadata (`K`) exceeding 64 MiB must fail before the
+        // tar parser reads it all into memory.
+        let oversized_len = usize::try_from(PACKAGE_UNPACKED_MAX).unwrap() + (1 << 20);
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut gnu_meta = tar::Header::new_gnu();
+        gnu_meta.set_entry_type(tar::EntryType::GNULongLink);
+        gnu_meta.set_size(oversized_len as u64);
+        gnu_meta.set_mode(0o644);
+        gnu_meta.set_cksum();
+        tar.append(&gnu_meta, std::io::repeat(b'a').take(oversized_len as u64))
+            .unwrap();
+        let mut manifest = tar::Header::new_gnu();
+        manifest.set_size(9);
+        manifest.set_mode(0o644);
+        manifest.set_cksum();
+        tar.append_data(&mut manifest, "typst.toml", &b"[package]"[..])
+            .unwrap();
+        let raw_tar = tar.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&raw_tar).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert!(compressed.len() < PACKAGE_MAX);
+        let err = unpack(&compressed).unwrap_err();
+        assert!(err.contains("64 MiB"), "{err}");
+
+        // PAX extended header (`x`) exceeding 64 MiB must also fail under the
+        // decompressed stream budget.
+        let mut pax_tar = tar::Builder::new(Vec::new());
+        let mut pax_hdr = tar::Header::new_ustar();
+        pax_hdr.set_entry_type(tar::EntryType::XHeader);
+        pax_hdr.set_size(oversized_len as u64);
+        pax_hdr.set_mode(0o644);
+        pax_hdr.set_cksum();
+        pax_tar
+            .append(&pax_hdr, std::io::repeat(b'b').take(oversized_len as u64))
+            .unwrap();
+        let mut gz_pax = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_pax.write_all(&pax_tar.into_inner().unwrap()).unwrap();
+        let compressed_pax = gz_pax.finish().unwrap();
+        assert!(compressed_pax.len() < PACKAGE_MAX);
+        let err_pax = unpack(&compressed_pax).unwrap_err();
+        assert!(err_pax.contains("64 MiB"), "{err_pax}");
     }
 }

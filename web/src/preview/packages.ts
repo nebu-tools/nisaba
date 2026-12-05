@@ -150,14 +150,16 @@ export interface DepsLoader {
 export async function compileWithDeps(compiler: DepsCompiler, deps: DepsLoader): Promise<Compiled> {
   const maxPackages = deps.maxPackages ?? MAX_PACKAGES_PER_COMPILE
   const failedPackages = new Set<string>()
-  let loadedPackages = 0
+  const loadedInPass = new Set<string>()
 
   for (;;) {
     setLocalToday(compiler, deps.now ? deps.now() : new Date())
     const result = JSON.parse(compiler.compile()) as Compiled
     const missingFonts = result.missing_fonts ?? []
     const missingPackages = (result.missing_packages ?? []).filter((spec) => !failedPackages.has(spec))
-    const packagesToLoad = loadedPackages < maxPackages ? missingPackages.slice(0, maxPackages - loadedPackages) : []
+    const activeCount = new Set([...(result.used_packages ?? []), ...loadedInPass]).size
+    const remainingBudget = Math.max(0, maxPackages - activeCount)
+    const packagesToLoad = missingPackages.slice(0, remainingBudget)
 
     if (missingFonts.length === 0 && packagesToLoad.length === 0) return result
 
@@ -193,7 +195,7 @@ export async function compileWithDeps(compiler: DepsCompiler, deps: DepsLoader):
       }
       try {
         compiler.add_package_archive(spec, bytes)
-        loadedPackages++
+        loadedInPass.add(spec)
         progress = true
       } catch {
         failedPackages.add(spec)

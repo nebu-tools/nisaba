@@ -20,7 +20,7 @@
 pub mod packages;
 pub mod references;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use typst::diag::{FileError, FileResult, PackageError, Severity, SourceDiagnostic};
@@ -100,6 +100,23 @@ pub struct Compiled {
     pub missing_fonts: Vec<usize>,
     /// Packages this compile imported and did not have, as `@namespace/name:version`.
     pub missing_packages: Vec<String>,
+    /// Packages registered in the compiler that this compile actually used.
+    pub used_packages: Vec<String>,
+}
+
+/// Maximum distinct Typst packages a single compile may load (matching server export).
+pub const PACKAGES_PER_COMPILE_MAX: usize = 64;
+
+fn is_font_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "ttf" | "otf" | "ttc" | "otc"
+            )
+        })
 }
 
 /// The kind of PDF [`LiveCompiler::pdf`] writes.
@@ -117,6 +134,12 @@ pub struct LiveCompiler {
     world: ProjectWorld,
     entry: String,
     document: Option<PagedDocument>,
+    /// Number of entries in `world.{fonts,faces,infos}` that belong to the host catalogue.
+    catalogue_len: usize,
+    /// Fonts added explicitly via [`LiveCompiler::add_font_file`].
+    extra_fonts: Vec<Font>,
+    /// Project-bundled font files tracked by normalised path so replacement/removal drops old faces.
+    project_fonts: BTreeMap<String, Vec<Font>>,
 }
 
 impl LiveCompiler {
@@ -125,6 +148,7 @@ impl LiveCompiler {
     pub fn new(entry: &str, fonts: &[FontEntry]) -> Result<Self, String> {
         let main = file_id(entry)?;
         let book = FontBook::from_infos(fonts.iter().map(|f| f.info.clone()));
+        let catalogue_len = fonts.len();
         Ok(Self {
             world: ProjectWorld {
                 library: LazyHash::new(Library::builder().build()),
@@ -136,19 +160,46 @@ impl LiveCompiler {
                 infos: fonts.iter().map(|f| f.info.clone()).collect(),
                 missing: Mutex::new(BTreeSet::new()),
                 packages: HashMap::new(),
+                used_packages: Mutex::new(BTreeSet::new()),
                 missing_packages: Mutex::new(BTreeSet::new()),
                 today: None,
             },
             entry: entry.to_owned(),
             document: None,
+            catalogue_len,
+            extra_fonts: Vec::new(),
+            project_fonts: BTreeMap::new(),
         })
     }
 
+    fn rebuild_fonts(&mut self) {
+        self.world.fonts.truncate(self.catalogue_len);
+        self.world.faces.truncate(self.catalogue_len);
+        self.world.infos.truncate(self.catalogue_len);
+        for font in self
+            .extra_fonts
+            .iter()
+            .chain(self.project_fonts.values().flatten())
+        {
+            self.world.infos.push(font.info().clone());
+            self.world.faces.push(font.index());
+            self.world.fonts.push(Some(font.clone()));
+        }
+        self.world.book = LazyHash::new(FontBook::from_infos(self.world.infos.iter().cloned()));
+    }
+
     /// Writes or replaces one file. Writing identical text is free.
+    ///
+    /// Binary files with a font extension (`.ttf`, `.otf`, `.ttc`, `.otc`) are
+    /// tracked by path so replacing or removing them updates the font book.
     pub fn write(&mut self, path: &str, contents: FileContents) {
         let Ok(id) = file_id(path) else { return };
+        let key = id.get().vpath().get_with_slash().to_owned();
         match contents {
             FileContents::Text(text) => {
+                if self.project_fonts.remove(&key).is_some() {
+                    self.rebuild_fonts();
+                }
                 if let Some(Entry::Text(source, bytes)) = self.world.files.get_mut(&id) {
                     if source.text() != text {
                         source.replace(&text);
@@ -162,7 +213,22 @@ impl LiveCompiler {
                 }
             }
             FileContents::Bytes(bytes) => {
-                self.world.files.insert(id, Entry::Bytes(Bytes::new(bytes)));
+                let raw = Bytes::new(bytes);
+                let font_changed = if is_font_path(path) {
+                    let parsed: Vec<Font> = Font::iter(raw.clone()).collect();
+                    if parsed.is_empty() {
+                        self.project_fonts.remove(&key).is_some()
+                    } else {
+                        self.project_fonts.insert(key, parsed);
+                        true
+                    }
+                } else {
+                    self.project_fonts.remove(&key).is_some()
+                };
+                self.world.files.insert(id, Entry::Bytes(raw));
+                if font_changed {
+                    self.rebuild_fonts();
+                }
             }
         }
     }
@@ -170,7 +236,11 @@ impl LiveCompiler {
     /// Removes a file. Removing a missing file does nothing.
     pub fn remove(&mut self, path: &str) {
         if let Ok(id) = file_id(path) {
+            let key = id.get().vpath().get_with_slash().to_owned();
             self.world.files.remove(&id);
+            if self.project_fonts.remove(&key).is_some() {
+                self.rebuild_fonts();
+            }
         }
     }
 
@@ -183,20 +253,18 @@ impl LiveCompiler {
     }
 
     /// Adds every face of a font file that is not in the catalogue, such as
-    /// a font file of the project or one the server administrator added,
-    /// and loads it. Returns how many faces it added; 0 when the bytes are
-    /// not a font Typst reads (TrueType or OpenType, or a collection).
+    /// one the server administrator added, and loads it. Returns how many
+    /// faces it added; 0 when the bytes are not a font Typst reads (TrueType
+    /// or OpenType, or a collection).
     pub fn add_font_file(&mut self, data: Vec<u8>) -> usize {
         let bytes = Bytes::new(data);
         let mut added = 0;
         for font in Font::iter(bytes) {
-            self.world.infos.push(font.info().clone());
-            self.world.faces.push(font.index());
-            self.world.fonts.push(Some(font));
+            self.extra_fonts.push(font);
             added += 1;
         }
         if added > 0 {
-            self.world.book = LazyHash::new(FontBook::from_infos(self.world.infos.iter().cloned()));
+            self.rebuild_fonts();
         }
         added
     }
@@ -243,6 +311,11 @@ impl LiveCompiler {
     pub fn compile(&mut self) -> Compiled {
         self.world.missing.lock().expect("missing fonts").clear();
         self.world
+            .used_packages
+            .lock()
+            .expect("used packages")
+            .clear();
+        self.world
             .missing_packages
             .lock()
             .expect("missing packages")
@@ -284,6 +357,10 @@ impl LiveCompiler {
             std::mem::take(&mut *world.missing_packages.lock().expect("missing packages"))
                 .into_iter()
                 .collect();
+        let used_packages =
+            std::mem::take(&mut *world.used_packages.lock().expect("used packages"))
+                .into_iter()
+                .collect();
         Compiled {
             pages,
             sizes,
@@ -291,6 +368,7 @@ impl LiveCompiler {
             ok,
             missing_fonts,
             missing_packages,
+            used_packages,
         }
     }
 
@@ -362,6 +440,7 @@ struct ProjectWorld {
     infos: Vec<FontInfo>,
     missing: Mutex<BTreeSet<usize>>,
     packages: HashMap<PackageSpec, HashMap<FileId, Entry>>,
+    used_packages: Mutex<BTreeSet<String>>,
     missing_packages: Mutex<BTreeSet<String>>,
     today: Option<Datetime>,
 }
@@ -371,20 +450,34 @@ impl ProjectWorld {
         let rooted = id.get();
         let not_found = || FileError::NotFound(rooted.vpath().get_without_slash().into());
         if let VirtualRoot::Package(spec) = rooted.root() {
-            let Some(files) = self.packages.get(spec) else {
-                self.missing_packages
-                    .lock()
-                    .expect("missing packages")
-                    .insert(spec.to_string());
+            let spec_str = spec.to_string();
+            let mut used = self.used_packages.lock().expect("used packages");
+            let already_used = used.contains(&spec_str);
+            if !already_used && used.len() >= PACKAGES_PER_COMPILE_MAX {
                 return Err(FileError::Package(PackageError::Other(Some(
                     format!(
-                        "package {spec} is not available: the server could not find or \
-                         download it, or this device has no copy of it while offline"
+                        "document imports more than {PACKAGES_PER_COMPILE_MAX} packages; \
+                         {spec} was not loaded"
                     )
                     .into(),
                 ))));
-            };
-            return files.get(&id).ok_or_else(not_found);
+            }
+            if let Some(files) = self.packages.get(spec) {
+                used.insert(spec_str);
+                return files.get(&id).ok_or_else(not_found);
+            }
+            drop(used);
+            self.missing_packages
+                .lock()
+                .expect("missing packages")
+                .insert(spec_str);
+            return Err(FileError::Package(PackageError::Other(Some(
+                format!(
+                    "package {spec} is not available: the server could not find or \
+                     download it, or this device has no copy of it while offline"
+                )
+                .into(),
+            ))));
         }
         self.files.get(&id).ok_or_else(not_found)
     }
@@ -741,5 +834,72 @@ mod packages_fonts_and_archival_pdf {
         assert!(text.contains("2026-11-18"), "not dated by today");
         let plain = c.pdf(PdfKind::Plain).unwrap();
         assert!(!String::from_utf8_lossy(&plain).contains("pdfaid:part"));
+    }
+
+    #[test]
+    fn project_fonts_update_on_replace_and_remove() {
+        let mut c = LiveCompiler::new("main.typ", &[]).unwrap();
+        let fonts: Vec<Vec<u8>> = typst_assets::fonts().take(2).map(<[u8]>::to_vec).collect();
+        let first_family = Font::iter(Bytes::new(fonts[0].clone()))
+            .next()
+            .unwrap()
+            .info()
+            .family
+            .clone();
+        c.write("fonts/custom.ttf", FileContents::Bytes(fonts[0].clone()));
+        assert!(c.world.infos.iter().any(|info| info.family == first_family));
+
+        // Replacing the project font drops the old face(s) and loads the new one(s).
+        let before_count = c.world.infos.len();
+        c.write(
+            "fonts/custom.ttf",
+            FileContents::Bytes(b"not a font".to_vec()),
+        );
+        assert_eq!(c.world.infos.len(), 0);
+        assert!(before_count >= 1);
+
+        // Adding again and removing drops its faces cleanly.
+        c.write("fonts/custom.ttf", FileContents::Bytes(fonts[0].clone()));
+        assert!(c.world.infos.iter().any(|info| info.family == first_family));
+        c.remove("fonts/custom.ttf");
+        assert!(c.world.infos.is_empty());
+    }
+
+    #[test]
+    fn enforces_64_package_cap_across_repeated_compiles() {
+        use std::fmt::Write as _;
+        let mut c = compiler();
+        let mut source = String::new();
+        for i in 0..=PACKAGES_PER_COMPILE_MAX {
+            let name = format!("p{i}");
+            let spec = format!("@preview/{name}:0.1.0");
+            c.add_package(
+                &spec,
+                vec![
+                    (
+                        "typst.toml".into(),
+                        format!(
+                            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\n"
+                        )
+                        .into_bytes(),
+                    ),
+                    ("lib.typ".into(), format!("#let v = {i}\n").into_bytes()),
+                ],
+            )
+            .unwrap();
+            let _ = writeln!(source, "#import \"{spec}\": v as v{i}");
+        }
+        source.push_str("ok\n");
+        c.write("main.typ", FileContents::Text(source));
+
+        let first = c.compile();
+        assert!(!first.ok, "65 packages must fail on compile 1");
+        assert_eq!(first.used_packages.len(), PACKAGES_PER_COMPILE_MAX);
+        assert!(first.missing_packages.is_empty());
+
+        // A second compile on the same long-lived compiler must still reject package 65.
+        let second = c.compile();
+        assert!(!second.ok, "65 packages must still fail on compile 2");
+        assert_eq!(second.used_packages.len(), PACKAGES_PER_COMPILE_MAX);
     }
 }

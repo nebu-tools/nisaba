@@ -56,7 +56,6 @@ async function compilerModule(): Promise<Response> {
 
 let catalogue: FontEntry[] = []
 const packageCache = openPackageCache()
-const seenFonts = new Set<string>()
 const ready: Promise<JsLiveCompiler> = (async () => {
   const [, fonts] = await Promise.all([init({ module_or_path: compilerModule() }), fetchOk("/fonts/fonts.json").then((r) => r.text())])
   catalogue = JSON.parse(fonts) as FontEntry[]
@@ -102,7 +101,7 @@ async function drain(): Promise<void> {
           const yml = references_to_hayagriva(msg.entriesJson)
           if (yml.length > 0) compiler.write_text("references.yml", yml)
           else compiler.remove("references.yml")
-        } else applyFile(compiler, msg, seenFonts)
+        } else applyFile(compiler, msg)
       }
       for (const req of importRequests) handleImportRefs(req)
       for (const req of bibRequests) handleExtractBib(req)
@@ -208,6 +207,14 @@ async function run(compiler: JsLiveCompiler, msg: Extract<ToWorker, { type: "com
       rendered++
     }
   }
-  post({ type: "done", id: msg.id, compileMs, renderMs: performance.now() - t1, rendered, changed: changed.length })
+  post({
+    type: "done",
+    id: msg.id,
+    compileMs,
+    renderMs: performance.now() - t1,
+    rendered,
+    changed: changed.length,
+    hasMissingDeps: (result.missing_packages ?? []).length > 0,
+  })
   reportFetched()
 }

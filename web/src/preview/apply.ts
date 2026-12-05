@@ -7,7 +7,7 @@ export interface FileCompiler {
   write_text(path: string, text: string): void
   write_bytes(path: string, bytes: Uint8Array): void
   remove(path: string): void
-  add_font_file(bytes: Uint8Array): number
+  add_font_file?(bytes: Uint8Array): number
 }
 
 const FONT_EXT = /\.(ttf|otf|ttc|otc)$/i
@@ -17,30 +17,10 @@ export function isFontPath(path: string): boolean {
   return FONT_EXT.test(path)
 }
 
-/** Fast deterministic 64-bit content fingerprint for deduplicating project fonts. */
-export function fontFingerprint(bytes: Uint8Array): string {
-  let h1 = 0x811c9dc5
-  let h2 = 0x9e3779b9
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i]!
-    h1 = Math.imul(h1 ^ b, 0x01000193)
-    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b)
-  }
-  return `${bytes.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`
-}
-
-export function applyFile(compiler: FileCompiler, msg: FileMessage, seenFonts?: Set<string>): void {
+export function applyFile(compiler: FileCompiler, msg: FileMessage): void {
   if (msg.type === "text") compiler.write_text(msg.path, msg.text)
-  else if (msg.type === "bytes") {
-    compiler.write_bytes(msg.path, msg.bytes)
-    if (isFontPath(msg.path)) {
-      const key = msg.hash ?? fontFingerprint(msg.bytes)
-      if (!seenFonts || !seenFonts.has(key)) {
-        seenFonts?.add(key)
-        compiler.add_font_file(msg.bytes)
-      }
-    }
-  } else compiler.remove(msg.path)
+  else if (msg.type === "bytes") compiler.write_bytes(msg.path, msg.bytes)
+  else compiler.remove(msg.path)
 }
 
 /** Sets the compiler's date to the local calendar date (DESIGN.md section 8). */

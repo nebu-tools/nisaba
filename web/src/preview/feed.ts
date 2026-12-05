@@ -133,6 +133,7 @@ export class Feed {
   /** Failures since the last compile that worked; picks the retry delay. */
   private attempt = 0
   private fetches = 0
+  private missingDeps = false
   private stopped = false
   private waiters: { resolve: (id: number) => void; reject: (error: Error) => void }[] = []
 
@@ -163,7 +164,13 @@ export class Feed {
 
   /** Retry now: the Retry button, the browser coming back online. */
   retry(): void {
-    if (this.current.kind === "idle") return
+    if (this.current.kind === "idle") {
+      if (this.missingDeps) {
+        this.missingDeps = false
+        this.compile()
+      }
+      return
+    }
     if (this.current.kind !== "failed") {
       this.dirty = true
       return
@@ -175,11 +182,12 @@ export class Feed {
   }
 
   /** The worker finished compile `id`. */
-  done(id: number): void {
+  done(id: number, hasMissingDeps = false): void {
     // A done of an older compile is ignored.
     if (this.current.kind !== "compiling" || this.current.id !== id) return
     this.host.clearTimer(this.watchdog)
     this.current = { kind: "idle" }
+    this.missingDeps = hasMissingDeps
     // A compile that worked resets the retry delays.
     this.attempt = 0
     if (this.dirty) this.compile()

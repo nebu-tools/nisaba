@@ -316,6 +316,25 @@ describe("the preview feed", () => {
       { type: "compile", id: 2, visible: [], scale: 1 },
     ])
   })
+
+  it("retries an idle compile on reconnect when the previous compile had missing dependencies", () => {
+    const host = new FakeHost()
+    const feed = new Feed(host)
+    feed.changed()
+    host.take()
+    feed.done(1, true)
+    expect(feed.state).toEqual({ kind: "idle" })
+    // Reconnecting (or clicking Retry) compiles again to fetch missing packages.
+    feed.retry()
+    expect(feed.state).toEqual({ kind: "compiling", id: 2 })
+    expect(compiles(host.take())).toEqual([2])
+    feed.done(2, false)
+    expect(feed.state).toEqual({ kind: "idle" })
+    // Once dependencies are satisfied, retry while idle is a no-op.
+    feed.retry()
+    expect(feed.state).toEqual({ kind: "idle" })
+    expect(host.take()).toEqual([])
+  })
 })
 
 /** Every cell of the table at the top of feed.ts. */
