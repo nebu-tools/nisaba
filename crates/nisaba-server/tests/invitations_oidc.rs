@@ -611,6 +611,13 @@ struct MockOidc {
     _task: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MockTokenAuth {
+    Basic,
+    Post,
+    None,
+}
+
 struct MockOidcState {
     issuer: String,
     expected_client_id: String,
@@ -618,8 +625,8 @@ struct MockOidcState {
     /// Value advertised in `token_endpoint_auth_methods_supported` (`None` omits the field,
     /// which defaults to `["client_secret_basic"]` per OIDC Discovery §3).
     auth_methods_supported: Option<Vec<String>>,
-    /// Whether `/token` requires `client_secret_basic` (`true`) or `client_secret_post` (`false`).
-    require_basic_auth: bool,
+    /// Which token endpoint authentication mode `/token` enforces.
+    token_auth: MockTokenAuth,
     key: EcdsaKeyPair,
     wrong_key: EcdsaKeyPair,
     /// Next identity to issue on `/token`.
@@ -653,7 +660,7 @@ impl MockOidc {
             expected_client_id: client_id.into(),
             expected_client_secret: client_secret.into(),
             auth_methods_supported: None,
-            require_basic_auth: true,
+            token_auth: MockTokenAuth::Basic,
             key,
             wrong_key,
             next_sub: "oidc-sub-1".into(),
@@ -754,33 +761,51 @@ async fn mock_token(
         .into_owned()
         .collect();
     let mut s = state.lock().unwrap();
-    if s.require_basic_auth {
-        if params.contains_key("client_secret") {
-            return (StatusCode::BAD_REQUEST, "unexpected client_secret in body").into_response();
+    match s.token_auth {
+        MockTokenAuth::Basic => {
+            if params.contains_key("client_secret") {
+                return (StatusCode::BAD_REQUEST, "unexpected client_secret in body")
+                    .into_response();
+            }
+            let encoded_id: String =
+                url::form_urlencoded::byte_serialize(s.expected_client_id.as_bytes()).collect();
+            let encoded_secret: String =
+                url::form_urlencoded::byte_serialize(s.expected_client_secret.as_bytes()).collect();
+            let expected_hdr = format!(
+                "Basic {}",
+                BASE64_STANDARD.encode(format!("{encoded_id}:{encoded_secret}").as_bytes())
+            );
+            let got_hdr = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if got_hdr != Some(expected_hdr.as_str()) {
+                return (StatusCode::UNAUTHORIZED, "bad basic auth").into_response();
+            }
         }
-        let encoded_id: String =
-            url::form_urlencoded::byte_serialize(s.expected_client_id.as_bytes()).collect();
-        let encoded_secret: String =
-            url::form_urlencoded::byte_serialize(s.expected_client_secret.as_bytes()).collect();
-        let expected_hdr = format!(
-            "Basic {}",
-            BASE64_STANDARD.encode(format!("{encoded_id}:{encoded_secret}").as_bytes())
-        );
-        let got_hdr = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        if got_hdr != Some(expected_hdr.as_str()) {
-            return (StatusCode::UNAUTHORIZED, "bad basic auth").into_response();
+        MockTokenAuth::Post => {
+            if headers.contains_key(header::AUTHORIZATION) {
+                return (StatusCode::BAD_REQUEST, "unexpected authorization header")
+                    .into_response();
+            }
+            if params.get("client_id").map(String::as_str) != Some(s.expected_client_id.as_str())
+                || params.get("client_secret").map(String::as_str)
+                    != Some(s.expected_client_secret.as_str())
+            {
+                return (StatusCode::UNAUTHORIZED, "bad client credentials").into_response();
+            }
         }
-    } else {
-        if headers.contains_key(header::AUTHORIZATION) {
-            return (StatusCode::BAD_REQUEST, "unexpected authorization header").into_response();
-        }
-        if params.get("client_id").map(String::as_str) != Some(s.expected_client_id.as_str())
-            || params.get("client_secret").map(String::as_str)
-                != Some(s.expected_client_secret.as_str())
-        {
-            return (StatusCode::UNAUTHORIZED, "bad client credentials").into_response();
+        MockTokenAuth::None => {
+            if headers.contains_key(header::AUTHORIZATION) {
+                return (StatusCode::BAD_REQUEST, "unexpected authorization header")
+                    .into_response();
+            }
+            if params.contains_key("client_secret") {
+                return (StatusCode::BAD_REQUEST, "unexpected client_secret in body")
+                    .into_response();
+            }
+            if params.get("client_id").map(String::as_str) != Some(s.expected_client_id.as_str()) {
+                return (StatusCode::UNAUTHORIZED, "bad client_id").into_response();
+            }
         }
     }
     let Some(code) = params.get("code") else {
@@ -1385,7 +1410,7 @@ async fn oidc_callback_params_auth_methods_issuer_exact_match_and_has_password()
     {
         let mut s = idp_post.state.lock().unwrap();
         s.auth_methods_supported = Some(vec!["client_secret_post".into()]);
-        s.require_basic_auth = false;
+        s.token_auth = MockTokenAuth::Post;
     }
     idp_post.set_user("sub-post", Some("post@example.org"), Some("Post User"));
     assert_eq!(
@@ -1435,4 +1460,82 @@ async fn oidc_callback_params_auth_methods_issuer_exact_match_and_has_password()
         start_res.headers()["location"].to_str().unwrap(),
         "/?oidc_error=provider_error"
     );
+
+    // 4. Clearing a saved secret via `"client_secret": ""` enables public-client (`none`) auth.
+    let idp_public = MockOidc::start("public-client", "").await;
+    {
+        let mut s = idp_public.state.lock().unwrap();
+        s.auth_methods_supported = Some(vec!["none".into()]);
+        s.token_auth = MockTokenAuth::None;
+    }
+    idp_public.set_user(
+        "sub-public-1",
+        Some("public1@example.org"),
+        Some("Public One"),
+    );
+    let res = admin
+        .put(format!("{base}/api/admin/oidc"))
+        .json(&json!({
+            "issuer": idp_public.issuer,
+            "client_id": "public-client",
+            "client_secret": "",
+            "open_signup": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let pub_cfg: Value = res.json().await.unwrap();
+    assert_eq!(pub_cfg["enabled"], true);
+    assert_eq!(pub_cfg["client_secret_set"], false);
+
+    let pub_visitor1 = no_redirect_client(base);
+    let cb = run_oidc_flow(&pub_visitor1, base, &idp_public, None).await;
+    assert_eq!(cb.status(), 302);
+    assert_eq!(cb.headers()["location"].to_str().unwrap(), "/");
+
+    // 5. Fresh secretless configuration (after DELETE, omitting client_secret) also enables OIDC.
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/admin/oidc"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let res = admin
+        .put(format!("{base}/api/admin/oidc"))
+        .json(&json!({
+            "issuer": idp_public.issuer,
+            "client_id": "public-client",
+            "open_signup": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let fresh_pub_cfg: Value = res.json().await.unwrap();
+    assert_eq!(fresh_pub_cfg["enabled"], true);
+    assert_eq!(fresh_pub_cfg["client_secret_set"], false);
+
+    idp_public.set_user(
+        "sub-public-2",
+        Some("public2@example.org"),
+        Some("Public Two"),
+    );
+    let pub_visitor2 = no_redirect_client(base);
+    let cb = run_oidc_flow(&pub_visitor2, base, &idp_public, None).await;
+    assert_eq!(cb.status(), 302);
+    assert_eq!(cb.headers()["location"].to_str().unwrap(), "/");
+    let sess: Value = pub_visitor2
+        .get(format!("{base}/api/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sess["user"]["email"], "public2@example.org");
+    assert_eq!(sess["oidc_enabled"], true);
 }

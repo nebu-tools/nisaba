@@ -415,8 +415,9 @@ pub const ROUTES: &[Route] = &[
         id: "admin_oidc_put",
         method: "PUT",
         path: "/api/admin/oidc",
-        summary: "Configures or updates OIDC single sign-on. Omit client_secret to keep the \
-                  existing secret.",
+        summary: "Configures or updates OIDC single sign-on. Omit client_secret to keep an \
+                  existing secret or configure a public PKCE client; pass an empty string to \
+                  clear a saved secret.",
         auth: Admin,
         query: None,
         body: Body::Json {

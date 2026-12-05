@@ -60,7 +60,7 @@ impl Store {
             let client_id = read_setting_str(c, OIDC_CLIENT_ID)?.unwrap_or_default();
             let client_secret = read_setting_str(c, OIDC_CLIENT_SECRET)?.unwrap_or_default();
             let open_signup = read_setting_str(c, OIDC_OPEN_SIGNUP)?.as_deref() == Some("1");
-            if issuer.is_empty() || client_id.is_empty() || client_secret.is_empty() {
+            if issuer.is_empty() || client_id.is_empty() {
                 return Ok(None);
             }
             Ok(Some(OidcConfig {
@@ -77,37 +77,40 @@ impl Store {
         Ok(self.oidc_config()?.is_some())
     }
 
-    /// Saves OIDC configuration in one transaction. When `client_secret` is `None`,
-    /// preserves the previously stored secret; returns `Err("client_secret")` if none exists.
+    /// Saves OIDC configuration in one transaction.
+    ///
+    /// - `client_secret: Some("")` clears any saved secret (public PKCE client).
+    /// - `client_secret: Some(s)` stores the new secret `s`.
+    /// - `client_secret: None` preserves the previously stored secret, or stores
+    ///   an empty secret when configuring a public PKCE client.
     pub fn set_oidc_config(
         &self,
         issuer: &str,
         client_id: &str,
         client_secret: Option<&str>,
         open_signup: bool,
-    ) -> StoreResult<Result<OidcConfig, &'static str>> {
+    ) -> StoreResult<OidcConfig> {
         self.write(|c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let secret = match client_secret.filter(|s| !s.is_empty()) {
+            let secret = match client_secret {
                 Some(s) => s.to_owned(),
-                None => {
-                    match read_setting_str(&tx, OIDC_CLIENT_SECRET)?.filter(|s| !s.is_empty()) {
-                        Some(existing) => existing,
-                        None => return Ok(Err("client_secret")),
-                    }
-                }
+                None => read_setting_str(&tx, OIDC_CLIENT_SECRET)?.unwrap_or_default(),
             };
             write_setting_str(&tx, OIDC_ISSUER, issuer)?;
             write_setting_str(&tx, OIDC_CLIENT_ID, client_id)?;
-            write_setting_str(&tx, OIDC_CLIENT_SECRET, &secret)?;
+            if secret.is_empty() {
+                tx.execute("DELETE FROM settings WHERE key = ?1", [OIDC_CLIENT_SECRET])?;
+            } else {
+                write_setting_str(&tx, OIDC_CLIENT_SECRET, &secret)?;
+            }
             write_setting_str(&tx, OIDC_OPEN_SIGNUP, if open_signup { "1" } else { "0" })?;
             tx.commit()?;
-            Ok(Ok(OidcConfig {
+            Ok(OidcConfig {
                 issuer: issuer.to_owned(),
                 client_id: client_id.to_owned(),
                 client_secret: secret,
                 open_signup,
-            }))
+            })
         })
     }
 

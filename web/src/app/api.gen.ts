@@ -502,7 +502,8 @@ export type OidcStartQuery = {
 export type OidcUpdate = {
   client_id: string
   /**
-   * Omit or leave empty to keep the existing client secret when updating.
+   * Optional. Omit to keep an existing secret (or configure a public PKCE client);
+   * pass an empty string to clear a saved secret.
    */
   client_secret?: string | null
   issuer: string
@@ -1048,7 +1049,7 @@ export interface Routes {
     errors: "not_signed_in" | "forbidden" | "not_found" | "internal"
   }
   /**
-   * Configures or updates OIDC single sign-on. Omit client_secret to keep the existing secret.
+   * Configures or updates OIDC single sign-on. Omit client_secret to keep an existing secret or configure a public PKCE client; pass an empty string to clear a saved secret.
    */
   admin_oidc_put: {
     method: "PUT"

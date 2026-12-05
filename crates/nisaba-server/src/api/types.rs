@@ -444,7 +444,8 @@ pub struct AdminOidc {
 pub struct OidcUpdate {
     pub issuer: String,
     pub client_id: String,
-    /// Omit or leave empty to keep the existing client secret when updating.
+    /// Optional. Omit to keep an existing secret (or configure a public PKCE client);
+    /// pass an empty string to clear a saved secret.
     #[serde(default)]
     pub client_secret: Option<String>,
     #[serde(default)]

@@ -63,7 +63,8 @@ pub async fn put_config(
         ));
     }
     let client_secret = match body.client_secret.as_deref() {
-        Some(s) if !s.is_empty() => {
+        Some("") => Some(""),
+        Some(s) => {
             if s.len() > 4096 || s.chars().any(char::is_control) {
                 return Err(Fail::field(
                     "client_secret",
@@ -72,19 +73,11 @@ pub async fn put_config(
             }
             Some(s)
         }
-        _ => None,
+        None => None,
     };
-    let saved = match app.store_ref().set_oidc_config(
-        &issuer,
-        client_id,
-        client_secret,
-        body.open_signup,
-    )? {
-        Ok(c) => c,
-        Err(field) => {
-            return Err(Fail::field(field, "enter a client secret"));
-        }
-    };
+    let saved =
+        app.store_ref()
+            .set_oidc_config(&issuer, client_id, client_secret, body.open_signup)?;
     tracing::info!(by = %caller.user.id, open_signup = saved.open_signup, "OIDC settings updated");
     Ok(axum::Json(admin_view(Some(&saved))).into_response())
 }

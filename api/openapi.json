@@ -1028,7 +1028,7 @@
           },
           "client_secret": {
             "default": null,
-            "description": "Omit or leave empty to keep the existing client secret when updating.",
+            "description": "Optional. Omit to keep an existing secret (or configure a public PKCE client);\npass an empty string to clear a saved secret.",
             "type": [
               "string",
               "null"
@@ -1997,7 +1997,7 @@
             "session": []
           }
         ],
-        "summary": "Configures or updates OIDC single sign-on. Omit client_secret to keep the existing secret.",
+        "summary": "Configures or updates OIDC single sign-on. Omit client_secret to keep an existing secret or configure a public PKCE client; pass an empty string to clear a saved secret.",
         "x-nisaba-auth": "admin"
       }
     },

@@ -90,11 +90,12 @@ export function Admin(props: { user: User }): JSX.Element {
     submit: async (v) => {
       setOidcSaved(false)
       const secret = (v.client_secret ?? "").trim()
+      const clearSecret = v.clear_client_secret === "on"
       await call("admin_oidc_put", {
         body: {
           issuer: (v.issuer ?? "").trim(),
           client_id: (v.client_id ?? "").trim(),
-          ...(secret ? { client_secret: secret } : {}),
+          ...(secret ? { client_secret: secret } : clearSecret ? { client_secret: "" } : {}),
           open_signup: v.open_signup === "on",
         },
       })
@@ -238,10 +239,19 @@ export function Admin(props: { user: User }): JSX.Element {
                     name="client_secret"
                     label="Client secret"
                     type="password"
-                    placeholder={cfg().client_secret_set ? "Saved — leave blank to keep" : ""}
-                    hint={cfg().client_secret_set ? "Leave blank to keep the existing client secret." : "Shared secret from your identity provider."}
+                    placeholder={cfg().client_secret_set ? "Saved — leave blank to keep" : "Optional for public PKCE clients"}
+                    hint={
+                      cfg().client_secret_set
+                        ? "Leave blank to keep the existing client secret."
+                        : "Optional for public PKCE clients; required for confidential clients."
+                    }
                     autocomplete="new-password"
                   />
+                  <Show when={cfg().client_secret_set}>
+                    <label class="check">
+                      <input type="checkbox" name="clear_client_secret" /> Remove saved client secret (public PKCE client)
+                    </label>
+                  </Show>
                   <label class="check">
                     <input type="checkbox" name="open_signup" checked={cfg().open_signup} /> Allow open sign-up without an invitation
                   </label>
