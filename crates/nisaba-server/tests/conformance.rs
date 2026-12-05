@@ -238,6 +238,15 @@ async fn fixture(op: &str) -> Fixture {
         .await
         .unwrap();
     let font = fonts[0]["file"].as_str().unwrap().to_owned();
+    if op == "admin_package_delete" {
+        let res = admin
+            .post(format!("{base}/api/admin/packages"))
+            .json(&json!({"spec": "@preview/shells:0.1.0"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 201);
+    }
     Fixture {
         server,
         _dir: dir,
@@ -269,6 +278,7 @@ fn fill(path: &str, f: &Fixture, missing: bool) -> String {
     .replace("{hash}", if missing { &no_hash } else { &f.hash })
     .replace("{namespace}", "preview")
     .replace("{name}", if missing { "nothing" } else { "shells" })
+    .replace("{version}", "0.1.0")
     .replace("{archive}", "0.1.0.tar.gz")
     .replace("{file}", if missing { "nothing.ttf" } else { &f.font })
 }

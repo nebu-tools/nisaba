@@ -42,11 +42,11 @@ pub const SESSION_RENEW_EVERY: Duration = Duration::from_secs(24 * 3600);
 pub const SESSION_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
 
 /// The largest package archive the server downloads or stores.
-pub const PACKAGE_MAX: usize = 16 << 20;
+pub const PACKAGE_MAX: usize = nisaba_compile_core::packages::PACKAGE_MAX;
 /// The most bytes a package may unpack to.
-pub const PACKAGE_UNPACKED_MAX: u64 = 64 << 20;
+pub const PACKAGE_UNPACKED_MAX: u64 = nisaba_compile_core::packages::PACKAGE_UNPACKED_MAX;
 /// The most files a package may hold.
-pub const PACKAGE_FILES_MAX: usize = 4096;
+pub const PACKAGE_FILES_MAX: usize = nisaba_compile_core::packages::PACKAGE_FILES_MAX;
 /// The most packages one export loads, its imports' imports included.
 pub const PACKAGES_PER_EXPORT: usize = 64;
 /// How long a package download may take.

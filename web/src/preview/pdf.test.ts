@@ -42,6 +42,7 @@ class FakeWorker {
           problems: ok ? [] : [{ severity: "error", message: "syntax error", path: "main.typ", start: 0, end: 7 }],
           ok,
           missing_fonts: [],
+          missing_packages: [],
         })
         this.emit({ type: "done", id: msg.id, compileMs: 1, renderMs: 0, rendered: 0, changed: 1 })
       }

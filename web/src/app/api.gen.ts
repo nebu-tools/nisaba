@@ -13,6 +13,46 @@ export type AccountChange = {
 }
 
 /**
+ * One font face loaded by the server.
+ */
+export type AdminFont = {
+  family: string
+  /**
+   * Catalogue file name (or original file name for custom fonts).
+   */
+  file: string
+  /**
+   * File size in bytes.
+   */
+  size: number
+  /**
+   * `normal`, `italic`, or `oblique`.
+   */
+  style: string
+  /**
+   * Numeric font weight (e.g. 400, 700).
+   */
+  weight: number
+}
+
+/**
+ * `GET /api/admin/fonts`: custom fonts from `DATA/fonts` and bundled Typst defaults.
+ */
+export type AdminFonts = {
+  bundled: Array<AdminFont>
+  custom: Array<AdminFont>
+}
+
+/**
+ * `GET /api/admin/packages`: the server's package download policy and cached packages.
+ */
+export type AdminPackages = {
+  download_enabled: boolean
+  packages: Array<CachedPackage>
+  registry: string
+}
+
+/**
  * Every error the API answers has this shape.
  */
 export type ApiError = {
@@ -53,6 +93,19 @@ export type AssetQuery = {
    * Where the file goes in the project, such as `figures/limpet.png`.
    */
   path: string
+}
+
+/**
+ * One Typst package archive stored in the server's cache.
+ */
+export type CachedPackage = {
+  name: string
+  namespace: string
+  /**
+   * Compressed `.tar.gz` size in bytes.
+   */
+  size: number
+  version: string
 }
 
 /**
@@ -208,6 +261,16 @@ export type NewProject = {
    * 1 to 200 characters.
    */
   name: string
+}
+
+/**
+ * `POST /api/admin/packages`: pre-downloads and caches a package by spec.
+ */
+export type PackageAddRequest = {
+  /**
+   * Package spec such as `@preview/cetz:0.3.4`.
+   */
+  spec: string
 }
 
 /**
@@ -652,6 +715,54 @@ export interface Routes {
     errors: "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "cross_origin" | "payload_too_large" | "too_many_attempts" | "internal" | "busy"
   }
   /**
+   * Custom fonts loaded from DATA/fonts and bundled Typst default fonts.
+   */
+  admin_fonts_list: {
+    method: "GET"
+    path: "/api/admin/fonts"
+    auth: "admin"
+    query: never
+    body: never
+    reply: { 200: AdminFonts }
+    errors: "not_signed_in" | "forbidden" | "not_found" | "internal"
+  }
+  /**
+   * The server's package download policy and cached Typst packages.
+   */
+  admin_packages_list: {
+    method: "GET"
+    path: "/api/admin/packages"
+    auth: "admin"
+    query: never
+    body: never
+    reply: { 200: AdminPackages }
+    errors: "not_signed_in" | "forbidden" | "not_found" | "internal"
+  }
+  /**
+   * Pre-downloads and caches a Typst package from the configured registry.
+   */
+  admin_package_add: {
+    method: "POST"
+    path: "/api/admin/packages"
+    auth: "admin"
+    query: never
+    body: PackageAddRequest
+    reply: { 201: CachedPackage }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal" | "package_unavailable" | "storage_full"
+  }
+  /**
+   * Removes a cached Typst package archive from disk.
+   */
+  admin_package_delete: {
+    method: "DELETE"
+    path: "/api/admin/packages/{namespace}/{name}/{version}"
+    auth: "admin"
+    query: never
+    body: never
+    reply: { 204: void }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "internal"
+  }
+  /**
    * Every account, sorted by email.
    */
   users_list: {
@@ -970,6 +1081,10 @@ export const ROUTES = {
   web_client: { method: "GET", path: "/" },
   account_update: { method: "PATCH", path: "/api/account" },
   password_change: { method: "POST", path: "/api/account/password" },
+  admin_fonts_list: { method: "GET", path: "/api/admin/fonts" },
+  admin_packages_list: { method: "GET", path: "/api/admin/packages" },
+  admin_package_add: { method: "POST", path: "/api/admin/packages" },
+  admin_package_delete: { method: "DELETE", path: "/api/admin/packages/{namespace}/{name}/{version}" },
   users_list: { method: "GET", path: "/api/admin/users" },
   user_create: { method: "POST", path: "/api/admin/users" },
   user_delete: { method: "DELETE", path: "/api/admin/users/{user}" },

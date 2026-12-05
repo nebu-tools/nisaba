@@ -16,11 +16,13 @@ export interface Compiled {
   problems: Problem[]
   ok: boolean
   missing_fonts: number[]
+  missing_packages: string[]
+  used_packages?: string[]
 }
 
 export type ToWorker =
   | { type: "text"; path: string; text: string }
-  | { type: "bytes"; path: string; bytes: Uint8Array }
+  | { type: "bytes"; path: string; bytes: Uint8Array; hash?: string }
   | { type: "remove"; path: string }
   /** Updates the synthesized `references.yml` from `[id, csl_json]` pairs. */
   | { type: "references"; entriesJson: string }
@@ -37,7 +39,7 @@ export type FromWorker =
   | ({ type: "layout"; id: number; changed: number[] } & Compiled)
   /** `id` is the compile whose layout the page belongs to. */
   | { type: "page"; id: number; index: number; bitmap: ImageBitmap }
-  | { type: "done"; id: number; compileMs: number; renderMs: number; rendered: number; changed: number }
+  | { type: "done"; id: number; compileMs: number; renderMs: number; rendered: number; changed: number; hasMissingDeps?: boolean }
   /** The compiler is still downloading: the bytes received so far. */
   | { type: "loading"; received: number }
   /** The answer to a `pdf` request: the file, or why there is none. */

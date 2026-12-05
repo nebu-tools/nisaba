@@ -503,11 +503,31 @@ input[aria-invalid="true"] {
 
 .narrow-section {
   max-width: 27rem;
-  margin-top: 36px;
+  margin-top: 28px;
+}
+
+.narrow-section > h3,
+.admin-subhead {
+  margin: 24px 0 8px;
+  font-size: 16px;
+  font-weight: 600;
 }
 
 .narrow-section > .hint {
   margin: 0 0 14px;
+}
+
+.admin-section {
+  margin-top: 32px;
+}
+
+.admin-section:first-of-type {
+  margin-top: 0;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 13px;
 }
 
 .lead {

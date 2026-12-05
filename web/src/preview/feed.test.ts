@@ -297,7 +297,7 @@ describe("the preview feed", () => {
     ]
     feed.changed()
     expect(host.take()).toEqual([
-      { type: "bytes", path: "x", bytes: new Uint8Array([1]) },
+      { type: "bytes", path: "x", bytes: new Uint8Array([1]), hash: "abc" },
       { type: "compile", id: 3, visible: [], scale: 1 },
     ])
   })
@@ -315,6 +315,25 @@ describe("the preview feed", () => {
       { type: "text", path: "main.typ", text: "newest" },
       { type: "compile", id: 2, visible: [], scale: 1 },
     ])
+  })
+
+  it("retries an idle compile on reconnect when the previous compile had missing dependencies", () => {
+    const host = new FakeHost()
+    const feed = new Feed(host)
+    feed.changed()
+    host.take()
+    feed.done(1, true)
+    expect(feed.state).toEqual({ kind: "idle" })
+    // Reconnecting (or clicking Retry) compiles again to fetch missing packages.
+    feed.retry()
+    expect(feed.state).toEqual({ kind: "compiling", id: 2 })
+    expect(compiles(host.take())).toEqual([2])
+    feed.done(2, false)
+    expect(feed.state).toEqual({ kind: "idle" })
+    // Once dependencies are satisfied, retry while idle is a no-op.
+    feed.retry()
+    expect(feed.state).toEqual({ kind: "idle" })
+    expect(host.take()).toEqual([])
   })
 })
 
@@ -479,6 +498,7 @@ describe("what reaches the screen", () => {
       problems: [],
       ok: true,
       missing_fonts: [],
+      missing_packages: [],
     })
     expect(feed.accepts(layout(1))).toBe(false)
     expect(feed.accepts({ type: "page", id: 1, index: 0, bitmap })).toBe(false)

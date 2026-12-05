@@ -32,9 +32,15 @@ export class Server {
   private child: ChildProcess | undefined
   private port = 0
 
+  constructor(private readonly extraArgs: string[] = []) {}
+
   /** Starts the server; the first start picks a free port and later starts reuse it. */
   async start(): Promise<void> {
-    const child = spawn(binary(), ["serve", "--data", this.data, "--listen", `127.0.0.1:${this.port}`], { stdio: ["ignore", "pipe", "pipe"] })
+    const child = spawn(
+      binary(),
+      ["serve", "--data", this.data, "--listen", `127.0.0.1:${this.port}`, ...this.extraArgs],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    )
     this.child = child
     let log = ""
     child.stderr!.on("data", (chunk) => (log += String(chunk)))

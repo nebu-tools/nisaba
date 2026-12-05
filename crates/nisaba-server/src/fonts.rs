@@ -15,6 +15,7 @@ use std::sync::Arc;
 use nisaba_compile_core::FontEntry;
 use sha2::{Digest, Sha256};
 
+use crate::api::{AdminFont, AdminFonts};
 use crate::store::hex;
 
 pub struct Fonts {
@@ -22,14 +23,35 @@ pub struct Fonts {
     etag: String,
     /// The administrator's fonts, by their name in the catalogue.
     added: HashMap<String, Arc<Vec<u8>>>,
+    /// Structured summary for the administration screen.
+    admin: AdminFonts,
 }
 
 const EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc"];
+
+fn admin_font(entry: &FontEntry, file: String, size: u64) -> AdminFont {
+    AdminFont {
+        family: entry.info.family.clone(),
+        style: format!("{:?}", entry.info.variant.style).to_ascii_lowercase(),
+        weight: entry.info.variant.weight.to_number(),
+        file,
+        size,
+    }
+}
 
 impl Fonts {
     /// The embedded catalogue and every font file in `dir`.
     pub fn load(dir: &Path) -> Result<Self, String> {
         let mut entries = crate::web::embedded_fonts();
+        let mut bundled: Vec<AdminFont> = entries
+            .iter()
+            .map(|entry| {
+                let size =
+                    crate::web::embedded_font(&entry.file).map_or(0, |bytes| bytes.len() as u64);
+                admin_font(entry, entry.file.clone(), size)
+            })
+            .collect();
+        let mut custom = Vec::new();
         let mut added = HashMap::new();
         let mut files: Vec<_> = match std::fs::read_dir(dir) {
             Ok(read) => read.flatten().map(|e| e.path()).collect(),
@@ -48,6 +70,10 @@ impl Fonts {
             };
             let bytes =
                 std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let size = bytes.len() as u64;
+            let orig_name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             let name = format!("{}.{ext}", &hex(&Sha256::digest(&bytes))[..32]);
             let faces = FontEntry::read(&name, &bytes);
             if faces.is_empty() {
@@ -55,15 +81,23 @@ impl Fonts {
                 continue;
             }
             if added.insert(name, Arc::new(bytes)).is_none() {
+                for face in &faces {
+                    custom.push(admin_font(face, orig_name.clone(), size));
+                }
                 entries.extend(faces);
             }
         }
+        let sort_key =
+            |f: &AdminFont| (f.family.clone(), f.weight, f.style.clone(), f.file.clone());
+        custom.sort_by_key(sort_key);
+        bundled.sort_by_key(sort_key);
         let catalogue = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
         let etag = format!("\"{}\"", &hex(&Sha256::digest(catalogue.as_bytes()))[..32]);
         Ok(Self {
             catalogue,
             etag,
             added,
+            admin: AdminFonts { custom, bundled },
         })
     }
 
@@ -76,6 +110,12 @@ impl Fonts {
     #[must_use]
     pub fn catalogue_etag(&self) -> &str {
         &self.etag
+    }
+
+    /// Custom and bundled fonts for the administration endpoint.
+    #[must_use]
+    pub fn admin_list(&self) -> &AdminFonts {
+        &self.admin
     }
 
     /// One font file of the catalogue.

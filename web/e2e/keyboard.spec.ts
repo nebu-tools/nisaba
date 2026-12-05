@@ -16,7 +16,8 @@ test.describe("keyboard only", () => {
     const ada = await world.admin()
     const page = await (await world.context()).newPage()
     await page.goto(world.base)
-    // Sign in: the cursor starts in the email field.
+    // Sign in: wait for the sign-in screen to mount and focus the email field.
+    await expect(page.getByLabel("Email")).toBeFocused()
     await page.keyboard.type(ada.email)
     await page.keyboard.press("Tab")
     await page.keyboard.type(PASSWORD)

@@ -337,7 +337,7 @@ export class Preview {
           })
         }
       })
-      this.feed.done(msg.id)
+      this.feed.done(msg.id, msg.hasMissingDeps)
       for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale() })
     }
   }
