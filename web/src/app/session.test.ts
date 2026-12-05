@@ -95,4 +95,59 @@ describe("cross-tab session synchronization", () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(mod.currentUser()).toBeUndefined()
   })
+
+  it("ignores a delayed older session response after a cross-tab account switch", async () => {
+    const storage = new Map<string, string>()
+    const pending: Array<(res: Response) => void> = []
+
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel)
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => void storage.set(k, v),
+      removeItem: (k: string) => void storage.delete(k),
+    })
+    vi.stubGlobal("window", { addEventListener: () => {} })
+    vi.stubGlobal("document", { visibilityState: "visible", addEventListener: () => {} })
+    vi.stubGlobal("setInterval", () => 0)
+    vi.stubGlobal(
+      "fetch",
+      () =>
+        new Promise<Response>((resolve) => {
+          pending.push(resolve)
+        }),
+    )
+
+    const mod = await import("./session")
+    mod.startSession()
+    expect(pending).toHaveLength(1)
+    const resolveAlice = pending[0]!
+
+    // Before Alice's response arrives, another tab switches to Bob.
+    const peer = new FakeBroadcastChannel("nisaba.session")
+    peer.postMessage({ userId: bob.id })
+    expect(pending).toHaveLength(2)
+    const resolveBob = pending[1]!
+
+    // Bob's refresh resolves first.
+    resolveBob(
+      new Response(JSON.stringify(makeSession(bob)), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 0))
+    expect(mod.currentUser()?.id).toBe(bob.id)
+    expect(JSON.parse(storage.get("nisaba.user") ?? "null")?.id).toBe(bob.id)
+
+    // Now the older Alice response arrives late: it must be discarded.
+    resolveAlice(
+      new Response(JSON.stringify(makeSession(alice)), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 0))
+    expect(mod.currentUser()?.id).toBe(bob.id)
+    expect(JSON.parse(storage.get("nisaba.user") ?? "null")?.id).toBe(bob.id)
+  })
 })

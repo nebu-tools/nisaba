@@ -30,6 +30,7 @@ const [state, setState] = createSignal<SessionState>({ kind: "loading" })
 export const session = state
 
 let askedAt = 0
+let requestSeq = 0
 let retry: ReturnType<typeof setTimeout> | undefined
 let channel: BroadcastChannel | undefined
 
@@ -43,7 +44,8 @@ function broadcastUser(user: User | null): void {
 
 function handleCrossTabUser(otherUserId: string | null): void {
   const currentId = currentUser()?.id ?? null
-  if (otherUserId === currentId) return
+  if (state().kind === "ready" && otherUserId === currentId) return
+  requestSeq++
   if (otherUserId === null) {
     setState({
       kind: "ready",
@@ -77,15 +79,18 @@ function remember(user: User | null): void {
 /** Asks the server who is signed in. Safe to call at any time. */
 export async function refreshSession(): Promise<void> {
   clearTimeout(retry)
+  const seq = ++requestSeq
   try {
     const prevId = currentUser()?.id ?? null
     const answer = await call("session")
+    if (seq !== requestSeq) return
     askedAt = Date.now()
     // An answer without a person forgets them; a failed request does not.
     remember(answer.user)
     setState({ kind: "ready", session: answer, offline: false })
     if ((answer.user?.id ?? null) !== prevId) broadcastUser(answer.user)
   } catch (error) {
+    if (seq !== requestSeq) return
     const message = error instanceof ApiFailure ? error.message : String(error)
     const user = remembered()
     const current = state()
@@ -141,6 +146,8 @@ export const serverUnreachable = (): boolean => {
 }
 
 export async function signOut(everywhere = false): Promise<void> {
+  clearTimeout(retry)
+  requestSeq++
   await call(everywhere ? "logout_everywhere" : "logout")
   remember(null)
   broadcastUser(null)

@@ -69,6 +69,8 @@ export const COMPACT_AFTER = 50
 const MALFORMED_LIMIT = 3
 const BACKOFF_START_MS = 500
 const BACKOFF_MAX_MS = 30_000
+/** Maximum time to wait for `/api/session` account verification before backing off. */
+export const VERIFY_TIMEOUT_MS = 10_000
 
 /** What the client needs from the browser. Tests pass their own. */
 export interface ClientHost {
@@ -92,13 +94,18 @@ export function browserHost(user: string, project: string): ClientHost {
     now: () => Date.now(),
     idle: (f) => (typeof requestIdleCallback === "function" ? requestIdleCallback(f, { timeout: 2_000 }) : setTimeout(f, 200)),
     verifyAccount: async () => {
+      const controller = typeof AbortController === "function" ? new AbortController() : undefined
+      const timer = controller ? setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS) : undefined
       try {
-        const res = await fetch("/api/session", { cache: "no-store" })
+        const res = await fetch("/api/session", { cache: "no-store", signal: controller?.signal ?? null })
+        if (res.status === 401) return "mismatch"
         if (!res.ok) return "unreachable"
         const data = (await res.json()) as { user?: { id?: string } | null }
         return data.user?.id === user ? "match" : "mismatch"
       } catch {
         return "unreachable"
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
       }
     },
   }
@@ -134,6 +141,7 @@ export class SyncClient {
   private pendingSince: number | undefined
   private heartbeat: unknown
   private retryTimer: unknown
+  private verifyTimer: unknown
   private lastHeard = 0
   private connectSeq = 0
   private stopped = false
@@ -176,6 +184,7 @@ export class SyncClient {
     this.stopped = true
     this.host.clearTimeout(this.retryTimer)
     this.host.clearTimeout(this.heartbeat)
+    this.host.clearTimeout(this.verifyTimer)
     const ws = this.ws
     this.ws = undefined
     if (ws) {
@@ -341,6 +350,7 @@ export class SyncClient {
 
   private connect(): void {
     if (this.stopped) return
+    this.host.clearTimeout(this.verifyTimer)
     const seq = ++this.connectSeq
     if (this.host.verifyAccount) {
       void this.verifyAndConnect(seq)
@@ -350,7 +360,17 @@ export class SyncClient {
   }
 
   private async verifyAndConnect(seq: number): Promise<void> {
-    const result = await this.host.verifyAccount!().catch(() => "unreachable" as const)
+    let timer: unknown
+    const result = await Promise.race([
+      this.host.verifyAccount!().catch(() => "unreachable" as const),
+      new Promise<"unreachable">((resolve) => {
+        timer = this.host.setTimeout(() => resolve("unreachable"), VERIFY_TIMEOUT_MS)
+        this.verifyTimer = timer
+      }),
+    ]).finally(() => {
+      this.host.clearTimeout(timer)
+      if (this.verifyTimer === timer) this.verifyTimer = undefined
+    })
     if (this.stopped || seq !== this.connectSeq) return
     if (result === "mismatch") {
       this.end("signed-out", "another account is signed in")

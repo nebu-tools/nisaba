@@ -1,6 +1,6 @@
 import { LoroDoc } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
-import { COMPACT_AFTER, SyncClient, type ClientHost, type SyncStatus } from "./client"
+import { browserHost, COMPACT_AFTER, SyncClient, VERIFY_TIMEOUT_MS, type ClientHost, type SyncStatus } from "./client"
 import type { DeviceLog } from "./device-log"
 import { Assembler, Close, PART, encode, split, type Frame } from "./frames"
 
@@ -567,6 +567,35 @@ describe("sync client", () => {
       link: { kind: "ended", why: "signed-out" },
       changes: "kept",
     })
+  })
+
+  it("backs off when account verification hangs and treats HTTP 401 as mismatch", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubGlobal("fetch", () => new Promise(() => {}))
+      let sockets = 0
+      const host: ClientHost = {
+        ...browserHost("alice", "p"),
+        openLog: () => Promise.reject(new Error("off")),
+        socket: () => {
+          sockets++
+          throw new Error("unexpected socket")
+        },
+      }
+      const client = new SyncClient(host)
+      await client.start()
+      expect(client.status().link).toEqual({ kind: "connecting" })
+      await vi.advanceTimersByTimeAsync(VERIFY_TIMEOUT_MS)
+      expect(sockets).toBe(0)
+      expect(client.status().link).toMatchObject({ kind: "reconnecting", cause: "network" })
+      client.stop()
+
+      vi.stubGlobal("fetch", () => Promise.resolve(new Response("", { status: 401 })))
+      expect(await browserHost("alice", "p").verifyAccount!()).toBe("mismatch")
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
   })
 
   it("encodes nothing unexpected for a heartbeat", () => {
