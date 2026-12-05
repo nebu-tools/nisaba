@@ -18,7 +18,7 @@
  * (`changes`). status.ts turns it into the words on screen.
  */
 import { LoroDoc, VersionVector } from "loro-crdt"
-import { DeviceLog } from "./device-log"
+import { DeviceLog, EpochMismatchError } from "./device-log"
 import { Assembler, Close, PROTOCOL, split, type Frame } from "./frames"
 import { configureTextStyles } from "./review"
 
@@ -170,6 +170,7 @@ export class SyncClient {
   private connectSeq = 0
   private stopped = false
   private prepared = false
+  private unboundCache = false
   private epoch: string | undefined
   private epochPersisted = false
   private readonly listeners = new Set<(status: SyncStatus) => void>()
@@ -194,15 +195,22 @@ export class SyncClient {
     this.prepared = true
     try {
       this.device = await this.host.openLog()
-      const storedEpoch = await this.device.getEpoch()
+      const { keys, blobs, epoch: storedEpoch } = await this.device.load()
       if (storedEpoch) {
         this.epoch = storedEpoch
         this.epochPersisted = true
       }
-      const { keys, blobs } = await this.device.load()
       for (const key of keys) this.read.add(key)
       if (blobs.length > 0) {
         this.doc.importBatch(blobs)
+        if (!storedEpoch) {
+          // Nonempty cache without a recorded epoch (legacy pre-epoch copy):
+          // keep local text readable for recovery, never silently bind it to a
+          // new server epoch.
+          this.unboundCache = true
+          this.ready()
+          return undefined
+        }
         if (blobs.length > COMPACT_AFTER) await this.compact(this.device)
         this.ready()
       }
@@ -214,13 +222,22 @@ export class SyncClient {
 
   /**
    * Starts syncing. When the device log already holds a stored epoch, that
-   * epoch is always used and `expectedEpoch` is ignored. Otherwise
-   * `expectedEpoch` (fetched from `project_get`) is sent as `?epoch=` and
-   * persisted to the device log only after the server accepts it in `Welcome`.
+   * epoch is always used and `expectedEpoch` is ignored. Nonempty caches
+   * without a stored epoch enter explicit recovery (`replaced`) instead of
+   * adopting `expectedEpoch`. Otherwise `expectedEpoch` (fetched from
+   * `project_get`) is sent as `?epoch=` and persisted to the device log only
+   * after the server accepts it in `Welcome`.
    */
   async start(expectedEpoch?: string): Promise<void> {
     if (!this.prepared) await this.prepare()
     if (this.stopped) return
+    if (this.unboundCache) {
+      this.end(
+        "replaced",
+        "this device holds a local copy from an earlier version without a project epoch; download any unsent changes and reload",
+      )
+      return
+    }
     if (!this.epoch && expectedEpoch) {
       this.epoch = expectedEpoch
       this.epochPersisted = false
@@ -338,17 +355,36 @@ export class SyncClient {
     this.send({ type: "update", update: this.doc.export({ mode: "update", from: this.acked }) })
   }
 
+  private handleEpochMismatch(): void {
+    if (this.stopped || (this.link.kind === "ended" && this.link.why === "replaced")) return
+    this.host.clearTimeout(this.retryTimer)
+    this.host.clearTimeout(this.heartbeat)
+    this.host.clearTimeout(this.verifyTimer)
+    const ws = this.ws
+    this.ws = undefined
+    this.welcomed = false
+    if (ws) {
+      ws.onclose = ws.onmessage = ws.onopen = null
+      ws.close(Close.normal)
+    }
+    this.end("replaced", "this project was replaced in another tab")
+  }
+
   private keep(update: Uint8Array): void {
     const device = this.device
     if (!device) return
+    if (this.link.kind === "ended" && this.link.why === "replaced") return
     this.pendingWrites++
     device
-      .append(update)
+      .append(update, this.epoch)
       .then(() => {
         this.appended++
         this.compactWhenDue(device)
       })
-      .catch(() => (this.writeFailed = true))
+      .catch((error) => {
+        if (error instanceof EpochMismatchError) this.handleEpochMismatch()
+        else this.writeFailed = true
+      })
       .finally(() => {
         this.pendingWrites--
         this.emit()
@@ -373,9 +409,10 @@ export class SyncClient {
    */
   private async compact(device: DeviceLog): Promise<void> {
     if (this.compacting || this.stopped) return
+    if (this.link.kind === "ended" && this.link.why === "replaced") return
     this.compacting = true
     try {
-      const { keys, blobs, own } = await device.load()
+      const { keys, blobs, own } = await device.load(this.epoch)
       // Entries appended from here on count toward the next round.
       this.appended = 0
       const foreign = blobs.filter((_, i) => !own[i] && !this.read.has(keys[i]!))
@@ -385,9 +422,13 @@ export class SyncClient {
         this.flush()
         this.emit()
       }
-      await device.compact(keys, this.doc.export({ mode: "snapshot" }))
+      await device.compact(keys, this.doc.export({ mode: "snapshot" }), this.epoch)
       this.read.clear()
     } catch (error) {
+      if (error instanceof EpochMismatchError) {
+        this.handleEpochMismatch()
+        return
+      }
       // The entries stay; the next round, 50 entries on, tries again.
       this.appended = 0
       console.warn("The device log could not be compacted:", error)
@@ -546,8 +587,9 @@ export class SyncClient {
       case "welcome": {
         if (this.epoch && !this.epochPersisted && this.device) {
           this.epochPersisted = true
-          void this.device.setEpoch(this.epoch).catch(() => {
+          void this.device.setEpoch(this.epoch).catch((error) => {
             this.epochPersisted = false
+            if (error instanceof EpochMismatchError) this.handleEpochMismatch()
           })
         }
         if (frame.catchUp.length > 0) this.importRemote(frame.catchUp)
