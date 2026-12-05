@@ -1918,6 +1918,231 @@ button.small {
   }
 }
 
+/* ---- References panel & dialogs --------------------------------------- */
+
+.references-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ref-controls {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ref-controls input[type="search"] {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+
+.ref-bib-btn {
+  justify-self: start;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.ref-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  list-style: none;
+  margin: 0;
+  padding: 8px;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+
+.ref-card {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  display: grid;
+  gap: 3px;
+}
+
+.ref-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ref-key {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ref-year {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ref-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--fg);
+}
+
+.ref-authors,
+.ref-venue {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.ref-venue {
+  font-style: italic;
+}
+
+.ref-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.ref-actions button.small {
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+
+.ref-actions button.danger {
+  color: var(--bad);
+}
+
+.ref-import-form,
+.ref-edit-form,
+.ref-import-preview {
+  display: grid;
+  gap: 12px;
+}
+
+.ref-import-form textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.ref-diagnostics {
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--fg);
+  font-size: 13px;
+}
+
+.ref-diagnostics h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.ref-diagnostics ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
+
+.ref-diagnostics li[data-severity="error"] strong {
+  color: var(--bad);
+}
+
+.ref-preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 45vh;
+  overflow: auto;
+  display: grid;
+  gap: 8px;
+}
+
+.ref-preview-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.ref-preview-item.duplicate {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.ref-preview-info {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.ref-preview-action {
+  flex: none;
+}
+
+.ref-preview-action select {
+  min-height: 30px;
+  padding: 2px 8px;
+  font-size: 13px;
+}
+
+.ref-dup-note {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.ref-dup-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--raised);
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.ref-edit-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.ref-edit-row.three {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
 /* A phone: one pane at a time, picked in the bar at the bottom. Reading comes first. */
 @media (max-width: 719px) {
   .shell,

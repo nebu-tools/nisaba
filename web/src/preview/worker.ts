@@ -17,8 +17,14 @@
  * the compiler throws, it says `failed` and the page replaces it with a fresh
  * worker (see feed.ts).
  */
-import init, { JsLiveCompiler } from "../wasm-generated/nisaba_compile_wasm.js"
+import init, {
+  JsLiveCompiler,
+  extract_bib_entries,
+  import_references,
+  references_to_hayagriva,
+} from "../wasm-generated/nisaba_compile_wasm.js"
 import wasmUrl from "../wasm-generated/nisaba_compile_wasm_bg.wasm?url"
+import type { BibEntry, ImportPreview } from "../sync/references"
 import { applyFile, fetchOk, setLocalToday } from "./apply"
 import type { Compiled, FromWorker, ToWorker } from "./messages"
 
@@ -81,12 +87,22 @@ async function drain(): Promise<void> {
       queue = []
       let compile: Extract<ToWorker, { type: "compile" }> | undefined
       const pdfRequests: Extract<ToWorker, { type: "pdf" }>[] = []
+      const importRequests: Extract<ToWorker, { type: "import-refs" }>[] = []
+      const bibRequests: Extract<ToWorker, { type: "extract-bib" }>[] = []
       for (const msg of batch) {
         if (msg.type === "compile") compile = msg
         else if (msg.type === "render") await render(compiler, shownId, msg.index, msg.scale)
         else if (msg.type === "pdf") pdfRequests.push(msg)
-        else applyFile(compiler, msg)
+        else if (msg.type === "import-refs") importRequests.push(msg)
+        else if (msg.type === "extract-bib") bibRequests.push(msg)
+        else if (msg.type === "references") {
+          const yml = references_to_hayagriva(msg.entriesJson)
+          if (yml.length > 0) compiler.write_text("references.yml", yml)
+          else compiler.remove("references.yml")
+        } else applyFile(compiler, msg)
       }
+      for (const req of importRequests) handleImportRefs(req)
+      for (const req of bibRequests) handleExtractBib(req)
       if (compile) await run(compiler, compile)
       for (const req of pdfRequests) pdf(compiler, req.request, req.compileId)
     }
@@ -129,6 +145,26 @@ function reportFetched(): void {
   if (entries.length === reported) return
   reported = entries.length
   post({ type: "fetched", paths: entries.map((e) => new URL(e.name).pathname).filter((p) => p.startsWith("/assets/") || p.startsWith("/fonts/")) })
+}
+
+function handleImportRefs(req: Extract<ToWorker, { type: "import-refs" }>): void {
+  try {
+    const json = import_references(req.bytes, req.format, req.existingJson)
+    const preview = JSON.parse(json) as ImportPreview
+    post({ type: "import-refs", request: req.request, preview })
+  } catch (error) {
+    post({ type: "import-refs", request: req.request, error: error instanceof Error ? error.message : String(error) })
+  }
+}
+
+function handleExtractBib(req: Extract<ToWorker, { type: "extract-bib" }>): void {
+  try {
+    const json = extract_bib_entries(req.text)
+    const entries = JSON.parse(json) as BibEntry[]
+    post({ type: "extract-bib", request: req.request, entries })
+  } catch (error) {
+    post({ type: "extract-bib", request: req.request, error: error instanceof Error ? error.message : String(error) })
+  }
 }
 
 function pdf(compiler: JsLiveCompiler, request: number, compileId?: number): void {

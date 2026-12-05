@@ -157,9 +157,9 @@ export class FileIndex {
   private readonly texts = new Map<string, { rev: number; string: string | undefined; views: Partial<Record<View, ProjectedText>> }>()
   private readonly byContainer = new Map<ContainerID, string>()
   private readonly unsubscribe: () => void
-  private readonly listeners = new Set<(change: { tree: boolean; texts: string[]; threads?: boolean }) => void>()
+  private readonly listeners = new Set<(change: { tree: boolean; texts: string[]; threads?: boolean; references?: boolean }) => void>()
   /** Changes not yet told to the listeners. */
-  private pending: { tree: boolean; texts: Set<string>; threads: boolean } | undefined
+  private pending: { tree: boolean; texts: Set<string>; threads: boolean; references: boolean } | undefined
 
   constructor(private readonly doc: LoroDoc) {
     this.unsubscribe = doc.subscribe((batch) => this.follow(batch))
@@ -172,9 +172,9 @@ export class FileIndex {
 
   /**
    * Calls `listener` after changes: whether the tree changed, the ids of
-   * the texts that did, and whether comment threads changed.
+   * the texts that did, and whether comment threads or references changed.
    */
-  subscribe(listener: (change: { tree: boolean; texts: string[]; threads?: boolean }) => void): () => void {
+  subscribe(listener: (change: { tree: boolean; texts: string[]; threads?: boolean; references?: boolean }) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
@@ -182,6 +182,7 @@ export class FileIndex {
   private follow(batch: LoroEventBatch): void {
     let tree = false
     let threads = false
+    let references = false
     const texts: string[] = []
     for (const event of batch.events) {
       const id = event.diff.type === "text" ? this.byContainer.get(event.target) : undefined
@@ -199,6 +200,10 @@ export class FileIndex {
         threads = true
         continue
       }
+      if (event.path[0] === "references" || event.target === "cid:root-references:Map") {
+        references = true
+        continue
+      }
       tree = true
     }
     if (tree) {
@@ -206,17 +211,23 @@ export class FileIndex {
       this.list()
     }
     if (!this.pending) {
-      this.pending = { tree: false, texts: new Set(), threads: false }
+      this.pending = { tree: false, texts: new Set(), threads: false, references: false }
       queueMicrotask(() => {
         const change = this.pending!
         this.pending = undefined
         for (const listener of this.listeners) {
-          listener({ tree: change.tree, texts: [...change.texts], ...(change.threads ? { threads: true } : {}) })
+          listener({
+            tree: change.tree,
+            texts: [...change.texts],
+            ...(change.threads ? { threads: true } : {}),
+            ...(change.references ? { references: true } : {}),
+          })
         }
       })
     }
     this.pending.tree ||= tree
     this.pending.threads ||= threads
+    this.pending.references ||= references
     for (const id of texts) this.pending.texts.add(id)
   }
 

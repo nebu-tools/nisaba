@@ -11,6 +11,7 @@
  */
 import type { View } from "../app/api.gen"
 import type { FileIndex } from "../sync/files"
+import type { BibEntry, ImportPreview } from "../sync/references"
 import { toOriginalRange } from "../sync/review"
 import { metrics } from "../app/metrics"
 import { keep } from "../app/shell"
@@ -49,6 +50,8 @@ export class Preview {
   private requests = 0
   private reviewView: View = "written"
   private readonly waiting = new Map<number, { resolve: (bytes: Uint8Array<ArrayBuffer>) => void; reject: (error: Error) => void }>()
+  private readonly importWaiting = new Map<number, { resolve: (preview: ImportPreview) => void; reject: (error: Error) => void }>()
+  private readonly bibWaiting = new Map<number, { resolve: (entries: BibEntry[]) => void; reject: (error: Error) => void }>()
 
   constructor(
     private readonly pane: HTMLElement,
@@ -56,10 +59,12 @@ export class Preview {
     project: string,
     private readonly events: PreviewEvents,
     private readonly opened = performance.now(),
+    private readonly references?: () => [string, string][],
   ) {
     this.observer = new IntersectionObserver((entries) => this.seen(entries), { root: pane, rootMargin: "100% 0px" })
     this.feed = new Feed({
       files: () => indexStates(this.index, this.reviewView),
+      ...(this.references ? { references: this.references } : {}),
       post: (msg) => this.post(msg),
       restart: () => this.start(),
       fetchAsset: async (hash, signal) =>
@@ -133,7 +138,33 @@ export class Preview {
     this.observer.disconnect()
     this.resized.disconnect()
     for (const { reject } of this.waiting.values()) reject(new Error("the preview was closed"))
+    for (const { reject } of this.importWaiting.values()) reject(new Error("the preview was closed"))
+    for (const { reject } of this.bibWaiting.values()) reject(new Error("the preview was closed"))
     window.removeEventListener("online", this.online)
+  }
+
+  /** Parses imported references and runs pinakes duplicate detection in the worker. */
+  importReferences(bytes: Uint8Array, format: string | undefined, existing: [string, string][]): Promise<ImportPreview> {
+    const request = ++this.requests
+    return new Promise<ImportPreview>((resolve, reject) => {
+      this.importWaiting.set(request, { resolve, reject })
+      this.post({
+        type: "import-refs",
+        request,
+        bytes,
+        ...(format ? { format } : {}),
+        existingJson: JSON.stringify(existing),
+      })
+    })
+  }
+
+  /** Extracts BibTeX entries from `.bib` text using pinakes in the worker. */
+  extractBibEntries(text: string): Promise<BibEntry[]> {
+    const request = ++this.requests
+    return new Promise<BibEntry[]>((resolve, reject) => {
+      this.bibWaiting.set(request, { resolve, reject })
+      this.post({ type: "extract-bib", request, text })
+    })
   }
 
   /**
@@ -179,6 +210,10 @@ export class Preview {
     for (let i = 0; i < this.pages.length; i++) this.stale.add(i)
     for (const { reject } of this.waiting.values()) reject(new Error("the preview restarted; try again"))
     this.waiting.clear()
+    for (const { reject } of this.importWaiting.values()) reject(new Error("the preview restarted; try again"))
+    this.importWaiting.clear()
+    for (const { reject } of this.bibWaiting.values()) reject(new Error("the preview restarted; try again"))
+    this.bibWaiting.clear()
   }
 
   private post(msg: ToWorker): void {
@@ -221,6 +256,16 @@ export class Preview {
       this.waiting.delete(msg.request)
       if (msg.bytes) waiting?.resolve(msg.bytes as Uint8Array<ArrayBuffer>)
       else waiting?.reject(new Error(msg.error ?? "no PDF"))
+    } else if (msg.type === "import-refs") {
+      const waiting = this.importWaiting.get(msg.request)
+      this.importWaiting.delete(msg.request)
+      if (msg.preview) waiting?.resolve(msg.preview)
+      else waiting?.reject(new Error(msg.error ?? "import failed"))
+    } else if (msg.type === "extract-bib") {
+      const waiting = this.bibWaiting.get(msg.request)
+      this.bibWaiting.delete(msg.request)
+      if (msg.entries) waiting?.resolve(msg.entries)
+      else waiting?.reject(new Error(msg.error ?? "extract failed"))
     } else if (msg.type === "layout") {
       const mapped = msg.problems.map((p) => {
         if (p.path === undefined || p.start === undefined) return p

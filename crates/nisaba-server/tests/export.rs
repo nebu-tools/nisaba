@@ -500,3 +500,78 @@ async fn package_downloads_are_limited() {
     assert_eq!(res.status(), 422, "six packages are left out");
     assert_eq!(registry.hits.load(Ordering::SeqCst) - before, 64);
 }
+
+/// Exporting a project whose Loro `references` map holds CSL-JSON items
+/// synthesizes `references.yml` in Hayagriva format so `#bibliography("references.yml")`
+/// and `@key` compile identically to PDF.
+#[tokio::test]
+async fn an_export_compiles_references_yml_from_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path());
+    let base = &server.base;
+    let (client, cookie) = sign_up(base).await;
+    let project = project_of(
+        &client,
+        base,
+        "= Field notes\n\nSee @adeyemi2019moths.\n\n#bibliography(\"references.yml\")\n",
+    )
+    .await;
+    let mut peer = Peer::connect(base, &cookie, &project, 91).await;
+    peer.doc
+        .get_map("references")
+        .insert(
+            "ref-1",
+            r#"{"id":"r1","type":"article-journal","citation-key":"adeyemi2019moths","title":"Moths of the forest edge","author":[{"family":"Adeyemi","given":"Ada"}],"issued":{"date-parts":[[2019]]},"container-title":"Journal of Ecology"}"#,
+        )
+        .unwrap();
+    peer.push_saved().await;
+
+    let res = export(&client, base, &project).await;
+    assert_eq!(res.status(), 200);
+    let pdf = res.bytes().await.unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+}
+
+/// A project can combine its own `.bib` file with the generated `references.yml`
+/// library using Typst's own `#bibliography(...)` without conflicts.
+#[tokio::test]
+async fn an_export_compiles_a_project_with_both_bib_file_and_references_yml() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path());
+    let base = &server.base;
+    let (client, cookie) = sign_up(base).await;
+    let project = project_of(
+        &client,
+        base,
+        "= Field notes\n\nSee @adeyemi2019moths and @shore1960.\n\n#bibliography((\"references.yml\", \"extra.bib\"))\n",
+    )
+    .await;
+    let mut peer = Peer::connect(base, &cookie, &project, 92).await;
+    peer.doc
+        .get_map("references")
+        .insert(
+            "ref-1",
+            r#"{"id":"r1","type":"article-journal","citation-key":"adeyemi2019moths","title":"Moths of the forest edge","author":[{"family":"Adeyemi","given":"Ada"}],"issued":{"date-parts":[[2019]]}}"#,
+        )
+        .unwrap();
+    let files = peer.doc.get_map("files");
+    let bib_entry = files
+        .insert_container("bib-file-1", loro::LoroMap::new())
+        .unwrap();
+    bib_entry.insert("path", "extra.bib").unwrap();
+    let bib_text = bib_entry
+        .insert_container("text", loro::LoroText::new())
+        .unwrap();
+    bib_text
+        .insert(
+            0,
+            "@article{shore1960,\n  author = {Shore, Robin},\n  title = {Intertidal zones},\n  year = {1960},\n}\n",
+        )
+        .unwrap();
+    peer.push_saved().await;
+
+    let res = export(&client, base, &project).await;
+    assert_eq!(res.status(), 200);
+    let pdf = res.bytes().await.unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+}

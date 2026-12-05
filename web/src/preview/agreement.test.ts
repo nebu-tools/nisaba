@@ -65,7 +65,7 @@ function preview(doc: LoroDoc): { compile(): Promise<Compiled> } {
     files: () => fileStates(doc),
     post: (msg) => {
       if (msg.type === "compile") pending = msg
-      else if (msg.type !== "render" && msg.type !== "pdf") applyFile(compiler, msg satisfies FileMessage)
+      else if (msg.type === "text" || msg.type === "bytes" || msg.type === "remove") applyFile(compiler, msg satisfies FileMessage)
     },
     restart: () => {
       throw new Error("the worker should not restart")

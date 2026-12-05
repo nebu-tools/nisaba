@@ -69,7 +69,9 @@ pub fn description() -> Value {
                 .map(|r| r.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             if let Some(props) = schema["properties"].as_object() {
-                for (name, prop) in props {
+                let mut entries: Vec<(&String, &Value)> = props.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                for (name, prop) in entries {
                     let mut prop = prop.clone();
                     let description = prop
                         .as_object_mut()
@@ -281,10 +283,29 @@ fn describe_status(status: u16) -> &'static str {
     }
 }
 
+/// Recursively sorts JSON object keys alphabetically so the committed
+/// `api/openapi.json` stays deterministic even when another crate in the
+/// workspace enables `serde_json/preserve_order`.
+fn sort_json_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k, sort_json_keys(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(sort_json_keys).collect()),
+        other => other,
+    }
+}
+
 /// The description as the committed file holds it.
 #[must_use]
 pub fn description_text() -> String {
-    let mut text = serde_json::to_string_pretty(&description()).expect("JSON");
+    let mut text = serde_json::to_string_pretty(&sort_json_keys(description())).expect("JSON");
     text.push('\n');
     text
 }

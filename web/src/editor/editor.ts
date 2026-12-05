@@ -7,7 +7,7 @@
  * Loro text (binding.ts) and is told what to show: whether it is read-only,
  * the problems of its file, and the cursors of other people.
  */
-import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete"
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete"
 import { defaultKeymap, indentWithTab } from "@codemirror/commands"
 import { bracketMatching, indentOnInput } from "@codemirror/language"
 import { gotoLine, highlightSelectionMatches, openSearchPanel, search, searchKeymap, selectNextOccurrence } from "@codemirror/search"
@@ -31,6 +31,7 @@ import type { LoroDoc, LoroText } from "loro-crdt"
 import { metrics } from "../app/metrics"
 import { listSuggestions, type SuggestionSpan } from "../sync/review"
 import { bind, cmToLoroOffset, loroToCmOffset, stripCrlf, type Binding } from "./binding"
+import { makeCitationCompletion, type CitationOption } from "./citations"
 import { remoteCursors, showCursors, type RemoteCursor } from "./presence"
 import { isTypst, typst } from "./typst"
 
@@ -56,6 +57,8 @@ export interface EditorEvents {
   cursor(line: number, column: number, selected: number, anchor: number, head: number): void
   /** Resolves an account ID to a display name for suggestion hover tooltips. */
   authorName?: (id: string) => string
+  /** Returns citation keys from the reference library and `.bib` files for `@` completion. */
+  citations?: () => CitationOption[]
 }
 
 export type EditorCommand = "find" | "next-occurrence" | "goto-line" | "undo" | "redo"
@@ -212,6 +215,12 @@ const look = EditorView.theme({
   ".cm-panels": { backgroundColor: "var(--bg)", color: "var(--fg)", borderColor: "var(--line)" },
   ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--line)" },
   ".cm-tooltip": { backgroundColor: "var(--raised)", color: "var(--fg)", border: "1px solid var(--line-strong)", borderRadius: "4px" },
+  ".cm-tooltip-autocomplete > ul": { fontFamily: "var(--sans)", fontSize: "13px", maxHeight: "16rem" },
+  ".cm-tooltip-autocomplete > ul > li": { padding: "4px 10px", display: "flex", gap: "8px", alignItems: "baseline" },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "var(--accent)", color: "var(--accent-fg)" },
+  ".cm-tooltip-autocomplete .cm-completionLabel": { fontFamily: "var(--mono)", fontSize: "12.5px" },
+  ".cm-tooltip-autocomplete .cm-completionDetail": { color: "var(--muted)", fontStyle: "normal", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "24rem" },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionDetail": { color: "var(--accent-fg)", opacity: "0.9" },
   ".cm-problem-tip": { padding: "4px 8px", maxWidth: "36rem", fontFamily: "var(--sans)", fontSize: "13px" },
   ".cm-problem-tip p": { margin: "2px 0" },
 })
@@ -286,6 +295,13 @@ export class Editor {
           search({ top: true }),
           EditorView.lineWrapping,
           isTypst(file.path) ? typst : [],
+          isTypst(file.path) && this.events.citations
+            ? autocompletion({
+                override: [makeCitationCompletion(this.events.citations)],
+                activateOnTyping: true,
+                icons: false,
+              })
+            : [],
           marks,
           suggestionsField,
           commentsField,
@@ -296,7 +312,7 @@ export class Editor {
           placeholder("This file is empty. Start typing."),
           this.writable.of(EditorState.readOnly.of(this.readOnly)),
           EditorView.contentAttributes.of({ "aria-label": `Source of ${file.path}`, spellcheck: "false", autocapitalize: "off" }),
-          keymap.of([...closeBracketsKeymap, ...searchKeymap, ...defaultKeymap, indentWithTab]),
+          keymap.of([...completionKeymap, ...closeBracketsKeymap, ...searchKeymap, ...defaultKeymap, indentWithTab]),
           EditorView.domEventHandlers({ keydown: () => void (metrics.typedAt = performance.now()) }),
           EditorView.updateListener.of((update) => {
             if (update.selectionSet || update.docChanged) this.report(update.state)
@@ -420,6 +436,15 @@ export class Editor {
     else if (command === "goto-line") gotoLine(view)
     else if (command === "undo") this.binding?.undo(view)
     else this.binding?.redo(view)
+  }
+
+  /** Inserts text at the current selection (or replaces the selection) and focuses the editor. */
+  insertText(text: string): boolean {
+    const view = this.view
+    if (!view || this.readOnly) return false
+    view.dispatch(view.state.replaceSelection(text))
+    this.focus()
+    return true
   }
 
   /** Closes the view, as when the open file was deleted. */
