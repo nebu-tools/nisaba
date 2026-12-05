@@ -104,11 +104,13 @@ pub async fn restore(
     let store_clone = store.clone();
     let project_id = project.clone();
     let caller_id = caller.user.id.clone();
-    let (safety_checkpoint, edits_after) = room
+    let checkpoint_id_for_task = checkpoint.id.clone();
+    let ((safety_checkpoint, safety_checkpoint_id), edits_after) = room
         .apply_atomic(&grant.access(), move |snapshot, current_frontiers, _| {
             let store = store_clone;
             let project_id = project_id;
             let caller_id = caller_id;
+            let checkpoint_id_for_task = checkpoint_id_for_task;
             async move {
                 tokio::task::spawn_blocking(move || {
                     let update =
@@ -124,14 +126,23 @@ pub async fn restore(
                             ),
                             project::RestoreError::Internal(msg) => Fail::internal(msg),
                         })?;
-                    let safety_checkpoint = store.create_checkpoint_if_changed(
-                        &project_id,
-                        Some("Before restore"),
-                        &current_frontiers,
-                        Some(&caller_id),
-                        CheckpointKind::Restore,
-                    )?;
-                    Ok::<_, Fail>((update, safety_checkpoint))
+                    let (safety_checkpoint, safety_checkpoint_id) =
+                        if current_frontiers == target_frontiers {
+                            (None, None)
+                        } else {
+                            let (created, revert_id) = store.ensure_safety_checkpoint(
+                                &project_id,
+                                Some("Before restore"),
+                                &current_frontiers,
+                                Some(&caller_id),
+                                CheckpointKind::Restore,
+                            )?;
+                            (
+                                created,
+                                revert_id.filter(|id| id != &checkpoint_id_for_task),
+                            )
+                        };
+                    Ok::<_, Fail>((update, (safety_checkpoint, safety_checkpoint_id)))
                 })
                 .await
                 .map_err(|e| AtomicFail(Fail::internal(e.to_string())))?
@@ -142,7 +153,6 @@ pub async fn restore(
         .map_err(|e| e.0)?;
     app.rooms().note_checkpointed(&project, &room, edits_after);
     tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint restored");
-    let safety_checkpoint_id = safety_checkpoint.as_ref().map(|c| c.id.clone());
     Ok(axum::Json(CheckpointRestoreResult {
         restored: checkpoint,
         safety_checkpoint,

@@ -241,6 +241,39 @@ async fn manual_checkpoints_roles_diff_and_non_destructive_restore() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
+    // Save checkpoint B at the current (restored-forward) state, then restore older v1 without
+    // intervening edits: deduplication avoids a duplicate row while still returning B's id for revert.
+    let v2: Value = owner
+        .post(format!("{base}/api/projects/{project}/checkpoints"))
+        .json(&serde_json::json!({ "name": "Draft 2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v2_id = v2["id"].as_str().unwrap().to_owned();
+    let back_to_v1: Value = owner
+        .post(format!(
+            "{base}/api/projects/{project}/checkpoints/{v1_id}/restore"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(back_to_v1.get("safety_checkpoint").is_none());
+    assert_eq!(back_to_v1["safety_checkpoint_id"], v2_id);
+    // Restore forward to v2_id so the rest of the test continues from the restored-forward state.
+    let res = editor
+        .post(format!(
+            "{base}/api/projects/{project}/checkpoints/{v2_id}/restore"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
     let In::Frame(Frame::Update(_)) = peer.recv().await else {
         panic!("expected live forward restore update");
     };

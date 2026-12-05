@@ -585,6 +585,34 @@ fn reconcile_files(
 /// anchor cannot be resolved on the target text collapse to offset 0 on the new
 /// container so they appear under "Text removed" instead of pointing at a dead
 /// container.
+fn map_binary(map: &LoroMap, key: &str) -> Option<Vec<u8>> {
+    match map.get(key) {
+        Some(ValueOrContainer::Value(LoroValue::Binary(b))) => Some(b.to_vec()),
+        _ => None,
+    }
+}
+
+fn resolve_cursor_pair(
+    target: &LoroDoc,
+    target_text: &LoroText,
+    thread: &LoroMap,
+    max_len: usize,
+) -> Option<(usize, usize)> {
+    let start_c = Cursor::decode(&map_binary(thread, "start")?).ok()?;
+    let end_c = Cursor::decode(&map_binary(thread, "end")?).ok()?;
+    if start_c.container != target_text.id() || end_c.container != target_text.id() {
+        return None;
+    }
+    let s = target
+        .get_cursor_pos(&start_c)
+        .ok()?
+        .current
+        .pos
+        .min(max_len);
+    let e = target.get_cursor_pos(&end_c).ok()?.current.pos.min(max_len);
+    Some(if s <= e { (s, e) } else { (e, s) })
+}
+
 fn reanchor_threads(
     doc: &LoroDoc,
     target: &LoroDoc,
@@ -618,34 +646,24 @@ fn reanchor_threads(
             }
             _ => None,
         };
-
-        let start_bytes = match thread.get("start") {
-            Some(ValueOrContainer::Value(LoroValue::Binary(b))) => Some(b),
-            _ => None,
-        };
-        let end_bytes = match thread.get("end") {
-            Some(ValueOrContainer::Value(LoroValue::Binary(b))) => Some(b),
-            _ => None,
-        };
         let quote = match thread.get("quote") {
             Some(ValueOrContainer::Value(LoroValue::String(q))) => Some(q.to_string()),
             _ => None,
         };
-
-        let existed_at_target = target_threads.get(&tid).is_some();
+        let target_thread = match target_threads.get(&tid) {
+            Some(ValueOrContainer::Container(loro::Container::Map(m))) => Some(m),
+            _ => None,
+        };
+        let max_len = new_text.len_unicode();
         let resolved = target_text.as_ref().and_then(|tt| {
-            let start_c = Cursor::decode(start_bytes.as_deref()?).ok()?;
-            let end_c = Cursor::decode(end_bytes.as_deref()?).ok()?;
-            if start_c.container != tt.id() || end_c.container != tt.id() {
-                return None;
-            }
-            let s = target.get_cursor_pos(&start_c).ok()?.current.pos;
-            let e = target.get_cursor_pos(&end_c).ok()?.current.pos;
-            let max_len = new_text.len_unicode();
-            let s = s.min(max_len);
-            let e = e.min(max_len);
-            let (start_pos, end_pos) = if s <= e { (s, e) } else { (e, s) };
-            if !existed_at_target
+            let (start_pos, end_pos) =
+                resolve_cursor_pair(target, tt, &thread, max_len).or_else(|| {
+                    // On repeated delete -> restore cycles, the current thread's cursors point to
+                    // the prior replacement container rather than the target checkpoint's container;
+                    // fall back to the target thread's saved cursors when available.
+                    resolve_cursor_pair(target, tt, target_thread.as_ref()?, max_len)
+                })?;
+            if target_thread.is_none()
                 && let Some(ref q) = quote
                 && !q.is_empty()
             {
@@ -878,6 +896,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn restore_deleted_file_reanchors_comment_cursors_and_tracks_prefix_inserts() {
         let doc = LoroDoc::new();
         nisaba_sync::configure_text_styles(&doc);
@@ -994,5 +1013,40 @@ mod tests {
             post_start_pos, post_end_pos,
             "t2 should collapse so it shows under Text removed"
         );
+
+        // 10. Second delete -> restore cycle against the same checkpoint still preserves t1's anchor!
+        doc.get_map(FILES).delete("f1").unwrap();
+        doc.commit();
+        let snap2 = doc.export(ExportMode::Snapshot).unwrap();
+        let upd2 = build_restore_update(&snap2, &checkpoint_frontiers, |_| Ok(true)).unwrap();
+        doc.import(&upd2).unwrap();
+        let ValueOrContainer::Container(loro::Container::Map(restored_entry2)) =
+            doc.get_map(FILES).get("f1").unwrap()
+        else {
+            panic!("restored file entry 2 missing");
+        };
+        let ValueOrContainer::Container(loro::Container::Text(restored_text2)) =
+            restored_entry2.get("text").unwrap()
+        else {
+            panic!("restored file text 2 missing");
+        };
+        let ValueOrContainer::Container(loro::Container::Map(t1_after2)) =
+            doc.get_map(THREADS).get("t1").unwrap()
+        else {
+            panic!("t1 missing after second restore");
+        };
+        let c_start2 = Cursor::decode(&map_binary(&t1_after2, "start").unwrap()).unwrap();
+        let c_end2 = Cursor::decode(&map_binary(&t1_after2, "end").unwrap()).unwrap();
+        assert_eq!(c_start2.container, restored_text2.id());
+        assert_eq!(c_end2.container, restored_text2.id());
+        let p_start2 = doc.get_cursor_pos(&c_start2).unwrap().current.pos;
+        let p_end2 = doc.get_cursor_pos(&c_end2).unwrap().current.pos;
+        let full2 = restored_text2.to_string();
+        let anchored2: String = full2
+            .chars()
+            .skip(p_start2)
+            .take(p_end2 - p_start2)
+            .collect();
+        assert_eq!(anchored2, "crabs");
     }
 }

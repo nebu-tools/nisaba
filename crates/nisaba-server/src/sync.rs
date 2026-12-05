@@ -159,7 +159,11 @@ impl Rooms {
         let mut removed = 0;
         open.retain(|_, entry| {
             let keep = match entry.slot.get() {
-                Some(room) => Arc::strong_count(room) > 1 || room.is_compacting(),
+                Some(room) => {
+                    Arc::strong_count(room) > 1
+                        || room.is_compacting()
+                        || room.edits() > entry.activity.checkpointed_edits
+                }
                 None => Arc::strong_count(&entry.slot) > 1,
             };
             if !keep {
@@ -186,7 +190,6 @@ impl Rooms {
     /// watermark and clearing or preserving its automatic-checkpoint timer
     /// depending on whether newer edits already exist in `room`.
     pub fn note_checkpointed(&self, project: &str, room: &ProjectRoom, edits: u64) {
-        let current_edits = room.edits();
         let mut open = self.lock();
         let Some(entry) = open.get_mut(project) else {
             return;
@@ -198,6 +201,7 @@ impl Rooms {
         {
             return;
         }
+        let current_edits = room.edits();
         if edits >= entry.activity.checkpointed_edits {
             entry.activity.checkpointed_edits = edits;
         }

@@ -33,6 +33,7 @@ impl Store {
         kind: CheckpointKind,
     ) -> StoreResult<Option<Checkpoint>> {
         self.insert_checkpoint(project_id, name, frontiers, author_id, kind, false)
+            .map(|(created, _)| created)
     }
 
     /// Saves a checkpoint only when `frontiers` differs from the latest
@@ -47,6 +48,21 @@ impl Store {
         kind: CheckpointKind,
     ) -> StoreResult<Option<Checkpoint>> {
         self.insert_checkpoint(project_id, name, frontiers, author_id, kind, true)
+            .map(|(created, _)| created)
+    }
+
+    /// Saves a safety checkpoint when `frontiers` differs from the latest
+    /// checkpoint, or returns the existing latest checkpoint's ID when
+    /// `frontiers` already matches it so callers always have a revert target.
+    pub fn ensure_safety_checkpoint(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+        frontiers: &[u8],
+        author_id: Option<&str>,
+        kind: CheckpointKind,
+    ) -> StoreResult<(Option<Checkpoint>, Option<String>)> {
+        self.insert_checkpoint(project_id, name, frontiers, author_id, kind, true)
     }
 
     fn insert_checkpoint(
@@ -57,7 +73,7 @@ impl Store {
         author_id: Option<&str>,
         kind: CheckpointKind,
         skip_if_unchanged: bool,
-    ) -> StoreResult<Option<Checkpoint>> {
+    ) -> StoreResult<(Option<Checkpoint>, Option<String>)> {
         self.write(|c| {
             let tx = c.transaction()?;
             let exists = tx
@@ -69,19 +85,21 @@ impl Store {
                 .optional()?
                 .is_some();
             if !exists {
-                return Ok(None);
+                return Ok((None, None));
             }
             if skip_if_unchanged {
-                let latest: Option<Vec<u8>> = tx
+                let latest: Option<(String, Vec<u8>)> = tx
                     .query_row(
-                        "SELECT frontiers FROM checkpoints WHERE project_id = ?1
+                        "SELECT id, frontiers FROM checkpoints WHERE project_id = ?1
                          ORDER BY created_at DESC, rowid DESC LIMIT 1",
                         [project_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                if latest.as_deref() == Some(frontiers) {
-                    return Ok(None);
+                if let Some((latest_id, latest_frontiers)) = latest
+                    && latest_frontiers.as_slice() == frontiers
+                {
+                    return Ok((None, Some(latest_id)));
                 }
             }
             let id = new_id();
@@ -99,7 +117,8 @@ impl Store {
                 )
                 .optional()?;
             tx.commit()?;
-            Ok(created)
+            let revert_id = created.as_ref().map(|c| c.id.clone());
+            Ok((created, revert_id))
         })
     }
 
