@@ -382,8 +382,8 @@ export class SyncClient {
         this.compactWhenDue(device)
       })
       .catch((error) => {
+        this.writeFailed = true
         if (error instanceof EpochMismatchError) this.handleEpochMismatch()
-        else this.writeFailed = true
       })
       .finally(() => {
         this.pendingWrites--

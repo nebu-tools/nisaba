@@ -747,10 +747,15 @@ describe("sync client", () => {
     expect(sharedLog.epoch).toBe("epoch-e2")
     const rowsAfterTabA = sharedLog.rows.size
 
-    // Tab B wakes up on epoch-e1 and attempts to edit: append rejects and Tab B enters replaced state.
+    // Tab B wakes up on epoch-e1 and attempts to edit: append rejects and Tab B enters replaced state
+    // with unsafe/unprotected status so closing or reloading warns about the in-memory edit.
     type(tabB.client, "stale edit from tab B")
     await flush()
-    expect(tabB.client.status().link).toMatchObject({ kind: "ended", why: "replaced" })
+    expect(tabB.client.status()).toMatchObject({
+      link: { kind: "ended", why: "replaced" },
+      changes: "unsafe",
+    })
+    expect(tabB.client.unprotected).toBe(true)
     expect(sharedLog.rows.size).toBe(rowsAfterTabA)
     expect(sharedLog.epoch).toBe("epoch-e2")
 
