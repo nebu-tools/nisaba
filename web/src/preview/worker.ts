@@ -25,8 +25,9 @@ import init, {
 } from "../wasm-generated/nisaba_compile_wasm.js"
 import wasmUrl from "../wasm-generated/nisaba_compile_wasm_bg.wasm?url"
 import type { BibEntry, ImportPreview } from "../sync/references"
-import { applyFile, fetchOk, setLocalToday } from "./apply"
+import { applyFile, fetchOk } from "./apply"
 import type { Compiled, FromWorker, ToWorker } from "./messages"
+import { compileWithDeps, openPackageCache } from "./packages"
 
 interface FontEntry {
   file: string
@@ -54,6 +55,8 @@ async function compilerModule(): Promise<Response> {
 }
 
 let catalogue: FontEntry[] = []
+const packageCache = openPackageCache()
+const seenFonts = new Set<string>()
 const ready: Promise<JsLiveCompiler> = (async () => {
   const [, fonts] = await Promise.all([init({ module_or_path: compilerModule() }), fetchOk("/fonts/fonts.json").then((r) => r.text())])
   catalogue = JSON.parse(fonts) as FontEntry[]
@@ -99,7 +102,7 @@ async function drain(): Promise<void> {
           const yml = references_to_hayagriva(msg.entriesJson)
           if (yml.length > 0) compiler.write_text("references.yml", yml)
           else compiler.remove("references.yml")
-        } else applyFile(compiler, msg)
+        } else applyFile(compiler, msg, seenFonts)
       }
       for (const req of importRequests) handleImportRefs(req)
       for (const req of bibRequests) handleExtractBib(req)
@@ -114,17 +117,18 @@ async function drain(): Promise<void> {
   }
 }
 
-/** Compiles until every font the document asks for is loaded. */
-async function compileWithFonts(compiler: JsLiveCompiler): Promise<Compiled> {
-  for (;;) {
-    setLocalToday(compiler)
-    const result = JSON.parse(compiler.compile()) as Compiled
-    if (result.missing_fonts.length === 0) return result
-    const files = await Promise.all(
-      result.missing_fonts.map((i) => fetchOk(`/fonts/${catalogue[i]!.file}`).then((r) => r.arrayBuffer())),
-    )
-    result.missing_fonts.forEach((index, n) => compiler.add_font(index, new Uint8Array(files[n]!)))
-  }
+/** Compiles until every catalogue font and available package the document asks for is loaded. */
+function resolveDeps(compiler: JsLiveCompiler): Promise<Compiled> {
+  return compileWithDeps(compiler, {
+    catalogue,
+    cache: packageCache,
+    fetchFont: async (file) => new Uint8Array(await (await fetchOk(`/fonts/${file}`)).arrayBuffer()),
+    fetchPackage: async (url) => {
+      const response = await fetch(url, { credentials: "same-origin" })
+      if (!response.ok) return undefined
+      return new Uint8Array(await response.arrayBuffer())
+    },
+  })
 }
 
 async function render(compiler: JsLiveCompiler, id: number, index: number, scale: number): Promise<void> {
@@ -186,7 +190,7 @@ function pdf(compiler: JsLiveCompiler, request: number, compileId?: number): voi
 
 async function run(compiler: JsLiveCompiler, msg: Extract<ToWorker, { type: "compile" }>): Promise<void> {
   const t0 = performance.now()
-  const result = await compileWithFonts(compiler)
+  const result = await resolveDeps(compiler)
   const compileMs = performance.now() - t0
   lastCompileId = msg.id
   lastCompileOk = result.ok

@@ -46,6 +46,20 @@ impl JsLiveCompiler {
             .map_err(|e| JsError::new(&e))
     }
 
+    /// Adds every face of a font file outside the catalogue (such as a font
+    /// uploaded to the project) and returns how many faces were added.
+    pub fn add_font_file(&mut self, bytes: Vec<u8>) -> usize {
+        self.inner.add_font_file(bytes)
+    }
+
+    /// Unpacks a `.tar.gz` Typst package archive and registers it under `spec`
+    /// (`@namespace/name:version`).
+    pub fn add_package_archive(&mut self, spec: &str, bytes: &[u8]) -> Result<(), JsError> {
+        self.inner
+            .add_package_archive(spec, bytes)
+            .map_err(|e| JsError::new(&e))
+    }
+
     pub fn set_today(&mut self, year: i32, month: u8, day: u8) {
         self.inner.set_today(year, month, day);
     }

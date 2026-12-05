@@ -9,8 +9,11 @@ use axum::response::{IntoResponse, Response};
 use nisaba_compile_core::FileContents;
 use nisaba_sync::SyncError;
 
-use super::{Answer, App, Fail, Need, Path, Query, Raw, member, signed_in};
-use crate::api::{AssetAdded, AssetQuery, ErrorCode, ExportQuery, Standard};
+use super::{Answer, App, Fail, Json, Need, Path, Query, Raw, admin, member, signed_in};
+use crate::api::{
+    AdminPackages, AssetAdded, AssetQuery, CachedPackage, ErrorCode, ExportQuery,
+    PackageAddRequest, Standard,
+};
 use crate::export::{ExportError, ExportRequest};
 use crate::packages::PackageError;
 use crate::project::{self, NewFile};
@@ -362,6 +365,73 @@ pub async fn font_file(
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
     ))
+}
+
+/// `GET /api/admin/packages`: lists cached packages and download policy.
+pub async fn admin_packages_list(State(app): State<App>, headers: HeaderMap) -> Answer {
+    admin(&app, &headers)?;
+    let packages = app.inner.packages.list()?;
+    let settings = app.inner.packages.settings();
+    Ok(axum::Json(AdminPackages {
+        download_enabled: settings.download,
+        registry: settings.registry.clone(),
+        packages,
+    })
+    .into_response())
+}
+
+/// `POST /api/admin/packages`: pre-downloads and caches a package from the registry.
+pub async fn admin_package_add(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<PackageAddRequest>,
+) -> Answer {
+    admin(&app, &headers)?;
+    let raw = body.spec.trim();
+    let spec = crate::packages::Spec::parse(raw)
+        .ok_or_else(|| Fail::field("spec", "enter a package spec such as @preview/cetz:0.3.4"))?;
+    if !app.inner.packages.settings().download {
+        return Err(Fail::new(
+            ErrorCode::Forbidden,
+            "package downloads are disabled on this server",
+        ));
+    }
+    match app.inner.packages.archive(&spec).await {
+        Ok(bytes) => Ok((
+            StatusCode::CREATED,
+            axum::Json(CachedPackage {
+                namespace: spec.namespace().to_owned(),
+                name: spec.name().to_owned(),
+                version: spec.version().to_owned(),
+                size: bytes.len() as u64,
+            }),
+        )
+            .into_response()),
+        Err(PackageError::NotFound(why)) => Err(Fail::new(ErrorCode::NotFound, why)),
+        Err(PackageError::Unavailable(why)) => Err(Fail::new(ErrorCode::PackageUnavailable, why)),
+        Err(PackageError::Store(e)) => Err(e.into()),
+    }
+}
+
+/// `DELETE /api/admin/packages/{namespace}/{name}/{version}`: deletes a cached package.
+pub async fn admin_package_delete(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((namespace, name, version)): Path<(String, String, String)>,
+) -> Answer {
+    admin(&app, &headers)?;
+    let spec = crate::packages::Spec::new(&namespace, &name, &version)
+        .ok_or_else(|| Fail::new(ErrorCode::InvalidRequest, "invalid package spec"))?;
+    if !app.inner.packages.delete(&spec)? {
+        return Err(Fail::not_found("package"));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `GET /api/admin/fonts`: returns custom and bundled server fonts.
+pub async fn admin_fonts_list(State(app): State<App>, headers: HeaderMap) -> Answer {
+    admin(&app, &headers)?;
+    Ok(axum::Json(app.fonts().admin_list().clone()).into_response())
 }
 
 #[cfg(test)]

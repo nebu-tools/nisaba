@@ -12,16 +12,14 @@
 //! the packages its files import, and theirs, by [`Packages::for_files`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nisaba_compile_core::FileContents;
 
 use crate::config;
-use crate::limits::{
-    PACKAGE_DOWNLOAD, PACKAGE_FILES_MAX, PACKAGE_MAX, PACKAGE_UNPACKED_MAX, PACKAGES_PER_EXPORT,
-};
+use crate::limits::{PACKAGE_DOWNLOAD, PACKAGE_MAX, PACKAGES_PER_EXPORT};
 use crate::store::StoreError;
 
 /// A package: namespace, name and version.
@@ -69,6 +67,21 @@ impl Spec {
     fn file(&self) -> PathBuf {
         PathBuf::from(&self.namespace).join(format!("{}-{}.tar.gz", self.name, self.version))
     }
+
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
 }
 
 impl std::fmt::Display for Spec {
@@ -106,6 +119,70 @@ impl Packages {
             settings,
             client: std::sync::OnceLock::new(),
             downloads: Mutex::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> &config::Packages {
+        &self.settings
+    }
+
+    /// Lists every cached package archive in `DATA/packages`, sorted by spec.
+    pub fn list(&self) -> Result<Vec<crate::api::CachedPackage>, StoreError> {
+        let mut out = Vec::new();
+        let namespaces = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for ns_entry in namespaces {
+            let ns_entry = ns_entry?;
+            if !ns_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(namespace) = ns_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            for file_entry in std::fs::read_dir(ns_entry.path())? {
+                let file_entry = file_entry?;
+                if !file_entry.file_type()?.is_file() {
+                    continue;
+                }
+                let Some(file_name) = file_entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(stem) = file_name.strip_suffix(".tar.gz") else {
+                    continue;
+                };
+                let Some((name, version)) = stem.rsplit_once('-') else {
+                    continue;
+                };
+                if Spec::new(&namespace, name, version).is_none() {
+                    continue;
+                }
+                let size = file_entry.metadata()?.len();
+                out.push(crate::api::CachedPackage {
+                    namespace: namespace.clone(),
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                    size,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            (&a.namespace, &a.name, &a.version).cmp(&(&b.namespace, &b.name, &b.version))
+        });
+        Ok(out)
+    }
+
+    /// Deletes a cached package archive from disk. Returns `true` if removed,
+    /// `false` if it was not present.
+    pub fn delete(&self, spec: &Spec) -> Result<bool, StoreError> {
+        let path = self.dir.join(spec.file());
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -264,52 +341,11 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), StoreErr
 }
 
 /// The files of a package archive, with their paths inside the package.
-/// Refuses an archive that unpacks to more than [`PACKAGE_UNPACKED_MAX`]
-/// bytes or [`PACKAGE_FILES_MAX`] files, or holds a path that leaves the
+/// Refuses an archive that unpacks to more than `PACKAGE_UNPACKED_MAX`
+/// bytes or `PACKAGE_FILES_MAX` files, or holds a path that leaves the
 /// package.
 pub fn unpack(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    let mut files = Vec::new();
-    let mut total = 0u64;
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        if files.len() >= PACKAGE_FILES_MAX {
-            return Err(format!("it holds more than {PACKAGE_FILES_MAX} files"));
-        }
-        let path = entry.path().map_err(|e| e.to_string())?;
-        let mut parts = Vec::new();
-        for c in path.components() {
-            match c {
-                std::path::Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
-                std::path::Component::CurDir => {}
-                _ => return Err(format!("{} leaves the package", path.display())),
-            }
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        let mut data = Vec::new();
-        let left = PACKAGE_UNPACKED_MAX - total;
-        entry
-            .take(left + 1)
-            .read_to_end(&mut data)
-            .map_err(|e| e.to_string())?;
-        total += data.len() as u64;
-        if total > PACKAGE_UNPACKED_MAX {
-            return Err(format!(
-                "it unpacks to more than {} MiB",
-                PACKAGE_UNPACKED_MAX >> 20
-            ));
-        }
-        files.push((parts.join("/"), data));
-    }
-    if !files.iter().any(|(p, _)| p == "typst.toml") {
-        return Err("it has no typst.toml".into());
-    }
-    Ok(files)
+    nisaba_compile_core::packages::unpack(bytes)
 }
 
 /// Every `@namespace/name:version` in a text. A comment or a string that
@@ -336,6 +372,7 @@ pub fn scan(text: &str) -> Vec<Spec> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::limits::{PACKAGE_FILES_MAX, PACKAGE_UNPACKED_MAX};
 
     /// A `.tar.gz` of `files`.
     #[must_use]

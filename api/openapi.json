@@ -15,6 +15,88 @@
         ],
         "type": "object"
       },
+      "AdminFont": {
+        "description": "One font face loaded by the server.",
+        "properties": {
+          "family": {
+            "type": "string"
+          },
+          "file": {
+            "description": "Catalogue file name (or original file name for custom fonts).",
+            "type": "string"
+          },
+          "size": {
+            "description": "File size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "style": {
+            "description": "`normal`, `italic`, or `oblique`.",
+            "type": "string"
+          },
+          "weight": {
+            "description": "Numeric font weight (e.g. 400, 700).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "family",
+          "style",
+          "weight",
+          "file",
+          "size"
+        ],
+        "type": "object"
+      },
+      "AdminFonts": {
+        "description": "`GET /api/admin/fonts`: custom fonts from `DATA/fonts` and bundled Typst defaults.",
+        "properties": {
+          "bundled": {
+            "items": {
+              "$ref": "#/components/schemas/AdminFont"
+            },
+            "type": "array"
+          },
+          "custom": {
+            "items": {
+              "$ref": "#/components/schemas/AdminFont"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "custom",
+          "bundled"
+        ],
+        "type": "object"
+      },
+      "AdminPackages": {
+        "description": "`GET /api/admin/packages`: the server's package download policy and cached packages.",
+        "properties": {
+          "download_enabled": {
+            "type": "boolean"
+          },
+          "packages": {
+            "items": {
+              "$ref": "#/components/schemas/CachedPackage"
+            },
+            "type": "array"
+          },
+          "registry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "download_enabled",
+          "registry",
+          "packages"
+        ],
+        "type": "object"
+      },
       "ApiError": {
         "description": "Every error the API answers has this shape.",
         "properties": {
@@ -82,6 +164,33 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "CachedPackage": {
+        "description": "One Typst package archive stored in the server's cache.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "size": {
+            "description": "Compressed `.tar.gz` size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "namespace",
+          "name",
+          "version",
+          "size"
         ],
         "type": "object"
       },
@@ -391,6 +500,20 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "PackageAddRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/admin/packages`: pre-downloads and caches a package by spec.",
+        "properties": {
+          "spec": {
+            "description": "Package spec such as `@preview/cetz:0.3.4`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "spec"
         ],
         "type": "object"
       },
@@ -941,6 +1064,409 @@
         ],
         "summary": "Changes the password. Every other session of the account ends and its sync sockets close with 4401; this session stays. A wrong current password counts as a failed sign-in.",
         "x-nisaba-auth": "session"
+      }
+    },
+    "/api/admin/fonts": {
+      "get": {
+        "operationId": "admin_fonts_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminFonts"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Custom fonts loaded from DATA/fonts and bundled Typst default fonts.",
+        "x-nisaba-auth": "admin"
+      }
+    },
+    "/api/admin/packages": {
+      "get": {
+        "operationId": "admin_packages_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminPackages"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The server's package download policy and cached Typst packages.",
+        "x-nisaba-auth": "admin"
+      },
+      "post": {
+        "operationId": "admin_package_add",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "spec": "@preview/shells:0.1.0"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/PackageAddRequest"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachedPackage"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Gateway",
+            "x-nisaba-error-codes": [
+              "package_unavailable"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Pre-downloads and caches a Typst package from the configured registry.",
+        "x-nisaba-auth": "admin"
+      }
+    },
+    "/api/admin/packages/{namespace}/{name}/{version}": {
+      "delete": {
+        "operationId": "admin_package_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Removes a cached Typst package archive from disk.",
+        "x-nisaba-auth": "admin"
       }
     },
     "/api/admin/users": {

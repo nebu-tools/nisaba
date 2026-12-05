@@ -16,11 +16,12 @@ export interface Compiled {
   problems: Problem[]
   ok: boolean
   missing_fonts: number[]
+  missing_packages: string[]
 }
 
 export type ToWorker =
   | { type: "text"; path: string; text: string }
-  | { type: "bytes"; path: string; bytes: Uint8Array }
+  | { type: "bytes"; path: string; bytes: Uint8Array; hash?: string }
   | { type: "remove"; path: string }
   /** Updates the synthesized `references.yml` from `[id, csl_json]` pairs. */
   | { type: "references"; entriesJson: string }

@@ -1074,12 +1074,23 @@ function initials(name: string): string {
   return ((words[0]?.[0] ?? "?") + (words.length > 1 ? (words[words.length - 1]![0] ?? "") : "")).toUpperCase()
 }
 
-/** A file that is not text: an image is shown, anything else is offered as a download. */
+/** A file that is not text: an image is shown, a font notes that Typst can use it, anything else is offered as a download. */
 function AssetView(props: { project: string; file: ProjectFile }): JSX.Element {
   const url = (): string => `/api/projects/${encodeURIComponent(props.project)}/assets/${props.file.hash ?? ""}`
+  const isImage = (): boolean => /\.(png|jpe?g|gif|svg|webp)$/i.test(props.file.path)
+  const isFont = (): boolean => /\.(ttf|otf|ttc|otc)$/i.test(props.file.path)
   return (
     <div class="asset">
-      <Show when={/\.(png|jpe?g|gif|svg|webp)$/i.test(props.file.path)} fallback={<p class="empty">{props.file.path} is not a text file, so it has no source to show.</p>}>
+      <Show
+        when={isImage()}
+        fallback={
+          <p class="empty">
+            {isFont()
+              ? `${props.file.path} is a font file. Typst can use its faces in this project.`
+              : `${props.file.path} is not a text file, so it has no source to show.`}
+          </p>
+        }
+      >
         <img src={url()} alt={`The image ${props.file.path}`} />
       </Show>
       <a href={url()} download={props.file.path.split("/").pop()}>

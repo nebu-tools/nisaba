@@ -117,6 +117,53 @@ pub struct NewAccount {
     pub is_admin: bool,
 }
 
+/// One Typst package archive stored in the server's cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CachedPackage {
+    pub namespace: String,
+    pub name: String,
+    pub version: String,
+    /// Compressed `.tar.gz` size in bytes.
+    pub size: u64,
+}
+
+/// `GET /api/admin/packages`: the server's package download policy and cached packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminPackages {
+    pub download_enabled: bool,
+    pub registry: String,
+    pub packages: Vec<CachedPackage>,
+}
+
+/// `POST /api/admin/packages`: pre-downloads and caches a package by spec.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PackageAddRequest {
+    /// Package spec such as `@preview/cetz:0.3.4`.
+    pub spec: String,
+}
+
+/// One font face loaded by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminFont {
+    pub family: String,
+    /// `normal`, `italic`, or `oblique`.
+    pub style: String,
+    /// Numeric font weight (e.g. 400, 700).
+    pub weight: u16,
+    /// Catalogue file name (or original file name for custom fonts).
+    pub file: String,
+    /// File size in bytes.
+    pub size: u64,
+}
+
+/// `GET /api/admin/fonts`: custom fonts from `DATA/fonts` and bundled Typst defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminFonts {
+    pub custom: Vec<AdminFont>,
+    pub bundled: Vec<AdminFont>,
+}
+
 /// A role in one project. DESIGN.md section 6 lists what each may do. A
 /// commenter may not change the document until build step N4 adds the
 /// check of suggestions, so today a commenter reads like a viewer.

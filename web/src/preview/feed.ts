@@ -273,7 +273,7 @@ export class Feed {
         const bytes = this.assets.get(file.hash)
         if (bytes) {
           this.sent.set(file.path, { kind: "asset", hash: file.hash })
-          this.host.post({ type: "bytes", path: file.path, bytes })
+          this.host.post({ type: "bytes", path: file.path, bytes, hash: file.hash })
         } else if (this.skipped.has(file.hash)) {
           // The worker must not keep an older file at this path.
           if (held) {

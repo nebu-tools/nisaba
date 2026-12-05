@@ -17,6 +17,7 @@
 //! has not given with [`LiveCompiler::add_package`] fails with a problem
 //! that names it, and lists it in [`Compiled::missing_packages`].
 
+pub mod packages;
 pub mod references;
 
 use std::collections::{BTreeSet, HashMap};
@@ -223,6 +224,13 @@ impl LiveCompiler {
         }
         self.world.packages.insert(spec, entries);
         Ok(())
+    }
+
+    /// Unpacks a `.tar.gz` package archive and registers its files under `spec`
+    /// (`@namespace/name:version`).
+    pub fn add_package_archive(&mut self, spec: &str, bytes: &[u8]) -> Result<(), String> {
+        let files = packages::unpack(bytes)?;
+        self.add_package(spec, files)
     }
 
     /// Sets the date `datetime.today()` returns. Without it, that call fails.
@@ -649,6 +657,64 @@ mod packages_fonts_and_archival_pdf {
         assert!(second.ok, "{:?}", second.problems);
         assert!(second.missing_packages.is_empty());
         assert!(c.add_package("not a spec", vec![]).is_err());
+    }
+
+    #[test]
+    fn package_archives_support_transitive_imports() {
+        use std::io::Write as _;
+
+        let tar_gz = |files: &[(&str, &[u8])]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            for (path, data) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, path, *data).unwrap();
+            }
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&tar.into_inner().unwrap()).unwrap();
+            gz.finish().unwrap()
+        };
+
+        let pkg_a = tar_gz(&[
+            (
+                "typst.toml",
+                b"[package]\nname = \"outer\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\n",
+            ),
+            (
+                "lib.typ",
+                b"#import \"@preview/inner:0.2.0\": pearl\n#let shell = [Outer: #pearl]",
+            ),
+        ]);
+        let pkg_b = tar_gz(&[
+            (
+                "typst.toml",
+                b"[package]\nname = \"inner\"\nversion = \"0.2.0\"\nentrypoint = \"lib.typ\"\n",
+            ),
+            ("lib.typ", b"#let pearl = [Pearl]"),
+        ]);
+
+        let mut c = compiler();
+        c.write(
+            "main.typ",
+            FileContents::Text("#import \"@preview/outer:0.1.0\": shell\n#shell".into()),
+        );
+        let first = c.compile();
+        assert!(!first.ok);
+        assert_eq!(first.missing_packages, ["@preview/outer:0.1.0"]);
+
+        c.add_package_archive("@preview/outer:0.1.0", &pkg_a)
+            .unwrap();
+        let second = c.compile();
+        assert!(!second.ok);
+        assert_eq!(second.missing_packages, ["@preview/inner:0.2.0"]);
+
+        c.add_package_archive("@preview/inner:0.2.0", &pkg_b)
+            .unwrap();
+        let third = c.compile();
+        assert!(third.ok, "{:?}", third.problems);
+        assert!(third.missing_packages.is_empty());
     }
 
     #[test]

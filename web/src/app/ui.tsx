@@ -280,7 +280,7 @@ export function Field(props: { form: FormState; name: string; label: string; hin
 }
 
 /** The submit button of a form and its general message. */
-export function Submit(props: { form: FormState; children: JSX.Element; class?: string }): JSX.Element {
+export function Submit(props: { form: FormState; children: JSX.Element; class?: string; disabled?: boolean }): JSX.Element {
   return (
     <>
       <Show when={props.form.general()}>
@@ -289,7 +289,7 @@ export function Submit(props: { form: FormState; children: JSX.Element; class?: 
           <Show when={props.form.wait() > 0}> You can try again in {props.form.wait()} s.</Show>
         </p>
       </Show>
-      <button type="submit" class={props.class ?? "primary"} disabled={props.form.busy() || props.form.wait() > 0}>
+      <button type="submit" class={props.class ?? "primary"} disabled={props.disabled || props.form.busy() || props.form.wait() > 0}>
         {props.children}
       </button>
     </>

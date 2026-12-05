@@ -297,7 +297,7 @@ describe("the preview feed", () => {
     ]
     feed.changed()
     expect(host.take()).toEqual([
-      { type: "bytes", path: "x", bytes: new Uint8Array([1]) },
+      { type: "bytes", path: "x", bytes: new Uint8Array([1]), hash: "abc" },
       { type: "compile", id: 3, visible: [], scale: 1 },
     ])
   })
@@ -479,6 +479,7 @@ describe("what reaches the screen", () => {
       problems: [],
       ok: true,
       missing_fonts: [],
+      missing_packages: [],
     })
     expect(feed.accepts(layout(1))).toBe(false)
     expect(feed.accepts({ type: "page", id: 1, index: 0, bitmap })).toBe(false)
