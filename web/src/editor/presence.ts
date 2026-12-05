@@ -18,7 +18,8 @@ interface Entry {
   file: string
   anchor: Uint8Array | null
   head: Uint8Array | null
-  [key: string]: string | Uint8Array | null
+  at: number
+  [key: string]: string | number | Uint8Array | null
 }
 
 export interface Person {
@@ -64,7 +65,7 @@ export class Presence {
   ) {
     let live = false
     this.key = doc.peerIdStr
-    this.mine = { user: me.id, name: me.name, file: "", anchor: null, head: null }
+    this.mine = { user: me.id, name: me.name, file: "", anchor: null, head: null, at: Date.now() }
     this.cleanups.push(
       this.store.subscribeLocalUpdates((bytes) => sync.sendPresence(bytes)),
       sync.onPresence((bytes) => {
@@ -104,6 +105,7 @@ export class Presence {
   }
 
   private publish(): void {
+    this.mine = { ...this.mine, at: Date.now() }
     this.store.set(this.key, this.mine)
   }
 
@@ -119,18 +121,22 @@ export class Presence {
   }
 
   private others(): [string, Entry][] {
-    return Object.entries(this.store.getAllStates()).filter((pair): pair is [string, Entry] => pair[0] !== this.key && pair[1] !== undefined)
+    const byUser = new Map<string, [string, Entry]>()
+    for (const [peer, e] of Object.entries(this.store.getAllStates())) {
+      if (peer === this.key || !e || e.user === this.mine.user) continue
+      const prev = byUser.get(e.user)
+      if (!prev || (e.at ?? 0) > (prev[1].at ?? 0) || ((e.at ?? 0) === (prev[1].at ?? 0) && !prev[1].file && Boolean(e.file))) {
+        byUser.set(e.user, [peer, e])
+      }
+    }
+    return [...byUser.values()]
   }
 
   /** The other people currently present, deduplicated by user and sorted by name. */
   people(): Person[] {
-    const byUser = new Map<string, Person>()
-    for (const [peer, e] of this.others()) {
-      const candidate: Person = { peer, user: e.user, name: e.name, file: e.file, color: colorOf(e.user) }
-      const existing = byUser.get(e.user)
-      if (!existing || (!existing.file && candidate.file)) byUser.set(e.user, candidate)
-    }
-    return [...byUser.values()].sort((a, b) => a.name.localeCompare(b.name) || a.peer.localeCompare(b.peer))
+    return this.others()
+      .map(([peer, e]) => ({ peer, user: e.user, name: e.name, file: e.file, color: colorOf(e.user) }))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.peer.localeCompare(b.peer))
   }
 
   /** The cursors of other clients in file `file`, as positions in its text now. */
