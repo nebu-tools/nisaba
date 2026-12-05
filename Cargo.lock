@@ -2392,6 +2392,7 @@ dependencies = [
  "nisaba-sync",
  "rand 0.8.7",
  "reqwest",
+ "ring",
  "rusqlite",
  "rust-embed",
  "rustix",
@@ -2409,6 +2410,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

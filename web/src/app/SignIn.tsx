@@ -56,7 +56,24 @@ export function Setup(props: { codeNeeded: boolean }): JSX.Element {
   )
 }
 
-export function SignIn(): JSX.Element {
+const OIDC_ERRORS: Record<string, string> = {
+  invitation_required: "An invitation link is required to create an account on this server.",
+  email_taken: "An account with that email already exists. Sign in with your password instead.",
+  invitation_invalid: "That invitation link is no longer valid.",
+  invalid_state: "Your sign-in session expired or did not match. Please try again.",
+  not_configured: "Single sign-on is not configured on this server.",
+  provider_error: "Could not reach the single sign-on provider. Please try again.",
+  auth_failed: "Single sign-on did not complete. Please try again.",
+}
+
+function oidcErrorMessage(): string | undefined {
+  const code = new URLSearchParams(location.search).get("oidc_error")
+  if (!code) return undefined
+  return OIDC_ERRORS[code] ?? "Single sign-on failed. Please try again."
+}
+
+export function SignIn(props: { oidcEnabled?: boolean }): JSX.Element {
+  const oidcError = oidcErrorMessage()
   const form = createForm({
     fields: ["email", "password"],
     fieldOf: { wrong_credentials: "password" },
@@ -68,12 +85,26 @@ export function SignIn(): JSX.Element {
   return (
     <Frame narrow>
       <h1>Sign in</h1>
+      <Show when={oidcError}>
+        {(msg) => (
+          <p class="form-error" role="alert">
+            {msg()}
+          </p>
+        )}
+      </Show>
       <form onSubmit={form.submit} novalidate>
         <Field form={form} name="email" label="Email" type="email" required autocomplete="username" autofocus />
         <Field form={form} name="password" label="Password" type="password" required autocomplete="current-password" />
         <Submit form={form}>Sign in</Submit>
       </form>
-      <p class="hint after-form">The administrator of this server makes accounts. Ask them if you have none.</p>
+      <Show when={props.oidcEnabled}>
+        <div class="sso-block">
+          <a class="button-link" href="/api/oidc/start">
+            Sign in with SSO
+          </a>
+        </div>
+      </Show>
+      <p class="hint after-form">The administrator of this server makes accounts, or a project owner can send you an invitation link.</p>
     </Frame>
   )
 }

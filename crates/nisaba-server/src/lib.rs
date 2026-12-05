@@ -12,6 +12,7 @@ pub mod export;
 pub mod fonts;
 pub mod http;
 pub mod limits;
+pub mod oidc;
 pub mod packages;
 pub mod passwords;
 pub mod project;

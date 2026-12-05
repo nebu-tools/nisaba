@@ -12,6 +12,8 @@ describe("the address", () => {
     expect(parseRoute("/admin")).toEqual({ screen: "admin" })
     expect(parseRoute("/p/abc123")).toEqual({ screen: "workspace", project: "abc123", file: undefined })
     expect(parseRoute("/p/abc123", "?file=chapters%2Ftides.typ")).toEqual({ screen: "workspace", project: "abc123", file: "chapters/tides.typ" })
+    expect(parseRoute("/invite/tok123")).toEqual({ screen: "invite", token: "tok123" })
+    expect(parseRoute("/reset/rst456")).toEqual({ screen: "reset", token: "rst456" })
   })
 
   it("calls everything else missing", () => {

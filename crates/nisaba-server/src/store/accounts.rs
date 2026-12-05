@@ -29,7 +29,11 @@ pub struct SessionInfo {
     pub expires_at: i64,
 }
 
-const USER_COLUMNS: &str = "id, email, name, is_admin";
+pub(super) const USER_COLUMNS: &str = "id, email, name, is_admin";
+
+pub(super) fn user_from_row(r: &Row<'_>) -> rusqlite::Result<User> {
+    user(r)
+}
 
 fn user(r: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -40,7 +44,7 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
     })
 }
 
-fn secs(d: std::time::Duration) -> i64 {
+pub(super) fn secs(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
 }
 

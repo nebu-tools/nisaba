@@ -43,6 +43,8 @@ pub struct Session {
     pub setup_needed: bool,
     /// Setup asks for the code the server printed to its log.
     pub setup_code_needed: bool,
+    /// Whether OIDC single sign-on is configured on this server.
+    pub oidc_enabled: bool,
     /// The signed-in person, or null.
     pub user: Option<User>,
     /// When the session ends, in seconds since 1970, or null without one.
@@ -204,6 +206,17 @@ impl Role {
         matches!(self, Self::Owner | Self::Editor)
     }
 
+    /// Relative project privilege level: owner (3) > editor (2) > commenter (1) > viewer (0).
+    #[must_use]
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Owner => 3,
+            Self::Editor => 2,
+            Self::Commenter => 1,
+            Self::Viewer => 0,
+        }
+    }
+
     /// Relative sync write privilege level: editor/owner (2) > commenter (1) > viewer (0).
     #[must_use]
     pub fn sync_rank(self) -> u8 {
@@ -293,6 +306,169 @@ pub struct NewMember {
 #[serde(deny_unknown_fields)]
 pub struct RoleChange {
     pub role: Role,
+}
+
+/// Lifecycle state of an invitation link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationStatus {
+    Valid,
+    Expired,
+    Used,
+}
+
+/// `POST /api/projects/{project}/invitations`: creates a single-use invite link.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewInvitation {
+    pub role: Role,
+}
+
+/// Answer of `POST /api/projects/{project}/invitations`. The `url` is shown once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreatedInvitation {
+    pub id: String,
+    pub project_id: String,
+    pub role: Role,
+    /// Seconds since 1970.
+    pub created_at: i64,
+    /// Seconds since 1970.
+    pub expires_at: i64,
+    /// One-time invitation URL to share with the invitee.
+    pub url: String,
+}
+
+/// One invitation in `GET /api/projects/{project}/invitations`. Holds no token or hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Invitation {
+    pub id: String,
+    pub project_id: String,
+    pub role: Role,
+    pub created_by: Option<String>,
+    pub created_by_name: Option<String>,
+    /// Seconds since 1970.
+    pub created_at: i64,
+    /// Seconds since 1970.
+    pub expires_at: i64,
+    /// Seconds since 1970, when accepted.
+    pub used_at: Option<i64>,
+    pub used_by: Option<String>,
+    pub status: InvitationStatus,
+}
+
+/// `GET /api/invitations/{token}`: public metadata for an invitation link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InvitationInfo {
+    pub project_id: String,
+    pub project_name: String,
+    pub role: Role,
+    /// Seconds since 1970.
+    pub expires_at: i64,
+    pub status: InvitationStatus,
+}
+
+/// How a signed-out visitor accepts an invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptMode {
+    Register,
+    Login,
+}
+
+/// `POST /api/invitations/{token}/accept`.
+///
+/// When already signed in, all fields may be omitted. When signed out, set `mode`
+/// to `register` (with `email`, `password` and optional `name`) or `login`
+/// (with `email` and `password`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptInvitation {
+    #[serde(default)]
+    pub mode: Option<AcceptMode>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// Answer of `POST /api/invitations/{token}/accept`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptedInvitation {
+    pub project_id: String,
+    pub role: Role,
+}
+
+/// Answer of `POST /api/admin/users/{user}/reset-link`. The `url` is shown once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PasswordResetLink {
+    pub id: String,
+    /// Seconds since 1970.
+    pub expires_at: i64,
+    /// One-time password-reset URL to send to the account holder.
+    pub url: String,
+}
+
+/// `GET /api/password-resets/{token}`: public info for a valid password-reset link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PasswordResetInfo {
+    pub user_name: String,
+    /// Seconds since 1970.
+    pub expires_at: i64,
+}
+
+/// `POST /api/password-resets/{token}`: completes a password reset.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompletePasswordReset {
+    /// At least 8 characters.
+    pub password: String,
+}
+
+/// `GET /api/admin/oidc` and `PUT /api/admin/oidc`: OIDC configuration without the secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminOidc {
+    pub enabled: bool,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret_set: bool,
+    pub open_signup: bool,
+}
+
+/// `PUT /api/admin/oidc`: configures or updates OIDC single sign-on.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OidcUpdate {
+    pub issuer: String,
+    pub client_id: String,
+    /// Omit or leave empty to keep the existing client secret when updating.
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub open_signup: bool,
+}
+
+/// Query of `GET /api/oidc/start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OidcStartQuery {
+    #[serde(default)]
+    pub invite: Option<String>,
+}
+
+/// Query of `GET /api/oidc/callback`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OidcCallbackQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_description: Option<String>,
 }
 
 /// One file of `GET /api/projects/{project}/files`: `text` for sources,
@@ -528,6 +704,10 @@ pub enum ErrorCode {
     LastOwner,
     SoleOwner,
     LastAdmin,
+    InvitationExpired,
+    InvitationUsed,
+    ResetExpired,
+    ResetUsed,
     PayloadTooLarge,
     ProjectFull,
     RangeNotSatisfiable,
@@ -563,6 +743,10 @@ impl ErrorCode {
         Self::LastOwner,
         Self::SoleOwner,
         Self::LastAdmin,
+        Self::InvitationExpired,
+        Self::InvitationUsed,
+        Self::ResetExpired,
+        Self::ResetUsed,
         Self::PayloadTooLarge,
         Self::ProjectFull,
         Self::RangeNotSatisfiable,
@@ -600,6 +784,10 @@ impl ErrorCode {
             Self::LastOwner => "last_owner",
             Self::SoleOwner => "sole_owner",
             Self::LastAdmin => "last_admin",
+            Self::InvitationExpired => "invitation_expired",
+            Self::InvitationUsed => "invitation_used",
+            Self::ResetExpired => "reset_expired",
+            Self::ResetUsed => "reset_used",
             Self::PayloadTooLarge => "payload_too_large",
             Self::ProjectFull => "project_full",
             Self::RangeNotSatisfiable => "range_not_satisfiable",
@@ -634,6 +822,10 @@ impl ErrorCode {
             | Self::LastOwner
             | Self::SoleOwner
             | Self::LastAdmin => 409,
+            Self::InvitationExpired
+            | Self::InvitationUsed
+            | Self::ResetExpired
+            | Self::ResetUsed => 410,
             Self::PayloadTooLarge | Self::ProjectFull => 413,
             Self::RangeNotSatisfiable => 416,
             Self::CompileFailed | Self::ExportOutOfMemory | Self::ExportOutOfTime => 422,
@@ -683,6 +875,10 @@ impl ErrorCode {
                  another owner first."
             }
             Self::LastAdmin => "The server would have no administrator left.",
+            Self::InvitationExpired => "This invitation has expired.",
+            Self::InvitationUsed => "This invitation has already been used.",
+            Self::ResetExpired => "This password-reset link has expired.",
+            Self::ResetUsed => "This password-reset link has already been used.",
             Self::PayloadTooLarge => "The request body is larger than this route takes.",
             Self::ProjectFull => "The project is at its 32 MiB limit for text and history.",
             Self::RangeNotSatisfiable => "The byte range lies outside the file.",

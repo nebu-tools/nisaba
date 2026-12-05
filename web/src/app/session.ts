@@ -49,7 +49,7 @@ function handleCrossTabUser(otherUserId: string | null): void {
   if (otherUserId === null) {
     setState({
       kind: "ready",
-      session: { user: null, expires_at: null, setup_needed: false, setup_code_needed: false },
+      session: { user: null, expires_at: null, setup_needed: false, setup_code_needed: false, oidc_enabled: false },
       offline: false,
     })
   } else {
@@ -96,7 +96,7 @@ export async function refreshSession(): Promise<void> {
     const current = state()
     if (current.kind === "ready" && current.session.user) setState({ ...current, offline: true })
     else if (user) {
-      const offline: Session = { user, expires_at: null, setup_needed: false, setup_code_needed: false }
+      const offline: Session = { user, expires_at: null, setup_needed: false, setup_code_needed: false, oidc_enabled: false }
       setState({ kind: "ready", session: offline, offline: true })
     } else setState({ kind: "error", message })
     retry = setTimeout(() => void refreshSession(), RETRY_MS)

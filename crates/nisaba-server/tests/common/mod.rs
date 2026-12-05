@@ -591,6 +591,7 @@ impl InProcess {
             store.clone(),
             nisaba_server::http::Options {
                 public,
+                allow_insecure_http: false,
                 exporter,
                 transfer_bytes: 256 << 20,
                 passwords: nisaba_server::passwords::Cost::default(),

@@ -38,7 +38,7 @@ pub async fn health(State(app): State<App>) -> Response {
 }
 
 /// The cookie that holds `token` until `expires_at`.
-fn cookie(app: &App, token: &str, expires_at: i64) -> String {
+pub(super) fn session_cookie(app: &App, token: &str, expires_at: i64) -> String {
     app.inner
         .public
         .session_cookie(token, (expires_at - now_secs()).max(0))
@@ -48,10 +48,12 @@ pub async fn session(State(app): State<App>, headers: HeaderMap) -> Answer {
     let store = app.store_ref();
     let setup_needed = store.user_count()? == 0;
     let setup_code_needed = setup_needed && store.setup_code_needed()?;
+    let oidc_enabled = store.oidc_enabled()?;
     let Ok(caller) = signed_in(&app, &headers) else {
         return Ok(axum::Json(Session {
             setup_needed,
             setup_code_needed,
+            oidc_enabled,
             user: None,
             expires_at: None,
         })
@@ -62,12 +64,13 @@ pub async fn session(State(app): State<App>, headers: HeaderMap) -> Answer {
     let body = axum::Json(Session {
         setup_needed,
         setup_code_needed,
+        oidc_enabled,
         user: Some(caller.user),
         expires_at: Some(expires_at),
     });
     Ok(match renewed {
         Some(end) => (
-            [(header::SET_COOKIE, cookie(&app, &caller.token, end))],
+            [(header::SET_COOKIE, session_cookie(&app, &caller.token, end))],
             body,
         )
             .into_response(),
@@ -82,7 +85,7 @@ fn new_session(app: &App, user: User, status: StatusCode) -> Answer {
     rand::Rng::fill(&mut rand::thread_rng(), &mut raw);
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
     let info = app.store_ref().create_session(&token, &user.id)?;
-    let cookie = cookie(app, &token, info.expires_at);
+    let cookie = session_cookie(app, &token, info.expires_at);
     Ok((status, [(header::SET_COOKIE, cookie)], axum::Json(user)).into_response())
 }
 
@@ -221,7 +224,19 @@ pub async fn change_password(
     }
     valid::password("new_password", &body.new_password)?;
     let hash = app.store_ref().password_hash(&caller.user.id)?;
-    if !passwords.verify(body.current_password, hash).await? {
+    let Some(existing_hash) = hash else {
+        let mut fail = Fail::new(
+            ErrorCode::WrongCredentials,
+            "this account signs in with SSO and has no password; ask an administrator for a \
+             reset link to set one",
+        );
+        fail.0.field = Some("current_password".into());
+        return Err(fail);
+    };
+    if !passwords
+        .verify(body.current_password, Some(existing_hash))
+        .await?
+    {
         passwords.failed(&email, Instant::now());
         let mut fail = Fail::new(ErrorCode::WrongCredentials, "the current password is wrong");
         fail.0.field = Some("current_password".into());

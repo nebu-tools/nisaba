@@ -1,6 +1,69 @@
 {
   "components": {
     "schemas": {
+      "AcceptInvitation": {
+        "additionalProperties": false,
+        "description": "`POST /api/invitations/{token}/accept`.\n\nWhen already signed in, all fields may be omitted. When signed out, set `mode`\nto `register` (with `email`, `password` and optional `name`) or `login`\n(with `email` and `password`).",
+        "properties": {
+          "email": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcceptMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "AcceptMode": {
+        "description": "How a signed-out visitor accepts an invitation.",
+        "enum": [
+          "register",
+          "login"
+        ],
+        "type": "string"
+      },
+      "AcceptedInvitation": {
+        "description": "Answer of `POST /api/invitations/{token}/accept`.",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "project_id",
+          "role"
+        ],
+        "type": "object"
+      },
       "AccountChange": {
         "additionalProperties": false,
         "description": "`PATCH /api/account`.",
@@ -71,6 +134,34 @@
         "required": [
           "custom",
           "bundled"
+        ],
+        "type": "object"
+      },
+      "AdminOidc": {
+        "description": "`GET /api/admin/oidc` and `PUT /api/admin/oidc`: OIDC configuration without the secret.",
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret_set": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "open_signup": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "issuer",
+          "client_id",
+          "client_secret_set",
+          "open_signup"
         ],
         "type": "object"
       },
@@ -377,6 +468,57 @@
         ],
         "type": "object"
       },
+      "CompletePasswordReset": {
+        "additionalProperties": false,
+        "description": "`POST /api/password-resets/{token}`: completes a password reset.",
+        "properties": {
+          "password": {
+            "description": "At least 8 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
+      },
+      "CreatedInvitation": {
+        "description": "Answer of `POST /api/projects/{project}/invitations`. The `url` is shown once.",
+        "properties": {
+          "created_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "expires_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "url": {
+            "description": "One-time invitation URL to share with the invitee.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "role",
+          "created_at",
+          "expires_at",
+          "url"
+        ],
+        "type": "object"
+      },
       "Credentials": {
         "additionalProperties": false,
         "description": "`POST /api/login`.",
@@ -412,6 +554,10 @@
           "last_owner",
           "sole_owner",
           "last_admin",
+          "invitation_expired",
+          "invitation_used",
+          "reset_expired",
+          "reset_used",
           "payload_too_large",
           "project_full",
           "range_not_satisfiable",
@@ -596,6 +742,111 @@
         ],
         "type": "object"
       },
+      "Invitation": {
+        "description": "One invitation in `GET /api/projects/{project}/invitations`. Holds no token or hash.",
+        "properties": {
+          "created_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_by_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InvitationStatus"
+          },
+          "used_at": {
+            "description": "Seconds since 1970, when accepted.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "role",
+          "created_by",
+          "created_by_name",
+          "created_at",
+          "expires_at",
+          "used_at",
+          "used_by",
+          "status"
+        ],
+        "type": "object"
+      },
+      "InvitationInfo": {
+        "description": "`GET /api/invitations/{token}`: public metadata for an invitation link.",
+        "properties": {
+          "expires_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InvitationStatus"
+          }
+        },
+        "required": [
+          "project_id",
+          "project_name",
+          "role",
+          "expires_at",
+          "status"
+        ],
+        "type": "object"
+      },
+      "InvitationStatus": {
+        "description": "Lifecycle state of an invitation link.",
+        "enum": [
+          "valid",
+          "expired",
+          "used"
+        ],
+        "type": "string"
+      },
       "Member": {
         "description": "One member of a project.",
         "properties": {
@@ -661,6 +912,19 @@
         ],
         "type": "object"
       },
+      "NewInvitation": {
+        "additionalProperties": false,
+        "description": "`POST /api/projects/{project}/invitations`: creates a single-use invite link.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
       "NewMember": {
         "additionalProperties": false,
         "description": "`POST /api/projects/{project}/members`: adds the account with this\nemail.",
@@ -700,6 +964,84 @@
         ],
         "type": "object"
       },
+      "OidcCallbackQuery": {
+        "additionalProperties": false,
+        "description": "Query of `GET /api/oidc/callback`.",
+        "properties": {
+          "code": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_description": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OidcStartQuery": {
+        "additionalProperties": false,
+        "description": "Query of `GET /api/oidc/start`.",
+        "properties": {
+          "invite": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OidcUpdate": {
+        "additionalProperties": false,
+        "description": "`PUT /api/admin/oidc`: configures or updates OIDC single sign-on.",
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "default": null,
+            "description": "Omit or leave empty to keep the existing client secret when updating.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "open_signup": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "issuer",
+          "client_id"
+        ],
+        "type": "object"
+      },
       "PackageAddRequest": {
         "additionalProperties": false,
         "description": "`POST /api/admin/packages`: pre-downloads and caches a package by spec.",
@@ -729,6 +1071,47 @@
         "required": [
           "current_password",
           "new_password"
+        ],
+        "type": "object"
+      },
+      "PasswordResetInfo": {
+        "description": "`GET /api/password-resets/{token}`: public info for a valid password-reset link.",
+        "properties": {
+          "expires_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "user_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_name",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "PasswordResetLink": {
+        "description": "Answer of `POST /api/admin/users/{user}/reset-link`. The `url` is shown once.",
+        "properties": {
+          "expires_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "description": "One-time password-reset URL to send to the account holder.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expires_at",
+          "url"
         ],
         "type": "object"
       },
@@ -858,6 +1241,10 @@
               "null"
             ]
           },
+          "oidc_enabled": {
+            "description": "Whether OIDC single sign-on is configured on this server.",
+            "type": "boolean"
+          },
           "setup_code_needed": {
             "description": "Setup asks for the code the server printed to its log.",
             "type": "boolean"
@@ -881,6 +1268,7 @@
         "required": [
           "setup_needed",
           "setup_code_needed",
+          "oidc_enabled",
           "user",
           "expires_at"
         ],
@@ -1336,6 +1724,269 @@
           }
         ],
         "summary": "Custom fonts loaded from DATA/fonts and bundled Typst default fonts.",
+        "x-nisaba-auth": "admin"
+      }
+    },
+    "/api/admin/oidc": {
+      "delete": {
+        "operationId": "admin_oidc_delete",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Disables OIDC single sign-on and clears its stored settings.",
+        "x-nisaba-auth": "admin"
+      },
+      "get": {
+        "operationId": "admin_oidc_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOidc"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Reads OIDC single sign-on settings without revealing the client secret.",
+        "x-nisaba-auth": "admin"
+      },
+      "put": {
+        "operationId": "admin_oidc_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "client_id": "nisaba",
+                "client_secret": "secret-value",
+                "issuer": "https://idp.example.org",
+                "open_signup": false
+              },
+              "schema": {
+                "$ref": "#/components/schemas/OidcUpdate"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOidc"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Configures or updates OIDC single sign-on. Omit client_secret to keep the existing secret.",
         "x-nisaba-auth": "admin"
       }
     },
@@ -1996,6 +2647,106 @@
         "x-nisaba-auth": "admin"
       }
     },
+    "/api/admin/users/{user}/reset-link": {
+      "post": {
+        "operationId": "user_reset_link",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordResetLink"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Creates a single-use password-reset link for an account, valid for seven days.",
+        "x-nisaba-auth": "admin"
+      }
+    },
     "/api/health": {
       "get": {
         "operationId": "health",
@@ -2035,6 +2786,247 @@
           }
         },
         "summary": "Whether the server can read its database. Answers 503 with the same body while it cannot, and while it stops.",
+        "x-nisaba-auth": "anyone"
+      }
+    },
+    "/api/invitations/{token}": {
+      "get": {
+        "operationId": "invitation_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitationInfo"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "Public metadata for an invitation link: project name, role, expiry and status.",
+        "x-nisaba-auth": "anyone"
+      }
+    },
+    "/api/invitations/{token}/accept": {
+      "post": {
+        "operationId": "invitation_accept",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {},
+              "schema": {
+                "$ref": "#/components/schemas/AcceptInvitation"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptedInvitation"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "wrong_credentials"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-nisaba-error-codes": [
+              "email_taken"
+            ]
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Gone",
+            "x-nisaba-error-codes": [
+              "invitation_expired",
+              "invitation_used"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too Many Requests",
+            "x-nisaba-error-codes": [
+              "too_many_attempts"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-nisaba-error-codes": [
+              "busy"
+            ]
+          }
+        },
+        "summary": "Consumes a single-use invitation link: joins as the signed-in user, or registers/signs in a local account and joins the project.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -2255,6 +3247,373 @@
         ],
         "summary": "Ends every session of the account, this one too, and closes their sync sockets with 4401.",
         "x-nisaba-auth": "session"
+      }
+    },
+    "/api/oidc/callback": {
+      "get": {
+        "operationId": "oidc_callback",
+        "parameters": [
+          {
+            "description": null,
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": null,
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": null,
+            "in": "query",
+            "name": "error_description",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": null,
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Found"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "Completes OIDC sign-in after redirect from the identity provider.",
+        "x-nisaba-auth": "anyone",
+        "x-nisaba-query": {
+          "$ref": "#/components/schemas/OidcCallbackQuery"
+        }
+      }
+    },
+    "/api/oidc/start": {
+      "get": {
+        "operationId": "oidc_start",
+        "parameters": [
+          {
+            "description": null,
+            "in": "query",
+            "name": "invite",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Found"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "Starts OIDC authorization code + PKCE sign-in by redirecting to the identity provider.",
+        "x-nisaba-auth": "anyone",
+        "x-nisaba-query": {
+          "$ref": "#/components/schemas/OidcStartQuery"
+        }
+      }
+    },
+    "/api/password-resets/{token}": {
+      "get": {
+        "operationId": "password_reset_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordResetInfo"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Gone",
+            "x-nisaba-error-codes": [
+              "reset_expired",
+              "reset_used"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "Checks a password-reset link and returns the account name and expiry.",
+        "x-nisaba-auth": "anyone"
+      },
+      "post": {
+        "operationId": "password_reset_complete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "password": "new barnacle tide"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/CompletePasswordReset"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Gone",
+            "x-nisaba-error-codes": [
+              "reset_expired",
+              "reset_used"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-nisaba-error-codes": [
+              "busy"
+            ]
+          }
+        },
+        "summary": "Consumes a password-reset link, sets a new password, ends all existing sessions and sync sockets (4401), and starts a fresh session.",
+        "x-nisaba-auth": "anyone"
       }
     },
     "/api/projects": {
@@ -3724,6 +5083,347 @@
         "x-nisaba-auth": "member"
       }
     },
+    "/api/projects/{project}/invitations": {
+      "get": {
+        "operationId": "invitations_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Invitation"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists active and recent invitations for the project without tokens or hashes.",
+        "x-nisaba-auth": "owner"
+      },
+      "post": {
+        "operationId": "invitation_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "role": "editor"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewInvitation"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedInvitation"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Creates a single-use invitation link for a role, valid for seven days.",
+        "x-nisaba-auth": "owner"
+      }
+    },
+    "/api/projects/{project}/invitations/{invitation}": {
+      "delete": {
+        "operationId": "invitation_revoke",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invitation",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Gone",
+            "x-nisaba-error-codes": [
+              "invitation_used"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Revokes an unused invitation for the project.",
+        "x-nisaba-auth": "owner"
+      }
+    },
     "/api/projects/{project}/members": {
       "get": {
         "operationId": "members_list",
@@ -4707,6 +6407,26 @@
       "code": "last_admin",
       "meaning": "The server would have no administrator left.",
       "status": 409
+    },
+    {
+      "code": "invitation_expired",
+      "meaning": "This invitation has expired.",
+      "status": 410
+    },
+    {
+      "code": "invitation_used",
+      "meaning": "This invitation has already been used.",
+      "status": 410
+    },
+    {
+      "code": "reset_expired",
+      "meaning": "This password-reset link has expired.",
+      "status": 410
+    },
+    {
+      "code": "reset_used",
+      "meaning": "This password-reset link has already been used.",
+      "status": 410
     },
     {
       "code": "payload_too_large",

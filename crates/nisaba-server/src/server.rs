@@ -70,6 +70,7 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         store.clone(),
         Options {
             public: public.clone(),
+            allow_insecure_http: settings.allow_insecure_http,
             exporter: exporter.clone(),
             transfer_bytes,
             passwords: settings.passwords,
