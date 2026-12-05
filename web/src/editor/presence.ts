@@ -122,11 +122,15 @@ export class Presence {
     return Object.entries(this.store.getAllStates()).filter((pair): pair is [string, Entry] => pair[0] !== this.key && pair[1] !== undefined)
   }
 
-  /** The other clients, one per browser tab, sorted by name. */
+  /** The other people currently present, deduplicated by user and sorted by name. */
   people(): Person[] {
-    return this.others()
-      .map(([peer, e]) => ({ peer, user: e.user, name: e.name, file: e.file, color: colorOf(e.user) }))
-      .sort((a, b) => a.name.localeCompare(b.name) || a.peer.localeCompare(b.peer))
+    const byUser = new Map<string, Person>()
+    for (const [peer, e] of this.others()) {
+      const candidate: Person = { peer, user: e.user, name: e.name, file: e.file, color: colorOf(e.user) }
+      const existing = byUser.get(e.user)
+      if (!existing || (!existing.file && candidate.file)) byUser.set(e.user, candidate)
+    }
+    return [...byUser.values()].sort((a, b) => a.name.localeCompare(b.name) || a.peer.localeCompare(b.peer))
   }
 
   /** The cursors of other clients in file `file`, as positions in its text now. */
