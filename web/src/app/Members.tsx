@@ -4,7 +4,7 @@
  * anyone may leave. The server refuses to leave a project without an owner
  * and says so; the message appears beside the member it was about.
  */
-import { For, Show, createResource, createSignal, type JSX } from "solid-js"
+import { For, Show, createEffect, createResource, createSignal, type JSX } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { ApiFailure, call } from "./api"
 import type { CreatedInvitation, Invitation, Member, Project, Role } from "./api.gen"
@@ -31,13 +31,27 @@ export function Members(props: { project: Project; me: string; onClose: () => vo
   const [refusal, setRefusal] = createSignal<{ user: string; message: string }>()
   const owner = (): boolean => props.project.role === "owner"
 
-  const [invitations, { refetch: refetchInvitations }] = createResource(
-    () => (owner() ? props.project.id : undefined),
-    (project) => call("invitations_list", { params: { project } }),
-  )
+  const [invitations, setInvitations] = createSignal<Invitation[]>([])
   const [createdInvite, setCreatedInvite] = createSignal<CreatedInvitation>()
   const [copiedInvite, setCopiedInvite] = createSignal(false)
   const [inviteError, setInviteError] = createSignal<string>()
+
+  const loadInvitations = async (): Promise<void> => {
+    if (!owner()) {
+      setInvitations([])
+      return
+    }
+    try {
+      const list = await call("invitations_list", { params: { project: props.project.id } })
+      setInvitations(list)
+    } catch {
+      // Non-fatal: the invite creation form remains usable.
+    }
+  }
+  createEffect(() => {
+    if (owner()) void loadInvitations()
+    else setInvitations([])
+  })
 
   const createInvite = createForm({
     fields: ["role"],
@@ -49,7 +63,7 @@ export function Members(props: { project: Project; me: string; onClose: () => vo
         body: { role: (v.role ?? "editor") as Role },
       })
       setCreatedInvite(created)
-      await refetchInvitations()
+      await loadInvitations()
     },
   })
 
@@ -58,7 +72,7 @@ export function Members(props: { project: Project; me: string; onClose: () => vo
     try {
       await call("invitation_revoke", { params: { project: props.project.id, invitation: inv.id } })
       if (createdInvite()?.id === inv.id) setCreatedInvite(undefined)
-      await refetchInvitations()
+      await loadInvitations()
     } catch (error) {
       setInviteError(error instanceof ApiFailure ? error.message : String(error))
     }
@@ -178,7 +192,7 @@ export function Members(props: { project: Project; me: string; onClose: () => vo
           <p class="hint">Create a single-use link that expires in seven days. Share it with anyone you want to invite.</p>
           <form class="inline-invite-form" onSubmit={createInvite.submit} novalidate>
             <div class="field">
-              <label for="invite-link-role">Role</label>
+              <label for="invite-link-role">Invite role</label>
               <select id="invite-link-role" name="role">
                 <For each={ROLES}>
                   {(r) => (
@@ -218,7 +232,7 @@ export function Members(props: { project: Project; me: string; onClose: () => vo
             </p>
           </Show>
 
-          <Show when={(invitations() ?? []).length > 0}>
+          <Show when={invitations().length > 0}>
             <ul class="rows invitations" aria-label="Invitations">
               <For each={invitations()}>
                 {(inv) => (

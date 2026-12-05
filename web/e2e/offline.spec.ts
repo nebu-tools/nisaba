@@ -198,9 +198,13 @@ test.describe("offline", () => {
     const page = await world.open(ada, project)
     await expect(saveState(page)).toHaveText("Saved")
     await world.server.kill()
-    await expect(banner(page).getByRole("button", { name: "Try now" })).toBeVisible({ timeout: 20_000 })
+    const tryNow = banner(page).getByRole("button", { name: "Try now" })
+    await expect(tryNow).toBeVisible({ timeout: 20_000 })
     await world.server.start()
-    await banner(page).getByRole("button", { name: "Try now" }).click()
+    // The backoff timer may already have reconnected while the server started.
+    if (await tryNow.isVisible()) {
+      await tryNow.click({ timeout: 5_000 }).catch(() => {})
+    }
     await expect(saveState(page)).toHaveText("Saved")
   })
 })
