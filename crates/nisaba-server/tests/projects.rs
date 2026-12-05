@@ -99,13 +99,19 @@ async fn projects_are_made_listed_renamed_and_read() {
     .await;
     assert_eq!(files[0]["path"], "main.typ");
     let second = new_project(&alice, base).await;
-    // The list is sorted by the last change, newest first.
-    db(dir.path())
-        .execute(
-            "UPDATE projects SET updated_at = updated_at - 600 WHERE id = ?1",
-            [&second],
-        )
-        .unwrap();
+    // The list is sorted by the last change, newest first. Backdate both so
+    // an edit to `second` within the same clock second still sorts ahead of `first`.
+    let conn = db(dir.path());
+    conn.execute(
+        "UPDATE projects SET updated_at = updated_at - 300 WHERE id = ?1",
+        [&first],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE projects SET updated_at = updated_at - 600 WHERE id = ?1",
+        [&second],
+    )
+    .unwrap();
     let list = json(
         alice
             .get(format!("{base}/api/projects"))
@@ -565,4 +571,173 @@ async fn deleting_a_project_closes_its_sockets_and_removes_its_data() {
 
 async fn socket_to(base: &str, cookie: &str, project: &str) -> Ws {
     socket(base, cookie, project).await.unwrap()
+}
+
+/// N4: Commenters may send `ins`/`del` marks authored by themselves and comment
+/// threads, while disallowed edits (plain text, forged author, file tree) are
+/// refused with 4003 without mutating the room.
+#[tokio::test]
+async fn commenter_sync_allows_suggestions_and_refuses_bypasses() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = InProcess::start(dir.path()).await;
+    let base = &server.base;
+    let (owner, _) = sign_up(base).await;
+    let project = new_project(&owner, base).await;
+    let _bob = account(dir.path(), "comm@example.org", false);
+    add(&owner, base, &project, "comm@example.org", "commenter").await;
+    let (_, bob_cookie) = log_in_as(base, "comm@example.org").await;
+    let bob_id = server.user_id("comm@example.org");
+    let owner_id = server.user_id("a@example.org");
+
+    // 1. Commenter sends a valid `ins` suggestion -> accepted and persisted!
+    let mut comm = Peer::connect(base, &bob_cookie, &project, 51).await;
+    nisaba_sync::configure_text_styles(&comm.doc);
+    let before = comm.doc.oplog_vv();
+    let main_id = {
+        let mut found = None;
+        comm.doc.get_map("files").for_each(|id, v| {
+            if let loro::ValueOrContainer::Container(loro::Container::Map(m)) = v
+                && matches!(
+                    m.get("path"),
+                    Some(loro::ValueOrContainer::Value(loro::LoroValue::String(p)))
+                        if p.as_str() == "main.typ"
+                )
+            {
+                found = Some(id.to_string());
+            }
+        });
+        found.expect("main.typ")
+    };
+    let text = match comm.doc.get_map("files").get(&main_id) {
+        Some(loro::ValueOrContainer::Container(loro::Container::Map(m))) => match m.get("text") {
+            Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => t,
+            _ => panic!("missing text"),
+        },
+        _ => panic!("missing main.typ"),
+    };
+    let start = text.len_unicode();
+    text.insert(start, "\nSuggested line").unwrap();
+    let own_mark = serde_json::json!({"id": "s1", "author": bob_id, "time": 100}).to_string();
+    text.mark(start..text.len_unicode(), nisaba_sync::INSERTED, own_mark)
+        .unwrap();
+    comm.doc.commit();
+    let update = comm.doc.export(loro::ExportMode::updates(&before)).unwrap();
+    send(&mut comm.ws, &nisaba_sync::Frame::Update(update)).await;
+    comm.saved().await;
+    assert!(
+        main_text(&owner, base, &project)
+            .await
+            .contains("Suggested line")
+    );
+
+    // 2. Commenter tries to insert plain text at offset 0 without `ins` -> closed with 4003, not persisted.
+    let mut bad1 = Peer::connect(base, &bob_cookie, &project, 52).await;
+    nisaba_sync::configure_text_styles(&bad1.doc);
+    let before1 = bad1.doc.oplog_vv();
+    let text1 = match bad1.doc.get_map("files").get(&main_id) {
+        Some(loro::ValueOrContainer::Container(loro::Container::Map(m))) => match m.get("text") {
+            Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => t,
+            _ => panic!("missing text"),
+        },
+        _ => panic!("missing main.typ"),
+    };
+    text1.insert(0, "UNMARKED ").unwrap();
+    bad1.doc.commit();
+    let u1 = bad1
+        .doc
+        .export(loro::ExportMode::updates(&before1))
+        .unwrap();
+    send(&mut bad1.ws, &nisaba_sync::Frame::Update(u1)).await;
+    assert_eq!(closed_with(&mut bad1.ws).await, 4003);
+    assert!(!main_text(&owner, base, &project).await.contains("UNMARKED"));
+
+    // 3. Commenter tries to forge owner's author ID in `ins` mark -> closed with 4003, not persisted.
+    let mut bad2 = Peer::connect(base, &bob_cookie, &project, 53).await;
+    nisaba_sync::configure_text_styles(&bad2.doc);
+    let before2 = bad2.doc.oplog_vv();
+    let text2 = match bad2.doc.get_map("files").get(&main_id) {
+        Some(loro::ValueOrContainer::Container(loro::Container::Map(m))) => match m.get("text") {
+            Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => t,
+            _ => panic!("missing text"),
+        },
+        _ => panic!("missing main.typ"),
+    };
+    let s2 = text2.len_unicode();
+    text2.insert(s2, " FORGED").unwrap();
+    let forged = serde_json::json!({"id": "s2", "author": owner_id, "time": 200}).to_string();
+    text2
+        .mark(s2..text2.len_unicode(), nisaba_sync::INSERTED, forged)
+        .unwrap();
+    bad2.doc.commit();
+    let u2 = bad2
+        .doc
+        .export(loro::ExportMode::updates(&before2))
+        .unwrap();
+    send(&mut bad2.ws, &nisaba_sync::Frame::Update(u2)).await;
+    assert_eq!(closed_with(&mut bad2.ws).await, 4003);
+    assert!(!main_text(&owner, base, &project).await.contains("FORGED"));
+}
+
+/// Issue #65 + N4: Export in `applied` view maps compile error UTF-16 offsets
+/// back to the original document offsets.
+#[tokio::test]
+async fn export_in_applied_view_maps_diagnostic_offsets_to_original_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = InProcess::start(dir.path()).await;
+    let base = &server.base;
+    let (owner, cookie) = sign_up(base).await;
+    let res = owner
+        .post(format!("{base}/api/projects"))
+        .json(&serde_json::json!({
+            "name": "Diag",
+            "files": [{"path": "main.typ", "text": "Hello #broken"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let project = res.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Mark "Hello " (0..6) as `del` so in `applied` view "#broken" starts at 0,
+    // while in the original editor source "#broken" starts at 6!
+    let mut peer = Peer::connect(base, &cookie, &project, 61).await;
+    nisaba_sync::configure_text_styles(&peer.doc);
+    let before = peer.doc.oplog_vv();
+    let mut text = None;
+    peer.doc.get_map("files").for_each(|_, v| {
+        if let loro::ValueOrContainer::Container(loro::Container::Map(m)) = v
+            && let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) = m.get("text")
+        {
+            text = Some(t);
+        }
+    });
+    let text = text.unwrap();
+    let del_val = serde_json::json!({"id": "d1", "author": "u1", "time": 1}).to_string();
+    text.mark(0..6, nisaba_sync::DELETED, del_val).unwrap();
+    peer.doc.commit();
+    let update = peer.doc.export(loro::ExportMode::updates(&before)).unwrap();
+    send(&mut peer.ws, &nisaba_sync::Frame::Update(update)).await;
+    peer.saved().await;
+
+    let res = owner
+        .get(format!(
+            "{base}/api/projects/{project}/export.pdf?view=applied"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 422);
+    let body: serde_json::Value = res.json().await.unwrap();
+    let problems = body["problems"].as_array().unwrap();
+    assert!(!problems.is_empty());
+    let first = &problems[0];
+    // Original source: "Hello #broken" -> "#broken" or "broken" starts at >= 6 (not 0!).
+    let start = first["start"].as_u64().unwrap();
+    assert!(
+        start >= 6,
+        "expected mapped original offset >= 6, got {start}: {first:?}"
+    );
 }

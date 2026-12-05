@@ -1,7 +1,15 @@
 import { EditorState } from "@codemirror/state"
 import { LoroDoc, LoroText } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
-import { applyChangesToLoro, cmToLoroOffset, loroToCmOffset, minimalDiff, stripCrlf } from "./binding"
+import {
+  applyChangesToLoro,
+  applySuggestedChangesToLoro,
+  cmToLoroOffset,
+  loroToCmOffset,
+  minimalDiff,
+  stripCrlf,
+} from "./binding"
+import { DELETED, INSERTED, configureTextStyles, encodeMark, listSuggestions, textInView } from "../sync/review"
 
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
 
@@ -110,5 +118,160 @@ describe("CRLF offset mapping and editor binding", () => {
     const cursor = text.getCursor(loroPos)!
     expect(raw.slice(doc.getCursorPos(cursor)!.offset)).toBe("line3")
     expect(loroToCmOffset(raw, doc.getCursorPos(cursor)!.offset)).toBe(cmPos)
+  })
+})
+
+describe("suggesting mode edits", () => {
+  it("wraps inserts in ins, extends adjacent own ins, marks plain deletes as del, deletes own ins, and splits replacements", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "The crab hunts.")
+    doc.commit()
+
+    // 1. Insert "big " before "crab"
+    let state = EditorState.create({ doc: text.toString() })
+    let tr = state.update({ changes: { from: 4, insert: "big " } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 100)
+    doc.commit()
+    expect(text.toString()).toBe("The big crab hunts.")
+    let spans = listSuggestions(text, "f1", "main.typ")
+    expect(spans).toHaveLength(1)
+    expect(spans[0]).toMatchObject({ kind: "ins", author: "u1", text: "big " })
+
+    // 2. Extend adjacent own ins by typing "red " right after "big "
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, insert: "red " } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 200)
+    doc.commit()
+    spans = listSuggestions(text, "f1", "main.typ")
+    expect(spans).toHaveLength(1)
+    expect(spans[0]).toMatchObject({ kind: "ins", author: "u1", text: "big red " })
+
+    // 3. Delete inside own ins ("red ") -> actually removes text
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, to: 12 } })
+    const cursorAfterOwnDel = applySuggestedChangesToLoro(text, tr.changes, "u1", 300)
+    doc.commit()
+    expect(cursorAfterOwnDel).toBeUndefined()
+    expect(text.toString()).toBe("The big crab hunts.")
+
+    // 4. Replace plain "crab" with "whelk" -> marks "crab" del and inserts "whelk" ins after it
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, to: 12, insert: "whelk" } })
+    const cursorAfterReplace = applySuggestedChangesToLoro(text, tr.changes, "u1", 400)
+    doc.commit()
+    expect(text.toString()).toBe("The big crabwhelk hunts.")
+    expect(cursorAfterReplace).toBe(17)
+    expect(textInView(text, "applied")).toBe("The big whelk hunts.")
+    expect(textInView(text, "original")).toBe("The crab hunts.")
+  })
+
+  it("handles CRLF documents cleanly in suggesting mode", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "one\r\ntwo\r\nthree")
+    doc.commit()
+
+    const cm = stripCrlf(text.toString())
+    const state = EditorState.create({ doc: cm, extensions: [EditorState.lineSeparator.of("\n")] })
+    const tr = state.update({ changes: { from: 4, to: 7, insert: "TWO" } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 100)
+    doc.commit()
+    expect(text.toString()).toBe("one\r\ntwoTWO\r\nthree")
+    expect(textInView(text, "applied")).toBe("one\r\nTWO\r\nthree")
+    expect(textInView(text, "original")).toBe("one\r\ntwo\r\nthree")
+  })
+
+  it("typing inside or beside a del mark gives the new text only ins and never inherits del", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "Hello world!")
+    text.mark({ start: 6, end: 11 }, DELETED, encodeMark({ id: "d_other", author: "u2", time: 50 }))
+    doc.commit()
+
+    // 1. Type "NEW" strictly inside `del` ("wo|rld", offset 8)
+    let state = EditorState.create({ doc: text.toString() })
+    let tr = state.update({ changes: { from: 8, insert: "NEW" } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 100)
+    doc.commit()
+
+    expect(text.toString()).toBe("Hello woNEWrld!")
+    // "NEW" must appear in `applied` (not hidden by an inherited `del` mark!)
+    expect(textInView(text, "applied")).toBe("Hello NEW!")
+    expect(textInView(text, "original")).toBe("Hello world!")
+
+    // Verify deltas directly: "NEW" has `ins` by u1 and NO `del`
+    const newDelta = text.toDelta().find((d) => d.insert === "NEW")
+    expect(newDelta).toBeDefined()
+    expect(newDelta?.attributes?.[INSERTED]).toBeTruthy()
+    expect(newDelta?.attributes?.[DELETED]).toBeFalsy()
+
+    // 2. Continue typing "!" right after "NEW" (at offset 11, between own `ins` and remaining `del` "rld")
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 11, insert: "!" } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 110)
+    doc.commit()
+    expect(textInView(text, "applied")).toBe("Hello NEW!!")
+    expect(textInView(text, "original")).toBe("Hello world!")
+
+    // 3. Type at start boundary (offset 6) and end boundary (offset 15) of `del`
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 6, insert: "A" } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 120)
+    doc.commit()
+    expect(textInView(text, "applied")).toBe("Hello ANEW!!")
+    expect(textInView(text, "original")).toBe("Hello world!")
+
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 16, insert: "Z" } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 130)
+    doc.commit()
+    expect(textInView(text, "applied")).toBe("Hello ANEW!Z!")
+    expect(textInView(text, "original")).toBe("Hello world!")
+  })
+
+  it("handles backspace inside del and mixed-selection delete/replace across plain, own ins, other ins, and del", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    // Layout: "AA" (plain 0..2) + "BB" (own ins u1 2..4) + "CC" (other ins u2 4..6) + "DDDD" (del u2 6..10) + "EE" (plain 10..12)
+    text.insert(0, "AABBCCDDDDEE")
+    text.mark({ start: 2, end: 4 }, INSERTED, encodeMark({ id: "i_u1", author: "u1", time: 10 }))
+    text.mark({ start: 4, end: 6 }, INSERTED, encodeMark({ id: "i_u2", author: "u2", time: 20 }))
+    text.mark({ start: 6, end: 10 }, DELETED, encodeMark({ id: "d_u2", author: "u2", time: 30 }))
+    doc.commit()
+
+    // 1. Backspace a single char inside existing `del` ("DDDD", offset 7..8):
+    //    must keep text, not overwrite u2's del mark, and return desiredCursor = 7.
+    let state = EditorState.create({ doc: text.toString() })
+    let tr = state.update({ changes: { from: 7, to: 8 } })
+    const cur1 = applySuggestedChangesToLoro(text, tr.changes, "u1", 40)
+    doc.commit()
+    expect(cur1).toBe(7)
+    expect(text.toString()).toBe("AABBCCDDDDEE")
+    expect(listSuggestions(text, "f1", "main.typ").filter((s) => s.kind === "del")).toHaveLength(1)
+
+    // 2. Replace selection [1..8] ("A" + "BB" + "CC" + "DD", ending strictly inside `del` "DDDD") with "XYZ":
+    //    - "A" (plain) -> marked del by u1
+    //    - "BB" (own ins) -> deleted
+    //    - "CC" (other ins) -> kept, marked del by u1
+    //    - "DD" (first half of u2's del) -> kept with u2's del untouched
+    //    - "XYZ" -> inserted after "DD" (strictly inside u2's del!), unmarked `del`, marked `ins` by u1!
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 1, to: 8, insert: "XYZ" } })
+    const cur2 = applySuggestedChangesToLoro(text, tr.changes, "u1", 50)
+    doc.commit()
+
+    expect(text.toString()).toBe("AACCDDXYZDDEE")
+    expect(cur2).toBe(9)
+    expect(textInView(text, "applied")).toBe("AXYZEE")
+    expect(textInView(text, "original")).toBe("AADDDDEE")
+
+    const xyzDelta = text.toDelta().find((d) => d.insert === "XYZ")
+    expect(xyzDelta?.attributes?.[INSERTED]).toBeTruthy()
+    expect(xyzDelta?.attributes?.[DELETED]).toBeFalsy()
   })
 })

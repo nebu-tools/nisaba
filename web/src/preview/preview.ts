@@ -9,7 +9,9 @@
  * preview compiles again, so `datetime.today()` shows the new day. What is sent to the worker and when is decided by
  * `Feed` (feed.ts); this class owns the worker, the DOM and the metrics.
  */
+import type { View } from "../app/api.gen"
 import type { FileIndex } from "../sync/files"
+import { toOriginalRange } from "../sync/review"
 import { metrics } from "../app/metrics"
 import { keep } from "../app/shell"
 import { fetchOk, untilMidnight } from "./apply"
@@ -45,6 +47,7 @@ export class Preview {
   private readonly resized: ResizeObserver
   private width = 0
   private requests = 0
+  private reviewView: View = "written"
   private readonly waiting = new Map<number, { resolve: (bytes: Uint8Array<ArrayBuffer>) => void; reject: (error: Error) => void }>()
 
   constructor(
@@ -56,7 +59,7 @@ export class Preview {
   ) {
     this.observer = new IntersectionObserver((entries) => this.seen(entries), { root: pane, rootMargin: "100% 0px" })
     this.feed = new Feed({
-      files: () => indexStates(this.index),
+      files: () => indexStates(this.index, this.reviewView),
       post: (msg) => this.post(msg),
       restart: () => this.start(),
       fetchAsset: async (hash, signal) =>
@@ -108,6 +111,13 @@ export class Preview {
 
   /** Call after any change to the document. */
   changed(): void {
+    this.feed.changed()
+  }
+
+  /** Changes which tracked-change view the preview typesets. */
+  setView(view: View): void {
+    if (this.reviewView === view) return
+    this.reviewView = view
     this.feed.changed()
   }
 
@@ -212,7 +222,18 @@ export class Preview {
       if (msg.bytes) waiting?.resolve(msg.bytes as Uint8Array<ArrayBuffer>)
       else waiting?.reject(new Error(msg.error ?? "no PDF"))
     } else if (msg.type === "layout") {
-      this.events.problems(msg.problems)
+      const mapped = msg.problems.map((p) => {
+        if (p.path === undefined || p.start === undefined) return p
+        const normalized = p.path.replace(/^\/+/, "")
+        const file = this.index.at(normalized)
+        if (!file?.text) return { ...p, path: normalized }
+        if (this.reviewView === "written") return { ...p, path: normalized }
+        const proj = this.index.project(file.id, this.reviewView)
+        if (!proj) return { ...p, path: normalized }
+        const range = toOriginalRange(proj, p.start, p.end ?? p.start)
+        return { ...p, path: normalized, start: range.start, end: range.end }
+      })
+      this.events.problems(mapped)
       this.events.pages(msg.sizes.length)
       while (this.pages.length < msg.sizes.length) {
         const div = document.createElement("div")

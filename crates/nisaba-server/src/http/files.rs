@@ -205,7 +205,7 @@ pub async fn export(
     member(&app, &headers, &project, Need::Member)?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
     let view = q.view.unwrap_or_default();
-    let files = room.read(|doc| project::files_in_view(doc, view));
+    let (files, projections) = room.read(|doc| project::files_in_view_projected(doc, view));
     let store = app.store_ref();
     let mut contents = Vec::new();
     for file in files {
@@ -230,11 +230,22 @@ pub async fn export(
         archival: q.standard.unwrap_or_default() == Standard::PdfA2b,
     };
     let started = Instant::now();
-    let pdf = app
-        .exporter()
-        .pdf(request)
-        .await
-        .map_err(|e| export_fail(&project, e))?;
+    let pdf = app.exporter().pdf(request).await.map_err(|mut e| {
+        if let ExportError::Compile(ref mut problems) = e {
+            for p in problems.iter_mut() {
+                if let (Some(path), Some(start)) = (p.path.as_deref(), p.start)
+                    && let Some(proj) = projections.get(path)
+                {
+                    let end = p.end.unwrap_or(start);
+                    let (orig_start, orig_end) =
+                        proj.to_original_range(start as usize, end as usize);
+                    p.start = u32::try_from(orig_start).ok();
+                    p.end = u32::try_from(orig_end).ok();
+                }
+            }
+        }
+        export_fail(&project, e)
+    })?;
     tracing::info!(
         project,
         ms = started.elapsed().as_millis(),

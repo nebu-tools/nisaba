@@ -66,6 +66,7 @@ pub fn files_in_view(doc: &LoroDoc, view: View) -> Vec<FileEntry> {
 /// through the room, exactly like an update from a browser.
 pub fn add_files(snapshot: Option<&[u8]>, new: Vec<NewFile>) -> Result<Vec<u8>, String> {
     let doc = LoroDoc::new();
+    nisaba_sync::configure_text_styles(&doc);
     if let Some(bytes) = snapshot {
         doc.import(bytes).map_err(|e| e.to_string())?;
     }
@@ -98,9 +99,168 @@ pub fn add_files(snapshot: Option<&[u8]>, new: Vec<NewFile>) -> Result<Vec<u8>, 
 }
 
 /// The mark of a suggested insertion.
-pub const INSERTED: &str = "ins";
+pub const INSERTED: &str = nisaba_sync::INSERTED;
 /// The mark of a suggested deletion.
-pub const DELETED: &str = "del";
+pub const DELETED: &str = nisaba_sync::DELETED;
+
+/// One kept run of text from a view projection, mapping projected UTF-16
+/// offsets back to original UTF-16 offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedSegment {
+    pub projected_start: usize,
+    pub original_start: usize,
+    pub len_utf16: usize,
+}
+
+/// Text projected into a review view along with its UTF-16 offset map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedText {
+    pub text: String,
+    pub original_len_utf16: usize,
+    pub segments: Vec<ProjectedSegment>,
+}
+
+impl ProjectedText {
+    /// Maps a UTF-16 offset in the projected text back to its UTF-16 offset in
+    /// the original editor text.
+    #[must_use]
+    pub fn to_original_offset(&self, projected_offset: usize, is_end: bool) -> usize {
+        if self.segments.is_empty() {
+            return 0;
+        }
+        for seg in &self.segments {
+            let seg_end = seg.projected_start + seg.len_utf16;
+            if projected_offset < seg_end {
+                return seg.original_start + projected_offset.saturating_sub(seg.projected_start);
+            }
+            if is_end && projected_offset == seg_end {
+                return seg.original_start + seg.len_utf16;
+            }
+        }
+        let last = self.segments.last().expect("non-empty segments");
+        last.original_start + last.len_utf16
+    }
+
+    /// Maps a UTF-16 range `[start, end]` in projected text back to original UTF-16 offsets.
+    #[must_use]
+    pub fn to_original_range(&self, start: usize, end: usize) -> (usize, usize) {
+        let orig_start = self.to_original_offset(start, false);
+        let orig_end = if end <= start {
+            orig_start
+        } else {
+            self.to_original_offset(end, true).max(orig_start)
+        };
+        (orig_start, orig_end)
+    }
+}
+
+/// Projects one text into `view`, returning both the projected string and its
+/// UTF-16 offset map back to the original document text.
+#[must_use]
+pub fn project_text_in_view(text: &LoroText, view: View) -> ProjectedText {
+    if view == View::Written {
+        let s = text.to_string();
+        let len_utf16 = s.encode_utf16().count();
+        let segments = if len_utf16 > 0 {
+            vec![ProjectedSegment {
+                projected_start: 0,
+                original_start: 0,
+                len_utf16,
+            }]
+        } else {
+            Vec::new()
+        };
+        return ProjectedText {
+            text: s,
+            original_len_utf16: len_utf16,
+            segments,
+        };
+    }
+    let drop = match view {
+        View::Written => unreachable!(),
+        View::Applied => DELETED,
+        View::Original => INSERTED,
+    };
+    let mut out = String::new();
+    let mut segments: Vec<ProjectedSegment> = Vec::new();
+    let mut orig_pos = 0usize;
+    let mut proj_pos = 0usize;
+    for delta in text.to_delta() {
+        if let TextDelta::Insert { insert, attributes } = delta {
+            let len_utf16 = insert.encode_utf16().count();
+            let marked = attributes
+                .as_ref()
+                .and_then(|a| a.get(drop))
+                .is_some_and(|v| !matches!(v, LoroValue::Null));
+            if !marked && len_utf16 > 0 {
+                out.push_str(&insert);
+                if let Some(last) = segments.last_mut()
+                    && last.original_start + last.len_utf16 == orig_pos
+                    && last.projected_start + last.len_utf16 == proj_pos
+                {
+                    last.len_utf16 += len_utf16;
+                } else {
+                    segments.push(ProjectedSegment {
+                        projected_start: proj_pos,
+                        original_start: orig_pos,
+                        len_utf16,
+                    });
+                }
+                proj_pos += len_utf16;
+            }
+            orig_pos += len_utf16;
+        }
+    }
+    ProjectedText {
+        text: out,
+        original_len_utf16: orig_pos,
+        segments,
+    }
+}
+
+/// Reads every file from the document in `view`, plus the UTF-16 offset maps
+/// for text files so compile diagnostics can be mapped back to original offsets.
+#[must_use]
+pub fn files_in_view_projected(
+    doc: &LoroDoc,
+    view: View,
+) -> (
+    Vec<FileEntry>,
+    std::collections::HashMap<String, ProjectedText>,
+) {
+    let mut out = Vec::new();
+    let mut projections = std::collections::HashMap::new();
+    doc.get_map(FILES).for_each(|id, value| {
+        let ValueOrContainer::Container(loro::Container::Map(entry)) = value else {
+            return;
+        };
+        let path = match entry.get("path") {
+            Some(ValueOrContainer::Value(LoroValue::String(p))) => p.to_string(),
+            _ => return,
+        };
+        let text = match entry.get("text") {
+            Some(ValueOrContainer::Container(loro::Container::Text(t))) => {
+                let projected = project_text_in_view(&t, view);
+                let s = projected.text.clone();
+                projections.entry(path.clone()).or_insert(projected);
+                Some(s)
+            }
+            _ => None,
+        };
+        let hash = match entry.get("hash") {
+            Some(ValueOrContainer::Value(LoroValue::String(h))) => Some(h.to_string()),
+            _ => None,
+        };
+        out.push(FileEntry {
+            id: id.to_string(),
+            path,
+            text,
+            hash,
+        });
+    });
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    (out, projections)
+}
 
 /// One text in one view. "As written" is the text as it is. "With
 /// suggestions applied" drops text marked `del`. "Original" drops text
@@ -108,24 +268,7 @@ pub const DELETED: &str = "del";
 /// `tests/fixtures/views.json` keeps the two equal.
 #[must_use]
 pub fn text_in_view(text: &LoroText, view: View) -> String {
-    let drop = match view {
-        View::Written => return text.to_string(),
-        View::Applied => DELETED,
-        View::Original => INSERTED,
-    };
-    let mut out = String::new();
-    for delta in text.to_delta() {
-        if let TextDelta::Insert { insert, attributes } = delta {
-            let marked = attributes
-                .as_ref()
-                .and_then(|a| a.get(drop))
-                .is_some_and(|v| !matches!(v, LoroValue::Null));
-            if !marked {
-                out.push_str(&insert);
-            }
-        }
-    }
-    out
+    project_text_in_view(text, view).text
 }
 
 /// Checks a file path of a project: relative, with `/` between its parts,
@@ -233,5 +376,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn projected_offsets_map_back_to_original_utf16() {
+        let doc = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&doc);
+        let text = doc.get_text("t");
+        // Includes non-ASCII surrogate pair (🦀 = 2 UTF-16 code units).
+        text.insert(0, "The 🦀crabwhelk hunts.").unwrap();
+        let val = serde_json::json!({"id": "s1", "author": "u", "time": 0}).to_string();
+        // Unicode offsets: "The " (4), "🦀" (1), "crab" (4), "whelk" (5), " hunts." (7)
+        text.mark(4..9, DELETED, val.clone()).unwrap(); // "🦀crab" (UTF-16: 4..10)
+        text.mark(9..14, INSERTED, val).unwrap(); // "whelk" (UTF-16: 10..15)
+        doc.commit();
+
+        let applied = project_text_in_view(&text, View::Applied);
+        assert_eq!(applied.text, "The whelk hunts.");
+        // "whelk" in applied is [4, 9) -> original UTF-16 [10, 15)
+        assert_eq!(applied.to_original_range(4, 9), (10, 15));
+        // "The " in applied is [0, 4) -> original UTF-16 [0, 4)
+        assert_eq!(applied.to_original_range(0, 4), (0, 4));
+        // "hunts" in applied is [10, 15) -> original UTF-16 [16, 21)
+        assert_eq!(applied.to_original_range(10, 15), (16, 21));
+
+        let original = project_text_in_view(&text, View::Original);
+        assert_eq!(original.text, "The 🦀crab hunts.");
+        // "🦀crab" in original is UTF-16 [4, 10) -> original UTF-16 [4, 10)
+        assert_eq!(original.to_original_range(4, 10), (4, 10));
+        // "hunts" in original is UTF-16 [11, 16) -> original UTF-16 [16, 21)
+        assert_eq!(original.to_original_range(11, 16), (16, 21));
+    }
+
+    #[test]
+    fn projected_overlapping_ins_and_del_with_astral_emoji() {
+        let doc = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&doc);
+        let text = doc.get_text("t");
+        text.insert(0, "Start 🦀hello world! End").unwrap();
+        let ins_val = serde_json::json!({"id": "i1", "author": "u1", "time": 10}).to_string();
+        let del_val = serde_json::json!({"id": "d1", "author": "u2", "time": 20}).to_string();
+        // Unicode offsets: "Start " (6), "🦀hello world!" (13 -> 6..19), "world" (13..18)
+        text.mark(6..19, INSERTED, ins_val).unwrap();
+        text.mark(13..18, DELETED, del_val).unwrap();
+        doc.commit();
+
+        let applied = project_text_in_view(&text, View::Applied);
+        assert_eq!(applied.text, "Start 🦀hello ! End");
+        // "End" in applied is UTF-16 [16, 19) -> original UTF-16 [21, 24)
+        assert_eq!(applied.to_original_range(16, 19), (21, 24));
+
+        let original = project_text_in_view(&text, View::Original);
+        assert_eq!(original.text, "Start  End");
+        // "End" in original is UTF-16 [7, 10) -> original UTF-16 [21, 24)
+        assert_eq!(original.to_original_range(7, 10), (21, 24));
     }
 }

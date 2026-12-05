@@ -18,6 +18,7 @@ import { Annotation, EditorSelection, type ChangeSet, type ChangeSpec, type Exte
 import { EditorView, ViewPlugin, keymap, type ViewUpdate } from "@codemirror/view"
 import { UndoManager, type Cursor, type LoroDoc, type LoroEventBatch, type LoroText } from "loro-crdt"
 import { TREE_ORIGIN } from "../sync/files"
+import { DELETED, INSERTED, encodeMark, newReviewId, parseMark } from "../sync/review"
 
 /** Marks a transaction that brings a change from Loro into the editor. */
 export const fromLoro = Annotation.define<boolean>()
@@ -78,7 +79,139 @@ export function applyChangesToLoro(text: LoroText, changes: ChangeSet): void {
   })
 }
 
+interface TextRun {
+  start: number
+  end: number
+  insAuthor: string | undefined
+  insRaw: string | undefined
+  delAuthor: string | undefined
+  delRaw: string | undefined
+}
+
+function textRuns(text: LoroText): TextRun[] {
+  const runs: TextRun[] = []
+  let pos = 0
+  for (const delta of text.toDelta()) {
+    if (typeof delta.insert !== "string") continue
+    const len = delta.insert.length
+    if (len > 0) {
+      const insRaw = typeof delta.attributes?.[INSERTED] === "string" ? (delta.attributes[INSERTED] as string) : undefined
+      const delRaw = typeof delta.attributes?.[DELETED] === "string" ? (delta.attributes[DELETED] as string) : undefined
+      runs.push({
+        start: pos,
+        end: pos + len,
+        insAuthor: parseMark(insRaw)?.author,
+        insRaw,
+        delAuthor: parseMark(delRaw)?.author,
+        delRaw,
+      })
+    }
+    pos += len
+  }
+  return runs
+}
+
+/**
+ * Applies a CodeMirror ChangeSet to `text` in suggesting mode (DESIGN.md §5):
+ * - Deleting text inside one's own `ins` mark removes it.
+ * - Deleting any other text marks it `del` (without overwriting an existing `del`).
+ * - Inserting text inserts it with an `ins` mark authored by `author` (extending
+ *   an adjacent own `ins` mark naturally, and never inheriting a surrounding `del` mark).
+ * - Replacing text marks the old text `del` and inserts the new text after it as `ins`.
+ *
+ * Returns the desired cursor offset in Loro UTF-16 coordinates if the editor text
+ * needs reconciliation (e.g. when deleted text was kept as a `del` mark).
+ */
+export function applySuggestedChangesToLoro(
+  text: LoroText,
+  changes: ChangeSet,
+  author: string,
+  now = Date.now(),
+): number | undefined {
+  const loroBefore = text.toString()
+  const useCrlf = loroBefore.includes("\r\n")
+  let shift = 0
+  let desiredCursor: number | undefined
+
+  changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    const loroFrom = cmToLoroOffset(loroBefore, fromA) + shift
+    const loroTo = cmToLoroOffset(loroBefore, toA) + shift
+    let insert = inserted.toString()
+    if (useCrlf) insert = insert.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n")
+
+    let insertAt = loroFrom
+    if (loroTo > loroFrom) {
+      const runs = textRuns(text)
+      const delVal = encodeMark({ id: newReviewId(), author, time: now })
+      // Walk overlapping runs from right to left so deleting own `ins` doesn't shift earlier offsets.
+      let keptAfterFrom = 0
+      const overlaps: { start: number; end: number; ownIns: boolean; hasDel: boolean }[] = []
+      for (const r of runs) {
+        const s = Math.max(loroFrom, r.start)
+        const e = Math.min(loroTo, r.end)
+        if (s < e) {
+          overlaps.push({
+            start: s,
+            end: e,
+            ownIns: r.insAuthor === author,
+            hasDel: r.delRaw !== undefined,
+          })
+        }
+      }
+      for (let i = overlaps.length - 1; i >= 0; i--) {
+        const seg = overlaps[i]!
+        if (seg.ownIns) {
+          text.delete(seg.start, seg.end - seg.start)
+          shift -= seg.end - seg.start
+        } else {
+          if (!seg.hasDel) {
+            text.mark({ start: seg.start, end: seg.end }, DELETED, delVal)
+          }
+          keptAfterFrom += seg.end - seg.start
+        }
+      }
+      if (keptAfterFrom > 0) {
+        // Place replacement insertion after the kept `del` text; for pure deletion, put cursor before it.
+        insertAt = loroFrom + keptAfterFrom
+        desiredCursor = insert.length > 0 ? insertAt + insert.length : loroFrom
+      }
+    }
+
+    if (insert.length > 0) {
+      // Check if we can extend an immediately preceding own `ins` mark, and whether
+      // `insertAt` sits inside a `del` mark (where Loro's rich-text insert would inherit `del`
+      // despite `expand: "none"`, because `expand` only governs mark boundaries).
+      const beforeRuns = textRuns(text)
+      const prevRun = insertAt > 0 ? beforeRuns.find((r) => r.end === insertAt) : undefined
+      const nextRun = beforeRuns.find((r) => r.start === insertAt)
+      const insideDel =
+        beforeRuns.some((r) => r.delRaw !== undefined && r.start < insertAt && insertAt < r.end) ||
+        (prevRun?.delRaw !== undefined && nextRun?.delRaw !== undefined)
+      const markVal =
+        prevRun?.insAuthor === author && prevRun.insRaw && prevRun.delRaw === undefined
+          ? prevRun.insRaw
+          : encodeMark({ id: newReviewId(), author, time: now })
+      text.insert(insertAt, insert)
+      if (insideDel) {
+        text.unmark({ start: insertAt, end: insertAt + insert.length }, DELETED)
+      }
+      text.mark({ start: insertAt, end: insertAt + insert.length }, INSERTED, markVal)
+      shift += insert.length
+      if (desiredCursor !== undefined) desiredCursor = insertAt + insert.length
+    }
+  })
+
+  return desiredCursor
+}
+
 let bindings = 0
+
+export interface BindingOptions {
+  /** Returns the author ID when suggesting mode is active, or undefined for direct editing. */
+  suggesting?: () => string | undefined
+  /** Called whenever Loro text or marks change for this file. */
+  onChange?: () => void
+}
 
 export interface Binding {
   extension: Extension
@@ -103,7 +236,7 @@ function changesFor(batch: LoroEventBatch, text: LoroText): ChangeSpec[] {
   return changes
 }
 
-export function bind(doc: LoroDoc, text: LoroText): Binding {
+export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Binding {
   const origin = `cm:${++bindings}`
   // File tree changes are not undone from the editor.
   const manager = new UndoManager(doc, { mergeInterval: 600, maxUndoSteps: 500, excludeOriginPrefixes: [TREE_ORIGIN] })
@@ -145,14 +278,21 @@ export function bind(doc: LoroDoc, text: LoroText): Binding {
         if (diff) v.dispatch({ changes: diff, annotations: fromLoro.of(true) })
       }
       hasCrlf = afterHasCrlf
+      if (batch.events.some((e) => e.target === text.id)) options?.onChange?.()
     })
     return {
       update(update: ViewUpdate): void {
         if (update.docChanged) {
           let wrote = false
+          let desiredCursor: number | undefined
+          const suggestAuthor = options?.suggesting?.()
           for (const tr of update.transactions) {
             if (!tr.docChanged || tr.annotation(fromLoro)) continue
-            applyChangesToLoro(text, tr.changes)
+            if (suggestAuthor) {
+              desiredCursor = applySuggestedChangesToLoro(text, tr.changes, suggestAuthor)
+            } else {
+              applyChangesToLoro(text, tr.changes)
+            }
             wrote = true
           }
           if (wrote) {
@@ -161,11 +301,22 @@ export function bind(doc: LoroDoc, text: LoroText): Binding {
             hasCrlf = loroNow.includes("\r\n")
             const expectedCm = stripCrlf(loroNow)
             if (update.state.doc.toString() !== expectedCm) {
+              const targetCursor = desiredCursor
               queueMicrotask(() => {
                 if (!view) return
-                const diff = minimalDiff(view.state.doc.toString(), stripCrlf(text.toString()))
-                if (diff) view.dispatch({ changes: diff, annotations: fromLoro.of(true) })
+                const currentLoro = text.toString()
+                const diff = minimalDiff(view.state.doc.toString(), stripCrlf(currentLoro))
+                if (diff) {
+                  const sel =
+                    targetCursor !== undefined
+                      ? EditorSelection.single(Math.min(loroToCmOffset(currentLoro, targetCursor), stripCrlf(currentLoro).length))
+                      : undefined
+                  view.dispatch({ changes: diff, ...(sel ? { selection: sel } : {}), annotations: fromLoro.of(true) })
+                }
+                options?.onChange?.()
               })
+            } else {
+              queueMicrotask(() => options?.onChange?.())
             }
           }
         }

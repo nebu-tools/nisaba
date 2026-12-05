@@ -151,18 +151,28 @@ impl Role {
         }
     }
 
-    /// Whether this role may change the document's text and files.
+    /// Whether this role may directly edit the document's text and files.
     #[must_use]
     pub fn writes(self) -> bool {
         matches!(self, Self::Owner | Self::Editor)
     }
 
+    /// Relative sync write privilege level: editor/owner (2) > commenter (1) > viewer (0).
+    #[must_use]
+    pub fn sync_rank(self) -> u8 {
+        match self {
+            Self::Owner | Self::Editor => 2,
+            Self::Commenter => 1,
+            Self::Viewer => 0,
+        }
+    }
+
     /// The role as the sync room sees it.
     #[must_use]
-    pub fn sync(self) -> nisaba_sync::Role {
+    pub fn sync(self, user_id: &str) -> nisaba_sync::Role {
         match self {
             Self::Owner | Self::Editor => nisaba_sync::Role::Editor,
-            Self::Commenter => nisaba_sync::Role::Commenter,
+            Self::Commenter => nisaba_sync::Role::Commenter(user_id.to_owned()),
             Self::Viewer => nisaba_sync::Role::Viewer,
         }
     }

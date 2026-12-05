@@ -13,7 +13,7 @@ import { Dialog, Field, Submit, createForm } from "./ui"
 export const ROLES: { role: Role; label: string; can: string }[] = [
   { role: "owner", label: "Owner", can: "Edits, and manages members and the project" },
   { role: "editor", label: "Editor", can: "Edits the files" },
-  { role: "commenter", label: "Commenter", can: "Reads. Comments come in a later version" },
+  { role: "commenter", label: "Commenter", can: "Suggests changes and comments" },
   { role: "viewer", label: "Viewer", can: "Reads" },
 ]
 
