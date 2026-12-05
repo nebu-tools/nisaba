@@ -99,13 +99,19 @@ async fn projects_are_made_listed_renamed_and_read() {
     .await;
     assert_eq!(files[0]["path"], "main.typ");
     let second = new_project(&alice, base).await;
-    // The list is sorted by the last change, newest first.
-    db(dir.path())
-        .execute(
-            "UPDATE projects SET updated_at = updated_at - 600 WHERE id = ?1",
-            [&second],
-        )
-        .unwrap();
+    // The list is sorted by the last change, newest first. Backdate both so
+    // an edit to `second` within the same clock second still sorts ahead of `first`.
+    let conn = db(dir.path());
+    conn.execute(
+        "UPDATE projects SET updated_at = updated_at - 300 WHERE id = ?1",
+        [&first],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE projects SET updated_at = updated_at - 600 WHERE id = ?1",
+        [&second],
+    )
+    .unwrap();
     let list = json(
         alice
             .get(format!("{base}/api/projects"))
