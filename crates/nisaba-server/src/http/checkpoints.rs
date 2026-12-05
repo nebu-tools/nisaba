@@ -56,16 +56,16 @@ pub async fn get(
     Path((project, checkpoint_id)): Path<(String, String)>,
 ) -> Answer {
     member(&app, &headers, &project, Need::Member)?;
-    let (checkpoint, frontiers) = app
+    let stored = app
         .store_ref()
         .get_checkpoint(&project, &checkpoint_id)?
         .ok_or_else(|| Fail::not_found("checkpoint"))?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
     let (files, diffs) = room
-        .read(|doc| project::diff_checkpoint(doc, &frontiers))
+        .read(|doc| project::diff_checkpoint(doc, &stored.frontiers, stored.snapshot.as_deref()))
         .map_err(Fail::internal)?;
     Ok(axum::Json(CheckpointDetail {
-        checkpoint,
+        checkpoint: stored.checkpoint,
         files,
         diffs,
     })
@@ -97,9 +97,12 @@ pub async fn restore(
     let grant = store
         .grant(&caller.token, &project)?
         .map_err(|_| Fail::not_found("project"))?;
-    let (checkpoint, target_frontiers) = store
+    let stored = store
         .get_checkpoint(&project, &checkpoint_id)?
         .ok_or_else(|| Fail::not_found("checkpoint"))?;
+    let checkpoint = stored.checkpoint;
+    let target_frontiers = stored.frontiers;
+    let target_snapshot = stored.snapshot;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
     let store_clone = store.clone();
     let project_id = project.clone();
@@ -113,21 +116,25 @@ pub async fn restore(
             let checkpoint_id_for_task = checkpoint_id_for_task;
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let update =
-                        project::build_restore_update(&snapshot, &target_frontiers, |hash| {
+                    let update = project::build_restore_update(
+                        &snapshot,
+                        &target_frontiers,
+                        target_snapshot.as_deref(),
+                        |hash| {
                             store
                                 .has_project_asset(&project_id, hash)
                                 .map_err(|e| e.to_string())
-                        })
-                        .map_err(|e| match e {
-                            project::RestoreError::MissingAsset(_) => Fail::new(
-                                ErrorCode::InvalidRequest,
-                                "an asset referenced by this checkpoint is no longer available",
-                            ),
-                            project::RestoreError::Internal(msg) => Fail::internal(msg),
-                        })?;
+                        },
+                    )
+                    .map_err(|e| match e {
+                        project::RestoreError::MissingAsset(_) => Fail::new(
+                            ErrorCode::InvalidRequest,
+                            "an asset referenced by this checkpoint is no longer available",
+                        ),
+                        project::RestoreError::Internal(msg) => Fail::internal(msg),
+                    })?;
                     let (safety_checkpoint, safety_checkpoint_id) =
-                        if current_frontiers == target_frontiers {
+                        if target_snapshot.is_none() && current_frontiers == target_frontiers {
                             (None, None)
                         } else {
                             let (created, revert_id) = store.ensure_safety_checkpoint(

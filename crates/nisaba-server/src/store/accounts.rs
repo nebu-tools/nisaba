@@ -390,14 +390,27 @@ impl Store {
     /// or removal either happens before (and the grant is refused) or after
     /// (and ends it).
     pub fn grant(&self, token: &str, project: &str) -> StoreResult<Result<Grant, u16>> {
+        self.grant_with_epoch(token, project, None)
+    }
+
+    /// Like [`Store::grant`], but when `expected_epoch` is `Some` and does not
+    /// match the project's current `epoch`, refuses with 4409 (`REPLACED`)
+    /// under the same write lock that replaces a project's document.
+    pub fn grant_with_epoch(
+        &self,
+        token: &str,
+        project: &str,
+        expected_epoch: Option<&str>,
+    ) -> StoreResult<Result<Grant, u16>> {
         let hash = token_hash(token);
         self.write(|c| {
             let found = c
                 .query_row(
                     "SELECT u.id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL,
-                            s.expires_at, m.role
+                            s.expires_at, m.role, p.epoch
                      FROM sessions s JOIN users u ON u.id = s.user_id
                      LEFT JOIN members m ON m.user_id = u.id AND m.project_id = ?3
+                     LEFT JOIN projects p ON p.id = m.project_id
                      WHERE s.token_hash = ?1 AND s.expires_at > ?2",
                     params![hash, now_secs(), project],
                     |r| {
@@ -405,16 +418,23 @@ impl Store {
                             user(r)?,
                             r.get::<_, i64>(5)?,
                             r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((user, expires_at, role)) = found else {
+            let Some((user, expires_at, role, epoch)) = found else {
                 return Ok(Err(nisaba_sync::close::SIGNED_OUT));
             };
             let Some(role) = role.as_deref().and_then(crate::api::Role::parse) else {
                 return Ok(Err(nisaba_sync::close::NOT_FOUND));
             };
+            if let Some(expected) = expected_epoch
+                && !expected.is_empty()
+                && epoch.as_deref() != Some(expected)
+            {
+                return Ok(Err(nisaba_sync::close::REPLACED));
+            }
             Ok(Ok(self
                 .inner
                 .grants

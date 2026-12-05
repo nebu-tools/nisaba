@@ -7,8 +7,8 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use nisaba_sync::close;
 
-use super::{Answer, App, Fail, Path, token};
-use crate::api::ErrorCode;
+use super::{Answer, App, Fail, Path, Query, token};
+use crate::api::{ErrorCode, SyncQuery};
 use crate::limits::SOCKETS_PER_ACCOUNT;
 
 /// Counts one sync socket of an account while it lives.
@@ -68,6 +68,7 @@ pub async fn upgrade(
     State(app): State<App>,
     headers: HeaderMap,
     Path(project): Path<String>,
+    Query(q): Query<SyncQuery>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Answer {
     if !app.inner.public.same_origin(&headers) {
@@ -86,10 +87,20 @@ pub async fn upgrade(
     let Some(token) = token(&app, &headers) else {
         return Ok(refuse(ws, close::SIGNED_OUT, "sign in first"));
     };
-    let grant = match app.store_ref().grant(&token, &project)? {
+    let grant = match app
+        .store_ref()
+        .grant_with_epoch(&token, &project, q.epoch.as_deref())?
+    {
         Ok(grant) => grant,
         Err(code) if code == close::NOT_FOUND => {
             return Ok(refuse(ws, code, "no such project"));
+        }
+        Err(code) if code == close::REPLACED => {
+            return Ok(refuse(
+                ws,
+                code,
+                "this project was replaced by an archive import",
+            ));
         }
         Err(code) => return Ok(refuse(ws, code, "sign in again")),
     };

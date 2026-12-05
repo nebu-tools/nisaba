@@ -494,8 +494,21 @@ async fn check(doc: &Value, op: &Op) {
     let base = f.server.base.clone();
     let own = Some(base.as_str());
     let path = fill(&op.path, &f, false);
+    let archive_zip = if matches!(
+        op.name.as_str(),
+        "project_import" | "project_replace_import"
+    ) {
+        let ldoc = loro::LoroDoc::new();
+        let bytes = nisaba_server::archive::build_archive(&ldoc, "Imported", 0, true, |_| Ok(None))
+            .unwrap();
+        Some(bytes)
+    } else {
+        None
+    };
     let valid_body = || {
-        if op.bytes_body() {
+        if let Some(ref zip) = archive_zip {
+            Some(zip.clone())
+        } else if op.bytes_body() {
             Some(DOT.to_vec())
         } else {
             op.json_body()

@@ -2,8 +2,8 @@
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::{Store, StoreResult, now_secs};
-use crate::api::{Member, Project, Role};
+use super::{Store, StoreResult, new_epoch, new_id, now_secs};
+use crate::api::{CheckpointKind, Member, Project, Role};
 
 /// Why the store refused a change to accounts, projects or members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum Refusal {
     LastAdmin,
 }
 
-const PROJECT_COLUMNS: &str = "p.id, p.name, m.role, p.created_at, p.updated_at";
+const PROJECT_COLUMNS: &str = "p.id, p.name, m.role, p.created_at, p.updated_at, p.epoch";
 
 fn project(r: &Row<'_>) -> rusqlite::Result<Project> {
     let role: String = r.get(2)?;
@@ -31,6 +31,7 @@ fn project(r: &Row<'_>) -> rusqlite::Result<Project> {
         role: Role::parse(&role).unwrap_or(Role::Viewer),
         created_at: r.get(3)?,
         updated_at: r.get(4)?,
+        epoch: r.get(5)?,
     })
 }
 
@@ -69,9 +70,10 @@ impl Store {
         self.write(|c| {
             let tx = c.transaction()?;
             let now = now_secs();
+            let epoch = new_epoch();
             tx.execute(
-                "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                params![id, name, now],
+                "INSERT INTO projects (id, name, created_at, updated_at, epoch) VALUES (?1, ?2, ?3, ?3, ?4)",
+                params![id, name, now, epoch],
             )?;
             tx.execute(
                 "INSERT INTO members (project_id, user_id, role) VALUES (?1, ?2, 'owner')",
@@ -136,6 +138,93 @@ impl Store {
                 params![project_id, name, now_secs()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Atomically replaces a project's document with an imported snapshot:
+    /// 1. Saves the current snapshot in `checkpoint_snapshots`, points all
+    ///    existing project checkpoints with `snapshot_id IS NULL` to it, and
+    ///    records a `kind = "import"` checkpoint for the pre-import state.
+    /// 2. Replaces `doc_snapshots` with `new_snapshot` and clears `doc_updates`.
+    /// 3. Records any new `assets` and `project_assets` rows (preserving old
+    ///    `project_assets` so pre-import checkpoints remain inspectable and
+    ///    restorable).
+    /// 4. Bumps `projects.epoch` and `updated_at`.
+    /// 5. Under the same write lock, closes every active sync grant for the
+    ///    project with close code `4409`.
+    ///
+    /// Returns `Ok(Some(new_epoch))`, or `Ok(None)` if the project does not exist.
+    pub fn replace_project_document(
+        &self,
+        project_id: &str,
+        current_snapshot: &[u8],
+        current_frontiers: &[u8],
+        author_id: &str,
+        new_snapshot: &[u8],
+        assets: &[(String, u64)],
+    ) -> StoreResult<Option<String>> {
+        self.write(|c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    [project_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                return Ok(None);
+            }
+            let now = now_secs();
+            let snap_id = new_id();
+            tx.execute(
+                "INSERT INTO checkpoint_snapshots (id, project_id, snapshot) VALUES (?1, ?2, ?3)",
+                params![snap_id, project_id, current_snapshot],
+            )?;
+            tx.execute(
+                "UPDATE checkpoints SET snapshot_id = ?1 WHERE project_id = ?2 AND snapshot_id IS NULL",
+                params![snap_id, project_id],
+            )?;
+            let cp_id = new_id();
+            tx.execute(
+                "INSERT INTO checkpoints (id, project_id, name, frontiers, author_id, created_at, kind, snapshot_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    cp_id,
+                    project_id,
+                    "Before archive import",
+                    current_frontiers,
+                    author_id,
+                    now,
+                    CheckpointKind::Import.as_str(),
+                    snap_id
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO doc_snapshots (project_id, bytes) VALUES (?1, ?2)
+                 ON CONFLICT (project_id) DO UPDATE SET bytes = excluded.bytes",
+                params![project_id, new_snapshot],
+            )?;
+            tx.execute("DELETE FROM doc_updates WHERE project_id = ?1", [project_id])?;
+            for (hash, size) in assets {
+                tx.execute(
+                    "INSERT OR IGNORE INTO assets (hash, size) VALUES (?1, ?2)",
+                    params![hash, i64::try_from(*size).unwrap_or(i64::MAX)],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_assets (project_id, hash) VALUES (?1, ?2)",
+                    params![project_id, hash],
+                )?;
+            }
+            let epoch = new_epoch();
+            tx.execute(
+                "UPDATE projects SET epoch = ?2, updated_at = ?3 WHERE id = ?1",
+                params![project_id, epoch, now],
+            )?;
+            tx.commit()?;
+            self.grants().project_replaced(project_id);
+            Ok(Some(epoch))
         })
     }
 

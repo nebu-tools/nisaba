@@ -162,6 +162,17 @@ impl Grants {
         );
     }
 
+    /// Ends every grant in `project` because its document was replaced by an archive import.
+    pub(crate) fn project_replaced(&self, project: &str) {
+        self.end(
+            |h| h.project == project,
+            End {
+                code: close::REPLACED,
+                reason: "this project was replaced by an archive import",
+            },
+        );
+    }
+
     /// Gives `user`'s grants in `project` their new role. A grant that could
     /// write and no longer can ends with 4003.
     pub(crate) fn role_changed(&self, project: &str, user: &str, role: Role) {

@@ -543,6 +543,14 @@ input[aria-invalid="true"] {
   margin-bottom: 20px;
 }
 
+.page-head-actions,
+.blank-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .filter {
   display: flex;
   align-items: center;

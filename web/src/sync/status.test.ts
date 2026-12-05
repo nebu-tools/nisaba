@@ -6,7 +6,7 @@ const NOW = 1_000_000
 const at = (link: Link, more: Partial<SyncStatus> = {}): SyncStatus => ({ link, access: "write", demoted: false, changes: "saved", pendingSince: undefined, ...more })
 const live: Link = { kind: "live" }
 const away = (cause: "network" | "restarting" | "busy"): Link => ({ kind: "reconnecting", cause, retryAt: NOW + 4_000 })
-const ended = (why: "signed-out" | "removed" | "full" | "failed" | "updated", reason = ""): Link => ({ kind: "ended", why, reason })
+const ended = (why: "signed-out" | "removed" | "full" | "failed" | "updated" | "replaced", reason = ""): Link => ({ kind: "ended", why, reason })
 
 suite("the words for the connection and the changes", () => {
   it("says Connecting before the first answer", () => {
@@ -77,6 +77,22 @@ suite("the words for the connection and the changes", () => {
     expect(describe(at(ended("full"), { changes: "kept" }), NOW, NOW)).toMatchObject({ state: "full", line: "Not saved: the project is full" })
     expect(describe(at(ended("failed"), { changes: "kept" }), NOW, NOW).banner?.actions).toEqual(["reload"])
     expect(describe(at(ended("updated")), NOW, NOW)).toMatchObject({ state: "updated", line: "Reload needed" })
+  })
+
+  it("says project replaced and offers unsent-change download only when changes are unsent", () => {
+    const clean = describe(at(ended("replaced", "this project was replaced by an archive import"), { changes: "saved" }), NOW, NOW)
+    expect(clean).toMatchObject({ state: "replaced", line: "Project replaced", tone: "bad" })
+    expect(clean.banner?.actions).toEqual(["reload-project"])
+    expect(clean.banner?.urgent).toBe(true)
+
+    const dirty = describe(at(ended("replaced", "this project was replaced by an archive import"), { changes: "kept" }), NOW, NOW)
+    expect(dirty).toMatchObject({ state: "replaced", line: "Project replaced", tone: "bad" })
+    expect(dirty.banner?.actions).toEqual(["download-unsent", "clear-reload"])
+    expect(dirty.banner?.urgent).toBe(true)
+
+    const unsafe = describe(at(ended("replaced"), { changes: "unsafe" }), NOW, NOW)
+    expect(unsafe).toMatchObject({ state: "replaced", line: "Project replaced", tone: "bad" })
+    expect(unsafe.banner?.actions).toEqual(["download-unsent", "clear-reload"])
   })
 
   it("puts a change that is only in memory before everything else", () => {

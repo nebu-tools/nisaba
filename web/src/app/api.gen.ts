@@ -117,6 +117,16 @@ export type ApiError = {
 }
 
 /**
+ * The query of `GET /api/projects/{project}/archive.zip`.
+ */
+export type ArchiveQuery = {
+  /**
+   * Include `history.loro` with full edit history. Default `true`.
+   */
+  history?: boolean | null
+}
+
+/**
  * The content hash of an uploaded asset.
  */
 export type AssetAdded = {
@@ -369,6 +379,17 @@ export type ImportFile = {
 }
 
 /**
+ * The query of `POST /api/projects/import`.
+ */
+export type ImportProjectQuery = {
+  /**
+   * Optional project name override (1 to 200 characters). Defaults to the
+   * name stored in `nisaba.json`.
+   */
+  name?: string | null
+}
+
+/**
  * One invitation in `GET /api/projects/{project}/invitations`. Holds no token or hash.
  */
 export type Invitation = {
@@ -589,6 +610,11 @@ export type Project = {
    * Seconds since 1970.
    */
   created_at: number
+  /**
+   * Random token that changes only when an archive import replaces the
+   * project's document.
+   */
+  epoch: string
   id: string
   name: string
   /**
@@ -675,6 +701,17 @@ export type SetupRequest = {
 }
 
 export type Standard = "pdf" | "pdf-a-2b"
+
+/**
+ * The query of `GET /sync/{project}`.
+ */
+export type SyncQuery = {
+  /**
+   * The project epoch held in the client's device log. When present and
+   * different from the server's current epoch, the socket closes with 4409.
+   */
+  epoch?: string | null
+}
 
 /**
  * A person with an account, without the password hash.
@@ -943,7 +980,7 @@ export const Close = {
    */
   signedOut: 4401,
   /**
-   * Planned with the project archive: the project's document was replaced. Client: Offer the unsent changes as a download, then clear the device log and reload. The server does not send this code.
+   * The project's document was replaced by an archive import. Client: Offer the unsent changes as a download, then clear the device log and reload.
    */
   replaced: 4409,
   /**
@@ -1289,6 +1326,18 @@ export interface Routes {
     errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "payload_too_large" | "project_full" | "internal" | "storage_full"
   }
   /**
+   * Imports a project archive (`.zip`) into a new project owned by the caller.
+   */
+  project_import: {
+    method: "POST"
+    path: "/api/projects/import"
+    auth: "session"
+    query: ImportProjectQuery
+    body: Blob | ArrayBuffer | Uint8Array
+    reply: { 201: Project }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "payload_too_large" | "project_full" | "internal" | "storage_full"
+  }
+  /**
    * Deletes a project: its document, history, memberships and the asset files no other project holds. Its sync sockets close with 4004.
    */
   project_delete: {
@@ -1323,6 +1372,18 @@ export interface Routes {
     body: ProjectChange
     reply: { 200: Project }
     errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal"
+  }
+  /**
+   * Downloads the project as a `.zip` archive containing `nisaba.json`, `files/`, `references.json`, `comments.json`, and optionally `history.loro`.
+   */
+  project_archive: {
+    method: "GET"
+    path: "/api/projects/{project}/archive.zip"
+    auth: "member"
+    query: ArchiveQuery
+    body: never
+    reply: { 200: Blob }
+    errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
   }
   /**
    * Stores the body as an asset of the project and adds a file entry for it at `path`.
@@ -1419,6 +1480,18 @@ export interface Routes {
     body: never
     reply: { 200: Array<FileEntry> }
     errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
+  }
+  /**
+   * Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint, bumping the project's epoch, and closing open sync sockets with 4409.
+   */
+  project_replace_import: {
+    method: "POST"
+    path: "/api/projects/{project}/import"
+    auth: "owner"
+    query: never
+    body: Blob | ArrayBuffer | Uint8Array
+    reply: { 200: Project }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "project_full" | "internal" | "storage_full"
   }
   /**
    * Lists active and recent invitations for the project without tokens or hashes.
@@ -1571,7 +1644,7 @@ export interface Routes {
     method: "GET"
     path: "/sync/{project}"
     auth: "anyone"
-    query: never
+    query: SyncQuery
     body: never
     reply: { 101: void }
     errors: "invalid_request" | "cross_origin" | "internal"
@@ -1606,9 +1679,11 @@ export const ROUTES = {
   password_reset_complete: { method: "POST", path: "/api/password-resets/{token}" },
   projects_list: { method: "GET", path: "/api/projects" },
   project_create: { method: "POST", path: "/api/projects" },
+  project_import: { method: "POST", path: "/api/projects/import" },
   project_delete: { method: "DELETE", path: "/api/projects/{project}" },
   project_get: { method: "GET", path: "/api/projects/{project}" },
   project_update: { method: "PATCH", path: "/api/projects/{project}" },
+  project_archive: { method: "GET", path: "/api/projects/{project}/archive.zip" },
   asset_upload: { method: "POST", path: "/api/projects/{project}/assets" },
   asset_get: { method: "GET", path: "/api/projects/{project}/assets/{hash}" },
   checkpoints_list: { method: "GET", path: "/api/projects/{project}/checkpoints" },
@@ -1617,6 +1692,7 @@ export const ROUTES = {
   checkpoint_restore: { method: "POST", path: "/api/projects/{project}/checkpoints/{checkpoint}/restore" },
   export: { method: "GET", path: "/api/projects/{project}/export.pdf" },
   files: { method: "GET", path: "/api/projects/{project}/files" },
+  project_replace_import: { method: "POST", path: "/api/projects/{project}/import" },
   invitations_list: { method: "GET", path: "/api/projects/{project}/invitations" },
   invitation_create: { method: "POST", path: "/api/projects/{project}/invitations" },
   invitation_revoke: { method: "DELETE", path: "/api/projects/{project}/invitations/{invitation}" },

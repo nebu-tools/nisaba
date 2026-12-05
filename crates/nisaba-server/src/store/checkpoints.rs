@@ -5,6 +5,15 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::{Store, StoreResult, new_id, now_secs};
 use crate::api::{Checkpoint, CheckpointKind};
 
+/// A checkpoint row together with its frontiers and optional archived snapshot
+/// (present for checkpoints created before an archive import replaced the doc).
+#[derive(Debug, Clone)]
+pub struct StoredCheckpoint {
+    pub checkpoint: Checkpoint,
+    pub frontiers: Vec<u8>,
+    pub snapshot: Option<Vec<u8>>,
+}
+
 const CHECKPOINT_SELECT: &str = "SELECT c.id, c.name, c.kind, c.author_id, u.name, c.created_at
     FROM checkpoints c
     LEFT JOIN users u ON u.id = c.author_id";
@@ -90,7 +99,8 @@ impl Store {
             if skip_if_unchanged {
                 let latest: Option<(String, Vec<u8>)> = tx
                     .query_row(
-                        "SELECT id, frontiers FROM checkpoints WHERE project_id = ?1
+                        "SELECT id, frontiers FROM checkpoints
+                         WHERE project_id = ?1 AND snapshot_id IS NULL
                          ORDER BY created_at DESC, rowid DESC LIMIT 1",
                         [project_id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -136,23 +146,31 @@ impl Store {
         })
     }
 
-    /// Reads one checkpoint and its encoded Loro frontiers.
+    /// Reads one checkpoint, its encoded Loro frontiers, and its stored
+    /// snapshot (when the checkpoint predates an archive import).
     pub fn get_checkpoint(
         &self,
         project_id: &str,
         checkpoint_id: &str,
-    ) -> StoreResult<Option<(Checkpoint, Vec<u8>)>> {
+    ) -> StoreResult<Option<StoredCheckpoint>> {
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT c.id, c.name, c.kind, c.author_id, u.name, c.created_at, c.frontiers
+                "SELECT c.id, c.name, c.kind, c.author_id, u.name, c.created_at,
+                        c.frontiers, s.snapshot
                  FROM checkpoints c
                  LEFT JOIN users u ON u.id = c.author_id
+                 LEFT JOIN checkpoint_snapshots s ON s.id = c.snapshot_id
                  WHERE c.project_id = ?1 AND c.id = ?2",
                 params![project_id, checkpoint_id],
                 |r| {
-                    let cp = checkpoint_row(r)?;
+                    let checkpoint = checkpoint_row(r)?;
                     let frontiers: Vec<u8> = r.get(6)?;
-                    Ok((cp, frontiers))
+                    let snapshot: Option<Vec<u8>> = r.get(7)?;
+                    Ok(StoredCheckpoint {
+                        checkpoint,
+                        frontiers,
+                        snapshot,
+                    })
                 },
             )
             .optional()?)
@@ -231,9 +249,10 @@ mod tests {
         assert_eq!(list[1].id, manual.id);
         assert_eq!(list[2].id, first.id);
 
-        let (fetched, frontiers) = store.get_checkpoint("p1", &manual.id).unwrap().unwrap();
-        assert_eq!(fetched, manual);
-        assert_eq!(frontiers, b"f1");
+        let stored = store.get_checkpoint("p1", &manual.id).unwrap().unwrap();
+        assert_eq!(stored.checkpoint, manual);
+        assert_eq!(stored.frontiers, b"f1");
+        assert!(stored.snapshot.is_none());
 
         // Deleting the project cascades checkpoints.
         store.delete_project("p1").unwrap();

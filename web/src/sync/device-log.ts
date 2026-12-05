@@ -23,6 +23,8 @@ export interface Held {
   /** The person's role when they last opened it with the server reachable. */
   role: Role
   openedAt: number
+  /** The project epoch this device log belongs to. */
+  epoch?: string
 }
 
 const DB = "nisaba"
@@ -117,10 +119,30 @@ export class DeviceLog {
     return added
   }
 
-  /** Records that this account opened the project here, under its current name. */
-  noteOpened(name: string, role: Role, now = Date.now()): Promise<void> {
+  /** Returns the project epoch recorded for this device log, if any. */
+  async getEpoch(): Promise<string | undefined> {
+    const row = (await request(this.db.transaction("held").objectStore("held").get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+    return row?.epoch
+  }
+
+  /**
+   * Records that this account opened the project here, under its current name.
+   * Preserves any existing stored `epoch` so an offline device log never
+   * silently adopts a new epoch after the project was replaced on the server.
+   */
+  async noteOpened(name: string, role: Role, epoch?: string, now = Date.now()): Promise<void> {
+    const existing = (await request(this.db.transaction("held").objectStore("held").get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+    const keptEpoch = existing?.epoch ?? epoch
     const tx = this.db.transaction("held", "readwrite")
-    const row: Held = { owner: this.owner, user: this.user, project: this.project, name, role, openedAt: now }
+    const row: Held = {
+      owner: this.owner,
+      user: this.user,
+      project: this.project,
+      name,
+      role,
+      openedAt: now,
+      ...(keptEpoch ? { epoch: keptEpoch } : {}),
+    }
     tx.objectStore("held").put(row)
     return done(tx)
   }

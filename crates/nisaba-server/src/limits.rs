@@ -9,8 +9,14 @@ use std::time::Duration;
 pub const MAX_BODY: usize = 64 * 1024;
 /// The largest asset upload.
 pub const MAX_ASSET: usize = 32 << 20;
-/// The largest project import (`POST /api/projects` with files).
+/// The largest project import (`POST /api/projects` with files, or archive ZIP).
 pub const MAX_IMPORT: usize = 64 << 20;
+/// The most uncompressed bytes a project archive may unpack to.
+pub const ARCHIVE_UNCOMPRESSED_MAX: u64 = 500 << 20;
+/// The most entries a project archive may hold.
+pub const ARCHIVE_ENTRIES_MAX: usize = 10_000;
+/// Maximum compression ratio (uncompressed / compressed) per archive entry.
+pub const ARCHIVE_MAX_RATIO: u64 = 100;
 
 /// Sync sockets one account may hold open at once.
 pub const SOCKETS_PER_ACCOUNT: usize = 32;

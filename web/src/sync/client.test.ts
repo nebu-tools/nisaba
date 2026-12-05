@@ -45,8 +45,12 @@ class FakeLog {
   rows = new Map<number, Uint8Array>()
   next = 0
   compactions = 0
+  epoch: string | undefined
   /** Keys of entries another tab wrote. */
   foreign = new Set<number>()
+  getEpoch(): Promise<string | undefined> {
+    return Promise.resolve(this.epoch)
+  }
   load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[] }> {
     const keys = [...this.rows.keys()]
     return Promise.resolve({ keys, blobs: [...this.rows.values()], own: keys.map((k) => !this.foreign.has(k)) })
@@ -69,6 +73,7 @@ class FakeLog {
 function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verifyAccount?: ClientHost["verifyAccount"] } = {}): {
   client: SyncClient
   sockets: FakeSocket[]
+  epochs: (string | undefined)[]
   log: FakeLog
   statuses: SyncStatus[]
   /** Runs the pending reconnect timer. */
@@ -79,6 +84,7 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verif
   clock: { now: number }
 } {
   const sockets: FakeSocket[] = []
+  const epochs: (string | undefined)[] = []
   const log = options.log ?? new FakeLog()
   const delays: number[] = []
   const clock = { now: 1_000_000 }
@@ -86,9 +92,10 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verif
   let nextTimer = 0
   const host: ClientHost = {
     openLog: () => (options.log === null ? Promise.reject(new Error("IndexedDB is off")) : Promise.resolve(log as unknown as DeviceLog)),
-    socket: () => {
+    socket: (epoch?: string) => {
       const s = new FakeSocket()
       sockets.push(s)
+      epochs.push(epoch)
       return s as unknown as WebSocket
     },
     setTimeout: (f, ms) => {
@@ -113,7 +120,7 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verif
       return
     }
   }
-  return { client, sockets, log, statuses, reconnect: () => run(false), beat: () => run(true), delays, clock }
+  return { client, sockets, epochs, log, statuses, reconnect: () => run(false), beat: () => run(true), delays, clock }
 }
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
@@ -596,6 +603,23 @@ describe("sync client", () => {
       vi.useRealTimers()
       vi.unstubAllGlobals()
     }
+  })
+
+  it("stops reconnecting on 4409 (project replaced) and sends stored epoch on connect", async () => {
+    const log = new FakeLog()
+    log.epoch = "epoch-old-123"
+    const { client, sockets, epochs, delays } = setup({ log })
+    await client.start()
+    expect(epochs).toEqual(["epoch-old-123"])
+    sockets[0]!.open()
+    sockets[0]!.close(Close.replaced, "this project was replaced by an archive import")
+    expect(client.status().link).toEqual({
+      kind: "ended",
+      why: "replaced",
+      reason: "this project was replaced by an archive import",
+    })
+    expect(delays).toEqual([])
+    expect(sockets.length).toBe(1)
   })
 
   it("encodes nothing unexpected for a heartbeat", () => {

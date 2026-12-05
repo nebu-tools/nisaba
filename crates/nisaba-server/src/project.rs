@@ -300,14 +300,23 @@ pub fn text_in_view(text: &LoroText, view: View) -> String {
     project_text_in_view(text, view).text
 }
 
-/// Forks `current` at `frontiers_bytes` and computes both the files at that
+/// Forks `current` (or `stored_snapshot` when the checkpoint predates an
+/// archive import) at `frontiers_bytes` and computes both the files at that
 /// checkpoint and a per-file diff against `current`.
 pub fn diff_checkpoint(
     current: &LoroDoc,
     frontiers_bytes: &[u8],
+    stored_snapshot: Option<&[u8]>,
 ) -> Result<(Vec<FileEntry>, Vec<CheckpointFileDiff>), String> {
     let frontiers = Frontiers::decode(frontiers_bytes).map_err(|e| e.to_string())?;
-    let forked = current.fork_at(&frontiers).map_err(|e| e.to_string())?;
+    let forked = if let Some(bytes) = stored_snapshot {
+        let base = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&base);
+        base.import(bytes).map_err(|e| e.to_string())?;
+        base.fork_at(&frontiers).map_err(|e| e.to_string())?
+    } else {
+        current.fork_at(&frontiers).map_err(|e| e.to_string())?
+    };
     nisaba_sync::configure_text_styles(&forked);
     let cp_files = files(&forked);
     let cur_files = files(current);
@@ -447,10 +456,12 @@ fn collect_target_files(target: &LoroDoc) -> HashMap<String, TargetFile> {
 }
 
 /// Builds ONE Loro update that transforms the document in `snapshot` into the
-/// state at `frontiers_bytes` without rewinding history.
+/// state at `frontiers_bytes` (optionally forked from `target_snapshot` when
+/// restoring a pre-import checkpoint) without rewinding history.
 pub fn build_restore_update(
     snapshot: &[u8],
     frontiers_bytes: &[u8],
+    target_snapshot: Option<&[u8]>,
     asset_exists: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<Vec<u8>, RestoreError> {
     let doc = LoroDoc::new();
@@ -462,9 +473,17 @@ pub fn build_restore_update(
 
     let frontiers =
         Frontiers::decode(frontiers_bytes).map_err(|e| RestoreError::Internal(e.to_string()))?;
-    let target = doc
-        .fork_at(&frontiers)
-        .map_err(|e| RestoreError::Internal(e.to_string()))?;
+    let target = if let Some(bytes) = target_snapshot {
+        let base = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&base);
+        base.import(bytes)
+            .map_err(|e| RestoreError::Internal(e.to_string()))?;
+        base.fork_at(&frontiers)
+            .map_err(|e| RestoreError::Internal(e.to_string()))?
+    } else {
+        doc.fork_at(&frontiers)
+            .map_err(|e| RestoreError::Internal(e.to_string()))?
+    };
     nisaba_sync::configure_text_styles(&target);
 
     // Collect target files and verify referenced assets exist in project_assets.
@@ -944,7 +963,8 @@ mod tests {
 
         // 6. Restore to the checkpoint.
         let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-        let update = build_restore_update(&snapshot, &checkpoint_frontiers, |_| Ok(true)).unwrap();
+        let update =
+            build_restore_update(&snapshot, &checkpoint_frontiers, None, |_| Ok(true)).unwrap();
         assert!(!update.is_empty());
         doc.import(&update).unwrap();
 
@@ -1018,7 +1038,7 @@ mod tests {
         doc.get_map(FILES).delete("f1").unwrap();
         doc.commit();
         let snap2 = doc.export(ExportMode::Snapshot).unwrap();
-        let upd2 = build_restore_update(&snap2, &checkpoint_frontiers, |_| Ok(true)).unwrap();
+        let upd2 = build_restore_update(&snap2, &checkpoint_frontiers, None, |_| Ok(true)).unwrap();
         doc.import(&upd2).unwrap();
         let ValueOrContainer::Container(loro::Container::Map(restored_entry2)) =
             doc.get_map(FILES).get("f1").unwrap()

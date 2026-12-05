@@ -12,7 +12,7 @@ import type { SyncStatus } from "./client"
 /** `ok`: nothing to do. `busy`: in progress. `warn`: not on the server yet. `bad`: needs the person. */
 export type Tone = "ok" | "busy" | "warn" | "bad"
 
-export type BannerAction = "retry" | "reload" | "sign-in" | "projects" | "download"
+export type BannerAction = "retry" | "reload" | "reload-project" | "clear-reload" | "sign-in" | "projects" | "download" | "download-unsent"
 
 export interface Shown {
   /** A stable name of the state, for style hooks and tests. */
@@ -31,6 +31,7 @@ export interface Shown {
     | "full"
     | "failed"
     | "updated"
+    | "replaced"
     | "unsafe"
   /** The line in the top bar. */
   line: string
@@ -50,6 +51,21 @@ export function describe(status: SyncStatus, now: number, since: number): Shown 
   const { link, changes } = status
   const unsent = changes === "kept" || changes === "unsafe" || changes === "saving"
   const tail = changes === "saved" ? "Everything is saved." : changes === "unknown" ? "" : "Changes are kept on this device."
+
+  if (link.kind === "ended" && link.why === "replaced") {
+    return {
+      state: "replaced",
+      line: "Project replaced",
+      tone: "bad",
+      banner: {
+        text: unsent
+          ? `This project was replaced by an archive import. ${changes === "unsafe" ? "Some changes exist only in memory." : KEPT} Download your unsent changes before clearing the local cache and reloading.`
+          : "This project was replaced by an archive import. Reload to open the new version.",
+        actions: unsent ? ["download-unsent", "clear-reload"] : ["reload-project"],
+        urgent: true,
+      },
+    }
+  }
 
   if (changes === "unsafe") {
     return {

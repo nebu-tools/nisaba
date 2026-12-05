@@ -38,6 +38,29 @@ export function Projects(props: { user: User }): JSX.Element {
   )
   const [filter, setFilter] = createSignal("")
   const [open, setOpen] = createSignal<Open>()
+  const [importing, setImporting] = createSignal(false)
+  const [importError, setImportError] = createSignal<string>()
+  let importInput: HTMLInputElement | undefined
+  const pickArchive = (): void => {
+    setImportError(undefined)
+    importInput?.click()
+  }
+  const onArchivePicked = async (event: Event): Promise<void> => {
+    const input = event.currentTarget as HTMLInputElement
+    const file = input.files?.[0]
+    input.value = ""
+    if (!file) return
+    setImporting(true)
+    setImportError(undefined)
+    try {
+      const created = await call("project_import", { body: file, query: {} })
+      navigate(projectPath(created.id))
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setImporting(false)
+    }
+  }
   // The rows are matched by project, so a refreshed list keeps its elements and the focus in them.
   const [rows, setRows] = createStore<Project[]>([])
   createEffect(() => setRows(reconcile(list() ?? [], { key: "id" })))
@@ -67,12 +90,32 @@ export function Projects(props: { user: User }): JSX.Element {
 
   return (
     <Frame>
+      <input
+        ref={(el) => (importInput = el)}
+        type="file"
+        accept=".zip,application/zip"
+        hidden
+        aria-label="Import project archive file"
+        onChange={(e) => void onArchivePicked(e)}
+      />
       <div class="page-head">
         <h1>Projects</h1>
-        <button type="button" class="primary" disabled={serverUnreachable()} onClick={() => setOpen({ kind: "new" })}>
-          <Icon name="plus" /> New project
-        </button>
+        <div class="page-head-actions">
+          <button type="button" class="quiet" disabled={serverUnreachable() || importing()} onClick={pickArchive}>
+            <Icon name="upload" /> {importing() ? "Importing…" : "Import archive"}
+          </button>
+          <button type="button" class="primary" disabled={serverUnreachable()} onClick={() => setOpen({ kind: "new" })}>
+            <Icon name="plus" /> New project
+          </button>
+        </div>
       </div>
+      <Show when={importError()}>
+        {(msg) => (
+          <p class="form-error" role="alert">
+            {msg()}
+          </p>
+        )}
+      </Show>
       <Show when={oidcError}>
         {(msg) => (
           <p class="form-error" role="alert">
@@ -114,9 +157,14 @@ export function Projects(props: { user: User }): JSX.Element {
         <Match when={list()!.length === 0}>
           <div class="blank">
             <p>A project is a set of Typst files that you and others write together, with a live preview of the pages.</p>
-            <button type="button" class="primary" onClick={() => setOpen({ kind: "new" })}>
-              Start a project
-            </button>
+            <div class="blank-actions">
+              <button type="button" class="primary" onClick={() => setOpen({ kind: "new" })}>
+                Start a project
+              </button>
+              <button type="button" class="quiet" disabled={importing()} onClick={pickArchive}>
+                {importing() ? "Importing…" : "Import archive"}
+              </button>
+            </div>
           </div>
         </Match>
         <Match when={true}>

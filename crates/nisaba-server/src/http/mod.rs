@@ -15,6 +15,7 @@
 //! sync endpoint writes to.
 
 mod account;
+mod archive;
 mod checkpoints;
 mod files;
 mod invitations;
@@ -418,9 +419,12 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("admin_fonts_list", get(files::admin_fonts_list)),
         ("projects_list", get(projects::list)),
         ("project_create", post(projects::create)),
+        ("project_import", post(archive::import_new)),
         ("project_get", get(projects::get)),
         ("project_update", patch(projects::rename)),
         ("project_delete", delete(projects::delete)),
+        ("project_archive", get(archive::export)),
+        ("project_replace_import", post(archive::import_replace)),
         ("members_list", get(projects::members)),
         ("member_add", post(projects::add_member)),
         ("member_update", patch(projects::set_role)),

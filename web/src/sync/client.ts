@@ -36,10 +36,10 @@ export type Link =
   /**
    * The client stopped and will not connect again in this visit.
    * `signed-out`: 4401. `removed`: 4004. `full`: 4130. `failed`: three
-   * malformed frames in a row. `updated`: 4400. `reason` is the server's
-   * sentence, when it sent one.
+   * malformed frames in a row. `updated`: 4400. `replaced`: 4409. `reason`
+   * is the server's sentence, when it sent one.
    */
-  | { kind: "ended"; why: "signed-out" | "removed" | "full" | "failed" | "updated"; reason: string }
+  | { kind: "ended"; why: "signed-out" | "removed" | "full" | "failed" | "updated" | "replaced"; reason: string }
 
 export interface SyncStatus {
   link: Link
@@ -76,7 +76,7 @@ export const VERIFY_TIMEOUT_MS = 10_000
 /** What the client needs from the browser. Tests pass their own. */
 export interface ClientHost {
   openLog(): Promise<DeviceLog>
-  socket(): WebSocket
+  socket(epoch?: string): WebSocket
   setTimeout(f: () => void, ms: number): unknown
   clearTimeout(handle: unknown): void
   now(): number
@@ -89,7 +89,10 @@ export interface ClientHost {
 export function browserHost(user: string, project: string): ClientHost {
   return {
     openLog: () => DeviceLog.open(user, project),
-    socket: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/sync/${encodeURIComponent(project)}`),
+    socket: (epoch?: string) => {
+      const base = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/sync/${encodeURIComponent(project)}`
+      return new WebSocket(epoch ? `${base}?epoch=${encodeURIComponent(epoch)}` : base)
+    },
     setTimeout: (f, ms) => setTimeout(f, ms),
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     now: () => Date.now(),
@@ -146,6 +149,7 @@ export class SyncClient {
   private lastHeard = 0
   private connectSeq = 0
   private stopped = false
+  private epoch: string | undefined
   private readonly listeners = new Set<(status: SyncStatus) => void>()
   private readonly presenceListeners = new Set<(state: Uint8Array) => void>()
 
@@ -161,6 +165,7 @@ export class SyncClient {
   async start(): Promise<void> {
     try {
       this.device = await this.host.openLog()
+      this.epoch = await this.device.getEpoch()
       const { keys, blobs } = await this.device.load()
       for (const key of keys) this.read.add(key)
       if (blobs.length > 0) {
@@ -258,6 +263,11 @@ export class SyncClient {
       this.flush()
     }
     this.emit()
+  }
+
+  /** Records the project's epoch if this client does not already hold one. */
+  noteEpoch(epoch: string): void {
+    if (!this.epoch && epoch) this.epoch = epoch
   }
 
   /** Connects now instead of at the end of the backoff. */
@@ -387,7 +397,7 @@ export class SyncClient {
 
   private openSocket(): void {
     if (this.stopped) return
-    const ws = this.host.socket()
+    const ws = this.host.socket(this.epoch)
     const parts = new Assembler()
     ws.binaryType = "arraybuffer"
     this.ws = ws
@@ -442,6 +452,8 @@ export class SyncClient {
         return this.end("removed", reason)
       case Close.signedOut:
         return this.end("signed-out", reason)
+      case Close.replaced:
+        return this.end("replaced", reason)
       case Close.forbidden:
         // The role no longer allows writing. Read on; the changes stay here.
         this.access = "read"

@@ -252,6 +252,9 @@ pub struct Project {
     /// The last change to its document or name, to the minute, in seconds
     /// since 1970. The list is sorted by it, newest first.
     pub updated_at: i64,
+    /// Random token that changes only when an archive import replaces the
+    /// project's document.
+    pub epoch: String,
 }
 
 /// `POST /api/projects`.
@@ -629,6 +632,35 @@ pub struct ExportQuery {
     /// Default `pdf`.
     #[serde(default)]
     pub standard: Option<Standard>,
+}
+
+/// The query of `GET /api/projects/{project}/archive.zip`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveQuery {
+    /// Include `history.loro` with full edit history. Default `true`.
+    #[serde(default)]
+    pub history: Option<bool>,
+}
+
+/// The query of `POST /api/projects/import`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportProjectQuery {
+    /// Optional project name override (1 to 200 characters). Defaults to the
+    /// name stored in `nisaba.json`.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The query of `GET /sync/{project}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncQuery {
+    /// The project epoch held in the client's device log. When present and
+    /// different from the server's current epoch, the socket closes with 4409.
+    #[serde(default)]
+    pub epoch: Option<String>,
 }
 
 /// The text of a document with tracked changes (DESIGN.md section 5).
