@@ -110,7 +110,16 @@ function navigateTwice(page: Page): void {
       return await goto(url, { timeout: 10_000, ...options })
     } catch (error) {
       if (!(error instanceof Error) || !/Timeout/.test(error.message)) throw error
-      if (page.url() === url && (await page.evaluate(() => document.readyState).catch(() => "")) === "complete") return null
+      const sameTarget = (() => {
+        try {
+          const cur = new URL(page.url())
+          const want = new URL(url)
+          return cur.origin === want.origin && cur.pathname === want.pathname
+        } catch {
+          return page.url() === url
+        }
+      })()
+      if (sameTarget && (await page.evaluate(() => document.readyState).catch(() => "")) === "complete") return null
       return goto(url, options)
     }
   }
