@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { Session, User } from "./api.gen"
 
-const alice: User = { id: "u-alice", name: "Alice", email: "alice@example.org", is_admin: false }
-const bob: User = { id: "u-bob", name: "Bob", email: "bob@example.org", is_admin: false }
+const alice: User = { id: "u-alice", name: "Alice", email: "alice@example.org", is_admin: false, has_password: true }
+const bob: User = { id: "u-bob", name: "Bob", email: "bob@example.org", is_admin: false, has_password: true }
 
 function makeSession(user: User | null): Session {
-  return { user, expires_at: null, setup_needed: false, setup_code_needed: false }
+  return { user, expires_at: null, setup_needed: false, setup_code_needed: false, oidc_enabled: false }
 }
 
 class FakeBroadcastChannel {

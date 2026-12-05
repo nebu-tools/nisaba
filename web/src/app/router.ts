@@ -14,6 +14,8 @@ export type Route =
   | { screen: "workspace"; project: string; file: string | undefined }
   | { screen: "account" }
   | { screen: "admin" }
+  | { screen: "invite"; token: string }
+  | { screen: "reset"; token: string }
   | { screen: "missing" }
 
 export function parseRoute(pathname: string, search = ""): Route {
@@ -21,6 +23,12 @@ export function parseRoute(pathname: string, search = ""): Route {
   if (parts.length === 0) return { screen: "projects" }
   if (parts[0] === "p" && parts.length === 2) {
     return { screen: "workspace", project: decodeURIComponent(parts[1]!), file: new URLSearchParams(search).get("file") ?? undefined }
+  }
+  if (parts[0] === "invite" && parts.length === 2) {
+    return { screen: "invite", token: decodeURIComponent(parts[1]!) }
+  }
+  if (parts[0] === "reset" && parts.length === 2) {
+    return { screen: "reset", token: decodeURIComponent(parts[1]!) }
   }
   if (parts.length === 1 && parts[0] === "account") return { screen: "account" }
   if (parts.length === 1 && parts[0] === "admin") return { screen: "admin" }

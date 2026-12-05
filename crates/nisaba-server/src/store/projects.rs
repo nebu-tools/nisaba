@@ -336,6 +336,7 @@ mod tests {
                         email: format!("{id}@example.org"),
                         name: id.into(),
                         is_admin: false,
+                        has_password: true,
                     },
                     "x",
                 )

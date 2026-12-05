@@ -24,7 +24,9 @@
 mod accounts;
 mod assets;
 mod checkpoints;
+mod invitations;
 mod log;
+mod oidc;
 mod projects;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +39,8 @@ use crate::access::Grants;
 
 pub use accounts::{SessionInfo, Setup, new_id};
 pub use assets::is_hash;
+pub use invitations::{InvitationRefusal, ResetRefusal};
+pub use oidc::OidcConfig;
 pub use projects::Refusal;
 
 const SCHEMA: &str = r"
@@ -48,6 +52,14 @@ CREATE TABLE IF NOT EXISTS users (
   is_admin INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS identities (
+  issuer TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (issuer, subject)
+);
+CREATE INDEX IF NOT EXISTS identities_user ON identities(user_id);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash BLOB PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -55,6 +67,28 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS invitations (
+  id TEXT PRIMARY KEY,
+  token_hash BLOB NOT NULL UNIQUE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('owner','editor','commenter','viewer')),
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER,
+  used_by TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS invitations_project ON invitations(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS password_resets (
+  id TEXT PRIMARY KEY,
+  token_hash BLOB NOT NULL UNIQUE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS password_resets_user ON password_resets(user_id);
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -238,6 +272,7 @@ impl Store {
              PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
         )?;
         writer.execute_batch(SCHEMA)?;
+        migrate_users_nullable_password(&writer)?;
         let reader = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -316,6 +351,46 @@ impl Store {
             Ok(ids)
         })
     }
+}
+
+/// Migrates an older `users` table where `password_hash` had `NOT NULL` so
+/// OIDC-only accounts can store `password_hash = NULL`, preserving all rows and
+/// foreign keys.
+fn migrate_users_nullable_password(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
+    let mut needs_migration = false;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?)))?;
+    for row in rows {
+        let (name, notnull) = row?;
+        if name == "password_hash" && notnull != 0 {
+            needs_migration = true;
+        }
+    }
+    drop(stmt);
+    if !needs_migration {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let result = conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE users_new (
+           id TEXT PRIMARY KEY,
+           email TEXT NOT NULL UNIQUE,
+           name TEXT NOT NULL,
+           password_hash TEXT,
+           is_admin INTEGER NOT NULL DEFAULT 0,
+           created_at INTEGER NOT NULL
+         );
+         INSERT INTO users_new (id, email, name, password_hash, is_admin, created_at)
+         SELECT id, email, name, password_hash, is_admin, created_at FROM users;
+         DROP TABLE users;
+         ALTER TABLE users_new RENAME TO users;
+         COMMIT;",
+    );
+    let fk_on = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    result?;
+    fk_on?;
+    Ok(())
 }
 
 /// Takes the data directory's lock, or says which process holds it.

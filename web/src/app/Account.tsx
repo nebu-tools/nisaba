@@ -61,24 +61,33 @@ export function Account(props: { user: User }): JSX.Element {
 
       <section aria-labelledby="account-password">
         <h2 id="account-password">Password</h2>
-        <form ref={(el) => (passwordForm = el)} onSubmit={password.submit} novalidate>
-          <Field form={password} name="current_password" label="Current password" type="password" required autocomplete="current-password" />
-          <Field
-            form={password}
-            name="new_password"
-            label="New password"
-            type="password"
-            hint={`At least ${LIMITS.passwordMinChars} characters. Changing it signs out your other devices.`}
-            required
-            autocomplete="new-password"
-          />
-          <Submit form={password}>Change password</Submit>
-          <Show when={saved() === "password"}>
-            <span class="done" role="status">
-              Password changed. Your other devices are signed out.
-            </span>
-          </Show>
-        </form>
+        <Show
+          when={props.user.has_password}
+          fallback={
+            <p class="hint">
+              This account signs in with single sign-on and has no local password. An administrator can create a password-reset link if you need a local password.
+            </p>
+          }
+        >
+          <form ref={(el) => (passwordForm = el)} onSubmit={password.submit} novalidate>
+            <Field form={password} name="current_password" label="Current password" type="password" required autocomplete="current-password" />
+            <Field
+              form={password}
+              name="new_password"
+              label="New password"
+              type="password"
+              hint={`At least ${LIMITS.passwordMinChars} characters. Changing it signs out your other devices.`}
+              required
+              autocomplete="new-password"
+            />
+            <Submit form={password}>Change password</Submit>
+            <Show when={saved() === "password"}>
+              <span class="done" role="status">
+                Password changed. Your other devices are signed out.
+              </span>
+            </Show>
+          </form>
+        </Show>
       </section>
 
       <section aria-labelledby="account-theme">

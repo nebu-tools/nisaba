@@ -45,6 +45,13 @@ pub const SESSION_RENEW_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// ...and never lasts beyond this after sign-in.
 pub const SESSION_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
 
+/// How long an invitation or password-reset link stays valid.
+pub const INVITATION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long an OIDC authorization state stays valid.
+pub const OIDC_STATE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Maximum number of pending OIDC authorization states kept in memory.
+pub const OIDC_STATE_MAX: usize = 1024;
+
 /// The largest package archive the server downloads or stores.
 pub const PACKAGE_MAX: usize = nisaba_compile_core::packages::PACKAGE_MAX;
 /// The most bytes a package may unpack to.

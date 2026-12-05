@@ -13,6 +13,7 @@ import { call } from "./api"
 import { LIMITS, type Project } from "./api.gen"
 import { Frame } from "./Frame"
 import { Members, roleLabel } from "./Members"
+import { consumeOidcError } from "./oidc"
 import { follow, navigate, projectPath } from "./router"
 import { serverUnreachable } from "./session"
 import type { User } from "./api.gen"
@@ -26,6 +27,7 @@ type Open =
   | { kind: "leave"; project: Project }
 
 export function Projects(props: { user: User }): JSX.Element {
+  const oidcError = consumeOidcError()
   const [list, { refetch }] = createResource(
     () => !serverUnreachable(),
     (reachable) => (reachable ? call("projects_list") : Promise.resolve(undefined)),
@@ -71,6 +73,13 @@ export function Projects(props: { user: User }): JSX.Element {
           <Icon name="plus" /> New project
         </button>
       </div>
+      <Show when={oidcError}>
+        {(msg) => (
+          <p class="form-error" role="alert">
+            {msg()}
+          </p>
+        )}
+      </Show>
       <Switch>
         <Match when={serverUnreachable()}>
           <Show when={(held() ?? []).length > 0} fallback={<p class="empty">This device holds no project. Projects open here once the server can be reached.</p>}>

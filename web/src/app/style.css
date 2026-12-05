@@ -2595,3 +2595,73 @@ button.small {
 .diff-text {
   flex: 1 0 auto;
 }
+
+/* ---- Invitations, Reset & OIDC -------------------------------------- */
+
+.sso-block {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--fg);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.button-link:hover {
+  border-color: var(--muted);
+}
+
+.mode-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.invite-box {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.invite-section {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.inline-invite-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.inline-invite-form .field {
+  margin: 0;
+}
+
+.copy-link-box {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.copy-link-box input {
+  flex: 1 1 0;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}

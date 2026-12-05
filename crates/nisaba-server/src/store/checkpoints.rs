@@ -171,6 +171,7 @@ mod tests {
             email: email.into(),
             name: name.into(),
             is_admin: false,
+            has_password: true,
         }
     }
 

@@ -3,10 +3,11 @@
  * fonts (DESIGN.md sections 6 and 8).
  */
 import { For, Show, createMemo, createResource, createSignal, type JSX } from "solid-js"
-import { call } from "./api"
-import { LIMITS, type AdminFont, type CachedPackage, type User } from "./api.gen"
+import { ApiFailure, call } from "./api"
+import { LIMITS, type AdminFont, type CachedPackage, type PasswordResetLink, type User } from "./api.gen"
 import { Frame } from "./Frame"
-import { Confirm, Field, Submit, createForm } from "./ui"
+import { refreshSession } from "./session"
+import { Confirm, Dialog, Field, Submit, createForm, when } from "./ui"
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -50,11 +51,59 @@ export function Admin(props: { user: User }): JSX.Element {
     props.user.is_admin ? call("admin_packages_list") : undefined,
   )
   const [fonts] = createResource(() => (props.user.is_admin ? call("admin_fonts_list") : undefined))
+  const [oidc, { refetch: refetchOidc }] = createResource(() =>
+    props.user.is_admin ? call("admin_oidc_get") : undefined,
+  )
 
   const [deleting, setDeleting] = createSignal<User>()
   const [made, setMade] = createSignal<User>()
+  const [resetDialog, setResetDialog] = createSignal<{ user: User; link: PasswordResetLink }>()
+  const [resetError, setResetError] = createSignal<string>()
+  const [copiedReset, setCopiedReset] = createSignal(false)
   const [deletingPackage, setDeletingPackage] = createSignal<CachedPackage>()
   const [addedPackage, setAddedPackage] = createSignal<CachedPackage>()
+  const [oidcSaved, setOidcSaved] = createSignal(false)
+  const [removingOidc, setRemovingOidc] = createSignal(false)
+
+  const makeResetLink = async (target: User): Promise<void> => {
+    setResetError(undefined)
+    setCopiedReset(false)
+    try {
+      const link = await call("user_reset_link", { params: { user: target.id } })
+      setResetDialog({ user: target, link })
+    } catch (error) {
+      setResetError(error instanceof ApiFailure ? error.message : String(error))
+    }
+  }
+
+  const copyResetUrl = async (url: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedReset(true)
+    } catch {
+      // Clipboard may be unavailable; the URL input stays selectable.
+    }
+  }
+
+  const oidcForm = createForm({
+    fields: ["issuer", "client_id", "client_secret"],
+    submit: async (v) => {
+      setOidcSaved(false)
+      const secret = (v.client_secret ?? "").trim()
+      const clearSecret = v.clear_client_secret === "on"
+      await call("admin_oidc_put", {
+        body: {
+          issuer: (v.issuer ?? "").trim(),
+          client_id: (v.client_id ?? "").trim(),
+          ...(secret ? { client_secret: secret } : clearSecret ? { client_secret: "" } : {}),
+          open_signup: v.open_signup === "on",
+        },
+      })
+      setOidcSaved(true)
+      await refetchOidc()
+      await refreshSession()
+    },
+  })
 
   let formElement!: HTMLFormElement
   const form = createForm({
@@ -101,6 +150,11 @@ export function Admin(props: { user: User }): JSX.Element {
               {(users.error as Error).message}
             </p>
           </Show>
+          <Show when={resetError()}>
+            <p class="form-error" role="alert">
+              {resetError()}
+            </p>
+          </Show>
           <ul class="rows accounts" aria-label="Accounts">
             <For each={users()}>
               {(u) => (
@@ -113,6 +167,9 @@ export function Admin(props: { user: User }): JSX.Element {
                     <span class="row-sub">{u.email}</span>
                   </span>
                   <span class="role">{u.is_admin ? "Administrator" : "Member"}</span>
+                  <button type="button" class="quiet" onClick={() => void makeResetLink(u)}>
+                    Reset link<span class="sr-only"> for {u.name}</span>
+                  </button>
                   <button type="button" class="quiet" disabled={u.id === props.user.id} onClick={() => setDeleting(u)}>
                     Delete<span class="sr-only"> {u.name}</span>
                   </button>
@@ -141,6 +198,80 @@ export function Admin(props: { user: User }): JSX.Element {
               </Show>
             </form>
           </div>
+        </section>
+
+        <section aria-labelledby="oidc-heading" class="admin-section">
+          <h2 id="oidc-heading">Single sign-on (OIDC)</h2>
+          <Show when={oidc.error}>
+            <p class="form-error" role="alert">
+              {(oidc.error as Error).message}
+            </p>
+          </Show>
+          <Show when={oidc()}>
+            {(cfg) => (
+              <div class="narrow-section">
+                <p class="hint">
+                  Optional OpenID Connect sign-in using Authorization Code + PKCE. Configure your provider's redirect URI to{" "}
+                  <code>{`${location.origin}/api/oidc/callback`}</code>.
+                </p>
+                <form onSubmit={oidcForm.submit} novalidate>
+                  <Field
+                    form={oidcForm}
+                    name="issuer"
+                    label="Issuer URL"
+                    placeholder="https://idp.example.org"
+                    value={cfg().issuer}
+                    required
+                    autocomplete="off"
+                    spellcheck={false}
+                  />
+                  <Field
+                    form={oidcForm}
+                    name="client_id"
+                    label="Client ID"
+                    value={cfg().client_id}
+                    required
+                    autocomplete="off"
+                    spellcheck={false}
+                  />
+                  <Field
+                    form={oidcForm}
+                    name="client_secret"
+                    label="Client secret"
+                    type="password"
+                    placeholder={cfg().client_secret_set ? "Saved — leave blank to keep" : "Optional for public PKCE clients"}
+                    hint={
+                      cfg().client_secret_set
+                        ? "Leave blank to keep the existing client secret."
+                        : "Optional for public PKCE clients; required for confidential clients."
+                    }
+                    autocomplete="new-password"
+                  />
+                  <Show when={cfg().client_secret_set}>
+                    <label class="check">
+                      <input type="checkbox" name="clear_client_secret" /> Remove saved client secret (public PKCE client)
+                    </label>
+                  </Show>
+                  <label class="check">
+                    <input type="checkbox" name="open_signup" checked={cfg().open_signup} /> Allow open sign-up without an invitation
+                  </label>
+                  <div class="button-row">
+                    <Submit form={oidcForm}>Save OIDC settings</Submit>
+                    <Show when={cfg().enabled}>
+                      <button type="button" class="quiet" onClick={() => setRemovingOidc(true)}>
+                        Remove OIDC
+                      </button>
+                    </Show>
+                  </div>
+                  <Show when={oidcSaved()}>
+                    <span class="done" role="status">
+                      OIDC settings saved.
+                    </span>
+                  </Show>
+                </form>
+              </div>
+            )}
+          </Show>
         </section>
 
         <section aria-labelledby="packages-heading" class="admin-section">
@@ -278,6 +409,51 @@ export function Admin(props: { user: User }): JSX.Element {
             )}
           </Show>
         </section>
+      </Show>
+
+      <Show when={resetDialog()}>
+        {(dlg) => (
+          <Dialog title={`Password-reset link for ${dlg().user.name}`} onClose={() => setResetDialog(undefined)} wide>
+            <p class="hint">
+              Send this one-time link to <strong>{dlg().user.email}</strong>. It expires {when(dlg().link.expires_at)} and signs out all existing sessions once used.
+            </p>
+            <div class="copy-link-box">
+              <label class="sr-only" for="reset-link-url">
+                Password-reset URL
+              </label>
+              <input
+                id="reset-link-url"
+                type="text"
+                readonly
+                value={dlg().link.url}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <button type="button" class="primary" onClick={() => void copyResetUrl(dlg().link.url)}>
+                {copiedReset() ? "Copied" : "Copy link"}
+              </button>
+            </div>
+            <div class="dialog-actions">
+              <button type="button" onClick={() => setResetDialog(undefined)}>
+                Done
+              </button>
+            </div>
+          </Dialog>
+        )}
+      </Show>
+
+      <Show when={removingOidc()}>
+        <Confirm
+          title="Remove single sign-on (OIDC)?"
+          text="Clears the OIDC issuer, client ID, and client secret. Users who signed in only with OIDC will need a password-reset link or OIDC re-enabled to sign in."
+          action="Remove OIDC"
+          onClose={() => setRemovingOidc(false)}
+          run={async () => {
+            setOidcSaved(false)
+            await call("admin_oidc_delete")
+            await refetchOidc()
+            await refreshSession()
+          }}
+        />
       </Show>
 
       <Show when={deleting()}>

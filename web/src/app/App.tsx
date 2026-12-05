@@ -11,7 +11,9 @@ import { Match, Show, Suspense, Switch, lazy, type JSX } from "solid-js"
 import { Account } from "./Account"
 import { Admin } from "./Admin"
 import { Frame } from "./Frame"
+import { Invite } from "./Invite"
 import { Projects } from "./Projects"
+import { ResetPassword } from "./ResetPassword"
 import { follow, route } from "./router"
 import { refreshSession, session } from "./session"
 import { Setup, SignIn } from "./SignIn"
@@ -25,9 +27,18 @@ export function App(): JSX.Element {
     return s.kind === "ready" ? s : undefined
   }
   const user = () => ready()?.session.user ?? undefined
+  const oidcEnabled = () => ready()?.session.oidc_enabled ?? false
   const workspace = (): { project: string; file: string | undefined } | undefined => {
     const r = route()
     return r.screen === "workspace" ? r : undefined
+  }
+  const inviteRoute = (): { token: string } | undefined => {
+    const r = route()
+    return r.screen === "invite" ? r : undefined
+  }
+  const resetRoute = (): { token: string } | undefined => {
+    const r = route()
+    return r.screen === "reset" ? r : undefined
   }
   return (
     <Switch>
@@ -53,8 +64,14 @@ export function App(): JSX.Element {
       <Match when={ready()?.session.setup_needed}>
         <Setup codeNeeded={ready()!.session.setup_code_needed} />
       </Match>
+      <Match when={inviteRoute()}>
+        {(inv) => <Invite token={inv().token} user={user()} oidcEnabled={oidcEnabled()} />}
+      </Match>
+      <Match when={resetRoute()}>
+        {(rst) => <ResetPassword token={rst().token} />}
+      </Match>
       <Match when={!user()}>
-        <SignIn />
+        <SignIn oidcEnabled={oidcEnabled()} />
       </Match>
       {/* A new project, or another person, is a new workspace. */}
       <Match when={workspace()}>

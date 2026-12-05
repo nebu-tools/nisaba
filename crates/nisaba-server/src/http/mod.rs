@@ -17,6 +17,8 @@
 mod account;
 mod checkpoints;
 mod files;
+mod invitations;
+mod oidc;
 mod projects;
 mod socket;
 mod valid;
@@ -33,7 +35,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, delete, get, patch, post};
+use axum::routing::{MethodRouter, delete, get, patch, post, put};
 use serde::de::DeserializeOwned;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{Predicate as _, SizeAbove};
@@ -52,6 +54,7 @@ use crate::sync::Rooms;
 /// What [`App::new`] needs beyond the store.
 pub struct Options {
     pub public: PublicAddress,
+    pub allow_insecure_http: bool,
     pub exporter: Exporter,
     /// The memory all unfinished multi-part updates may hold together.
     pub transfer_bytes: usize,
@@ -69,10 +72,12 @@ struct Inner {
     store: Store,
     rooms: Rooms,
     public: PublicAddress,
+    allow_insecure_http: bool,
     exporter: Exporter,
     passwords: Passwords,
     packages: Packages,
     fonts: Fonts,
+    oidc_pending: crate::oidc::PendingAuthStore,
     sockets: Mutex<HashMap<String, usize>>,
     /// How many sync sockets are open, for a stop that waits for them.
     open_sockets: tokio::sync::watch::Sender<usize>,
@@ -94,10 +99,12 @@ impl App {
                 rooms: Rooms::new(store.clone(), options.transfer_bytes),
                 store,
                 public: options.public,
+                allow_insecure_http: options.allow_insecure_http,
                 exporter: options.exporter,
                 passwords,
                 packages,
                 fonts,
+                oidc_pending: crate::oidc::PendingAuthStore::default(),
                 sockets: Mutex::default(),
                 open_sockets: tokio::sync::watch::channel(0).0,
                 stopping,
@@ -397,6 +404,14 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("users_list", get(account::users)),
         ("user_create", post(account::create_user)),
         ("user_delete", delete(account::delete_user)),
+        ("user_reset_link", post(invitations::create_reset_link)),
+        ("password_reset_get", get(invitations::get_reset)),
+        ("password_reset_complete", post(invitations::complete_reset)),
+        ("admin_oidc_get", get(oidc::get_config)),
+        ("admin_oidc_put", put(oidc::put_config)),
+        ("admin_oidc_delete", delete(oidc::delete_config)),
+        ("oidc_start", get(oidc::start)),
+        ("oidc_callback", get(oidc::callback)),
         ("admin_packages_list", get(files::admin_packages_list)),
         ("admin_package_add", post(files::admin_package_add)),
         ("admin_package_delete", delete(files::admin_package_delete)),
@@ -410,6 +425,11 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("member_add", post(projects::add_member)),
         ("member_update", patch(projects::set_role)),
         ("member_remove", delete(projects::remove_member)),
+        ("invitations_list", get(invitations::list)),
+        ("invitation_create", post(invitations::create)),
+        ("invitation_revoke", delete(invitations::revoke)),
+        ("invitation_get", get(invitations::get)),
+        ("invitation_accept", post(invitations::accept)),
         ("files", get(files::files)),
         ("checkpoints_list", get(checkpoints::list)),
         ("checkpoint_create", post(checkpoints::create)),
@@ -560,11 +580,11 @@ async fn security_headers(State(app): State<App>, request: Request, next: Next) 
 }
 
 /// Logs each request: method, path without its query, status and time. The
-/// query is left out because it may hold a file name. Failures of the
-/// server are logged as warnings, the rest at debug level.
+/// query is left out because it may hold a file name or OIDC code, and
+/// secret token segments in invitation or reset paths are redacted.
 async fn log_request(request: Request, next: Next) -> Response {
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let path = redact_log_path(request.uri().path());
     let started = Instant::now();
     let response = next.run(request).await;
     let status = response.status().as_u16();
@@ -575,6 +595,25 @@ async fn log_request(request: Request, next: Next) -> Response {
         tracing::debug!(%method, path, status, ms, "request");
     }
     response
+}
+
+fn redact_log_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/api/invitations/") {
+        return match rest.split_once('/') {
+            Some((_, tail)) => format!("/api/invitations/<redacted>/{tail}"),
+            None => "/api/invitations/<redacted>".into(),
+        };
+    }
+    if path.starts_with("/api/password-resets/") {
+        return "/api/password-resets/<redacted>".into();
+    }
+    if path.starts_with("/invite/") {
+        return "/invite/<redacted>".into();
+    }
+    if path.starts_with("/reset/") {
+        return "/reset/<redacted>".into();
+    }
+    path.to_owned()
 }
 
 #[cfg(test)]

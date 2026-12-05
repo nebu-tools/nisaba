@@ -164,6 +164,9 @@ struct Fixture {
     keeper_id: String,
     project: String,
     checkpoint: String,
+    invitation_id: String,
+    invitation_token: String,
+    reset_token: String,
     hash: String,
     font: String,
 }
@@ -192,6 +195,9 @@ async fn fixture(op: &str) -> Fixture {
             admin,
             project: String::new(),
             checkpoint: String::new(),
+            invitation_id: String::new(),
+            invitation_token: String::new(),
+            reset_token: String::new(),
             hash: String::new(),
             font: String::new(),
         };
@@ -237,6 +243,41 @@ async fn fixture(op: &str) -> Fixture {
         .await
         .unwrap();
     let checkpoint = cp["id"].as_str().unwrap().to_owned();
+    let inv: Value = admin
+        .post(format!("{base}/api/projects/{project}/invitations"))
+        .json(&json!({"role": "editor"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let invitation_id = inv["id"].as_str().unwrap().to_owned();
+    let invitation_token = inv["url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let rst: Value = admin
+        .post(format!(
+            "{base}/api/admin/users/{}/reset-link",
+            ids["keeper@example.org"]
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reset_token = rst["url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
     let res = admin
         .post(format!("{base}/api/projects/{project}/members"))
         .json(&json!({"email": "keeper@example.org", "role": "viewer"}))
@@ -273,6 +314,9 @@ async fn fixture(op: &str) -> Fixture {
         keeper_id: ids["keeper@example.org"].clone(),
         project,
         checkpoint,
+        invitation_id,
+        invitation_token,
+        reset_token,
         hash,
         font,
     }
@@ -297,6 +341,24 @@ fn fill(path: &str, f: &Fixture, missing: bool) -> String {
             "00000000000000000000000000000000"
         } else {
             &f.checkpoint
+        },
+    )
+    .replace(
+        "{invitation}",
+        if missing {
+            "0000000000000000"
+        } else {
+            &f.invitation_id
+        },
+    )
+    .replace(
+        "{token}",
+        if missing {
+            "missing-token-value"
+        } else if path.contains("/password-resets/") {
+            &f.reset_token
+        } else {
+            &f.invitation_token
         },
     )
     .replace("{user}", if missing { nobody } else { &f.keeper_id })
@@ -426,6 +488,7 @@ async fn error_is_described(doc: &Value, op: &Op, res: reqwest::Response, want: 
     assert_eq!(u64::from(status), described, "{} {what}", op.name);
 }
 
+#[expect(clippy::too_many_lines, reason = "checks every error and success path")]
 async fn check(doc: &Value, op: &Op) {
     let f = fixture(&op.name).await;
     let base = f.server.base.clone();
@@ -449,6 +512,16 @@ async fn check(doc: &Value, op: &Op) {
         error_is_described(doc, op, res, "invalid_request", "without an upgrade").await;
         let res = call(&f, op, &f.admin, None, &path, None).await;
         error_is_described(doc, op, res, "cross_origin", "from another origin").await;
+        return;
+    }
+
+    if matches!(op.name.as_str(), "oidc_start" | "oidc_callback") {
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let res = call(&f, op, &no_redirect, own, &path, None).await;
+        assert_eq!(res.status().as_u16(), 302, "{} expected 302", op.name);
         return;
     }
 
@@ -562,7 +635,7 @@ fn the_validator_refuses_a_wrong_shape() {
     assert!(
         validate(
             &user,
-            &json!({"id": "1", "email": "e", "name": "n", "is_admin": false}),
+            &json!({"id": "1", "email": "e", "name": "n", "is_admin": false, "has_password": true}),
             &doc,
             "u"
         )
@@ -570,7 +643,7 @@ fn the_validator_refuses_a_wrong_shape() {
     );
     for bad in [
         json!({"id": "1", "email": "e", "name": "n"}),
-        json!({"id": 1, "email": "e", "name": "n", "is_admin": false}),
+        json!({"id": 1, "email": "e", "name": "n", "is_admin": false, "has_password": true}),
         json!([]),
     ] {
         assert!(validate(&user, &bad, &doc, "u").is_err(), "{bad}");

@@ -43,17 +43,21 @@ export function HistoryPanel(props: {
   const [revertError, setRevertError] = createSignal<string>()
 
   let nameInput: HTMLInputElement | undefined
+  let listEpoch = 0
 
   const loadList = async (): Promise<void> => {
+    const epoch = ++listEpoch
     setLoading(true)
     setError(undefined)
     try {
       const list = await call("checkpoints_list", { params: { project: props.project } })
+      if (epoch !== listEpoch) return
       setCheckpoints(list)
     } catch (err) {
+      if (epoch !== listEpoch) return
       setError(err instanceof ApiFailure ? err.message : "Could not load checkpoints.")
     } finally {
-      setLoading(false)
+      if (epoch === listEpoch) setLoading(false)
     }
   }
 
@@ -110,8 +114,10 @@ export function HistoryPanel(props: {
         params: { project: props.project },
         body: { name: trimmed },
       })
+      listEpoch++
+      setLoading(false)
       setName("")
-      setCheckpoints((prev) => [cp, ...prev])
+      setCheckpoints((prev) => [cp, ...prev.filter((item) => item.id !== cp.id)])
       props.onSaved(cp)
     } catch (err) {
       setSaveError(err instanceof ApiFailure ? err.message : "Could not save checkpoint.")

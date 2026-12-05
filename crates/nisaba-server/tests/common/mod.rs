@@ -187,6 +187,7 @@ pub fn account(dir: &std::path::Path, email: &str, admin: bool) -> String {
         email: email.to_owned(),
         name: email.split('@').next().unwrap_or(email).to_owned(),
         is_admin: admin,
+        has_password: true,
     };
     store.create_account(&user, &hash).unwrap().unwrap();
     user.id
@@ -591,6 +592,7 @@ impl InProcess {
             store.clone(),
             nisaba_server::http::Options {
                 public,
+                allow_insecure_http: false,
                 exporter,
                 transfer_bytes: 256 << 20,
                 passwords: nisaba_server::passwords::Cost::default(),

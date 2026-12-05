@@ -3,6 +3,7 @@ import { Show, type JSX } from "solid-js"
 import { call } from "./api"
 import { LIMITS } from "./api.gen"
 import { Frame } from "./Frame"
+import { consumeOidcError } from "./oidc"
 import { refreshSession } from "./session"
 import { Field, Submit, createForm } from "./ui"
 
@@ -56,7 +57,8 @@ export function Setup(props: { codeNeeded: boolean }): JSX.Element {
   )
 }
 
-export function SignIn(): JSX.Element {
+export function SignIn(props: { oidcEnabled?: boolean }): JSX.Element {
+  const oidcError = consumeOidcError()
   const form = createForm({
     fields: ["email", "password"],
     fieldOf: { wrong_credentials: "password" },
@@ -68,12 +70,26 @@ export function SignIn(): JSX.Element {
   return (
     <Frame narrow>
       <h1>Sign in</h1>
+      <Show when={oidcError}>
+        {(msg) => (
+          <p class="form-error" role="alert">
+            {msg()}
+          </p>
+        )}
+      </Show>
       <form onSubmit={form.submit} novalidate>
         <Field form={form} name="email" label="Email" type="email" required autocomplete="username" autofocus />
         <Field form={form} name="password" label="Password" type="password" required autocomplete="current-password" />
         <Submit form={form}>Sign in</Submit>
       </form>
-      <p class="hint after-form">The administrator of this server makes accounts. Ask them if you have none.</p>
+      <Show when={props.oidcEnabled}>
+        <div class="sso-block">
+          <a class="button-link" href="/api/oidc/start">
+            Sign in with SSO
+          </a>
+        </div>
+      </Show>
+      <p class="hint after-form">The administrator of this server makes accounts, or a project owner can send you an invitation link.</p>
     </Frame>
   )
 }

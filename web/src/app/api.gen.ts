@@ -3,6 +3,33 @@
 // Regenerate: NISABA_WRITE_API=1 cargo test -p nisaba-server --lib api
 
 /**
+ * `POST /api/invitations/{token}/accept`.
+ *
+ * When already signed in, all fields may be omitted. When signed out, set `mode`
+ * to `register` (with `email`, `password` and optional `name`) or `login`
+ * (with `email` and `password`).
+ */
+export type AcceptInvitation = {
+  email?: string | null
+  mode?: AcceptMode | null
+  name?: string | null
+  password?: string | null
+}
+
+/**
+ * How a signed-out visitor accepts an invitation.
+ */
+export type AcceptMode = "register" | "login"
+
+/**
+ * Answer of `POST /api/invitations/{token}/accept`.
+ */
+export type AcceptedInvitation = {
+  project_id: string
+  role: Role
+}
+
+/**
  * `PATCH /api/account`.
  */
 export type AccountChange = {
@@ -41,6 +68,17 @@ export type AdminFont = {
 export type AdminFonts = {
   bundled: Array<AdminFont>
   custom: Array<AdminFont>
+}
+
+/**
+ * `GET /api/admin/oidc` and `PUT /api/admin/oidc`: OIDC configuration without the secret.
+ */
+export type AdminOidc = {
+  client_id: string
+  client_secret_set: boolean
+  enabled: boolean
+  issuer: string
+  open_signup: boolean
 }
 
 /**
@@ -194,6 +232,37 @@ export type CheckpointRestoreResult = {
 }
 
 /**
+ * `POST /api/password-resets/{token}`: completes a password reset.
+ */
+export type CompletePasswordReset = {
+  /**
+   * At least 8 characters.
+   */
+  password: string
+}
+
+/**
+ * Answer of `POST /api/projects/{project}/invitations`. The `url` is shown once.
+ */
+export type CreatedInvitation = {
+  /**
+   * Seconds since 1970.
+   */
+  created_at: number
+  /**
+   * Seconds since 1970.
+   */
+  expires_at: number
+  id: string
+  project_id: string
+  role: Role
+  /**
+   * One-time invitation URL to share with the invitee.
+   */
+  url: string
+}
+
+/**
  * `POST /api/login`.
  */
 export type Credentials = {
@@ -205,7 +274,7 @@ export type Credentials = {
  * The stable error codes. `ERROR_STATUS` gives the HTTP status of each,
  * and the API description what each means.
  */
-export type ErrorCode = "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "wrong_setup_code" | "cross_origin" | "forbidden" | "not_found" | "method_not_allowed" | "setup_done" | "email_taken" | "already_member" | "last_owner" | "sole_owner" | "last_admin" | "payload_too_large" | "project_full" | "range_not_satisfiable" | "compile_failed" | "export_out_of_memory" | "export_out_of_time" | "too_many_attempts" | "internal" | "package_unavailable" | "busy" | "try_again" | "export_busy" | "exports_off" | "stopping" | "web_client_missing" | "storage_full"
+export type ErrorCode = "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "wrong_setup_code" | "cross_origin" | "forbidden" | "not_found" | "method_not_allowed" | "setup_done" | "email_taken" | "already_member" | "last_owner" | "sole_owner" | "last_admin" | "invitation_expired" | "invitation_used" | "reset_expired" | "reset_used" | "payload_too_large" | "project_full" | "range_not_satisfiable" | "compile_failed" | "export_out_of_memory" | "export_out_of_time" | "too_many_attempts" | "internal" | "package_unavailable" | "busy" | "try_again" | "export_busy" | "exports_off" | "stopping" | "web_client_missing" | "storage_full"
 
 export type ExportMode = "sandboxed" | "unsandboxed" | "off"
 
@@ -300,6 +369,50 @@ export type ImportFile = {
 }
 
 /**
+ * One invitation in `GET /api/projects/{project}/invitations`. Holds no token or hash.
+ */
+export type Invitation = {
+  /**
+   * Seconds since 1970.
+   */
+  created_at: number
+  created_by: string | null
+  created_by_name: string | null
+  /**
+   * Seconds since 1970.
+   */
+  expires_at: number
+  id: string
+  project_id: string
+  role: Role
+  status: InvitationStatus
+  /**
+   * Seconds since 1970, when accepted.
+   */
+  used_at: number | null
+  used_by: string | null
+}
+
+/**
+ * `GET /api/invitations/{token}`: public metadata for an invitation link.
+ */
+export type InvitationInfo = {
+  /**
+   * Seconds since 1970.
+   */
+  expires_at: number
+  project_id: string
+  project_name: string
+  role: Role
+  status: InvitationStatus
+}
+
+/**
+ * Lifecycle state of an invitation link.
+ */
+export type InvitationStatus = "valid" | "expired" | "used"
+
+/**
  * One member of a project.
  */
 export type Member = {
@@ -336,6 +449,13 @@ export type NewCheckpoint = {
 }
 
 /**
+ * `POST /api/projects/{project}/invitations`: creates a single-use invite link.
+ */
+export type NewInvitation = {
+  role: Role
+}
+
+/**
  * `POST /api/projects/{project}/members`: adds the account with this
  * email.
  */
@@ -359,6 +479,38 @@ export type NewProject = {
 }
 
 /**
+ * Query of `GET /api/oidc/callback`.
+ */
+export type OidcCallbackQuery = {
+  code?: string | null
+  error?: string | null
+  error_description?: string | null
+  iss?: string | null
+  state?: string | null
+}
+
+/**
+ * Query of `GET /api/oidc/start`.
+ */
+export type OidcStartQuery = {
+  invite?: string | null
+}
+
+/**
+ * `PUT /api/admin/oidc`: configures or updates OIDC single sign-on.
+ */
+export type OidcUpdate = {
+  client_id: string
+  /**
+   * Optional. Omit to keep an existing secret (or configure a public PKCE client);
+   * pass an empty string to clear a saved secret.
+   */
+  client_secret?: string | null
+  issuer: string
+  open_signup?: boolean
+}
+
+/**
  * `POST /api/admin/packages`: pre-downloads and caches a package by spec.
  */
 export type PackageAddRequest = {
@@ -377,6 +529,32 @@ export type PasswordChange = {
    * At least 8 characters.
    */
   new_password: string
+}
+
+/**
+ * `GET /api/password-resets/{token}`: public info for a valid password-reset link.
+ */
+export type PasswordResetInfo = {
+  /**
+   * Seconds since 1970.
+   */
+  expires_at: number
+  user_name: string
+}
+
+/**
+ * Answer of `POST /api/admin/users/{user}/reset-link`. The `url` is shown once.
+ */
+export type PasswordResetLink = {
+  /**
+   * Seconds since 1970.
+   */
+  expires_at: number
+  id: string
+  /**
+   * One-time password-reset URL to send to the account holder.
+   */
+  url: string
 }
 
 /**
@@ -459,6 +637,10 @@ export type Session = {
    */
   expires_at: number | null
   /**
+   * Whether OIDC single sign-on is configured on this server.
+   */
+  oidc_enabled: boolean
+  /**
    * Setup asks for the code the server printed to its log.
    */
   setup_code_needed: boolean
@@ -499,6 +681,10 @@ export type Standard = "pdf" | "pdf-a-2b"
  */
 export type User = {
   email: string
+  /**
+   * Whether this account has a local password set.
+   */
+  has_password: boolean
   id: string
   /**
    * Server administrators manage accounts. Being one gives no access to
@@ -575,6 +761,22 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
    * The server would have no administrator left.
    */
   last_admin: 409,
+  /**
+   * This invitation has expired.
+   */
+  invitation_expired: 410,
+  /**
+   * This invitation has already been used.
+   */
+  invitation_used: 410,
+  /**
+   * This password-reset link has expired.
+   */
+  reset_expired: 410,
+  /**
+   * This password-reset link has already been used.
+   */
+  reset_used: 410,
   /**
    * The request body is larger than this route takes.
    */
@@ -823,6 +1025,42 @@ export interface Routes {
     errors: "not_signed_in" | "forbidden" | "not_found" | "internal"
   }
   /**
+   * Disables OIDC single sign-on and clears its stored settings.
+   */
+  admin_oidc_delete: {
+    method: "DELETE"
+    path: "/api/admin/oidc"
+    auth: "admin"
+    query: never
+    body: never
+    reply: { 204: void }
+    errors: "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "internal"
+  }
+  /**
+   * Reads OIDC single sign-on settings without revealing the client secret.
+   */
+  admin_oidc_get: {
+    method: "GET"
+    path: "/api/admin/oidc"
+    auth: "admin"
+    query: never
+    body: never
+    reply: { 200: AdminOidc }
+    errors: "not_signed_in" | "forbidden" | "not_found" | "internal"
+  }
+  /**
+   * Configures or updates OIDC single sign-on. Omit client_secret to keep an existing secret or configure a public PKCE client; pass an empty string to clear a saved secret.
+   */
+  admin_oidc_put: {
+    method: "PUT"
+    path: "/api/admin/oidc"
+    auth: "admin"
+    query: never
+    body: OidcUpdate
+    reply: { 200: AdminOidc }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal"
+  }
+  /**
    * The server's package download policy and cached Typst packages.
    */
   admin_packages_list: {
@@ -895,6 +1133,18 @@ export interface Routes {
     errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "sole_owner" | "last_admin" | "internal"
   }
   /**
+   * Creates a single-use password-reset link for an account, valid for seven days.
+   */
+  user_reset_link: {
+    method: "POST"
+    path: "/api/admin/users/{user}/reset-link"
+    auth: "admin"
+    query: never
+    body: never
+    reply: { 201: PasswordResetLink }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "internal"
+  }
+  /**
    * Whether the server can read its database. Answers 503 with the same body while it cannot, and while it stops.
    */
   health: {
@@ -905,6 +1155,30 @@ export interface Routes {
     body: never
     reply: { 200: Health; 503: Health }
     errors: "internal"
+  }
+  /**
+   * Public metadata for an invitation link: project name, role, expiry and status.
+   */
+  invitation_get: {
+    method: "GET"
+    path: "/api/invitations/{token}"
+    auth: "anyone"
+    query: never
+    body: never
+    reply: { 200: InvitationInfo }
+    errors: "invalid_request" | "not_found" | "internal"
+  }
+  /**
+   * Consumes a single-use invitation link: joins as the signed-in user, or registers/signs in a local account and joins the project.
+   */
+  invitation_accept: {
+    method: "POST"
+    path: "/api/invitations/{token}/accept"
+    auth: "anyone"
+    query: never
+    body: AcceptInvitation
+    reply: { 200: AcceptedInvitation }
+    errors: "invalid_request" | "invalid_field" | "wrong_credentials" | "cross_origin" | "not_found" | "email_taken" | "invitation_expired" | "invitation_used" | "payload_too_large" | "too_many_attempts" | "internal" | "busy"
   }
   /**
    * Signs in and sets the session cookie.
@@ -941,6 +1215,54 @@ export interface Routes {
     body: never
     reply: { 204: void }
     errors: "not_signed_in" | "cross_origin" | "internal"
+  }
+  /**
+   * Completes OIDC sign-in after redirect from the identity provider.
+   */
+  oidc_callback: {
+    method: "GET"
+    path: "/api/oidc/callback"
+    auth: "anyone"
+    query: OidcCallbackQuery
+    body: never
+    reply: { 302: void }
+    errors: "invalid_request" | "internal"
+  }
+  /**
+   * Starts OIDC authorization code + PKCE sign-in by redirecting to the identity provider.
+   */
+  oidc_start: {
+    method: "GET"
+    path: "/api/oidc/start"
+    auth: "anyone"
+    query: OidcStartQuery
+    body: never
+    reply: { 302: void }
+    errors: "invalid_request" | "internal"
+  }
+  /**
+   * Checks a password-reset link and returns the account name and expiry.
+   */
+  password_reset_get: {
+    method: "GET"
+    path: "/api/password-resets/{token}"
+    auth: "anyone"
+    query: never
+    body: never
+    reply: { 200: PasswordResetInfo }
+    errors: "invalid_request" | "not_found" | "reset_expired" | "reset_used" | "internal"
+  }
+  /**
+   * Consumes a password-reset link, sets a new password, ends all existing sessions and sync sockets (4401), and starts a fresh session.
+   */
+  password_reset_complete: {
+    method: "POST"
+    path: "/api/password-resets/{token}"
+    auth: "anyone"
+    query: never
+    body: CompletePasswordReset
+    reply: { 200: User }
+    errors: "invalid_request" | "invalid_field" | "cross_origin" | "not_found" | "reset_expired" | "reset_used" | "payload_too_large" | "internal" | "busy"
   }
   /**
    * The projects the caller is a member of, most recently changed first.
@@ -1099,6 +1421,42 @@ export interface Routes {
     errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
   }
   /**
+   * Lists active and recent invitations for the project without tokens or hashes.
+   */
+  invitations_list: {
+    method: "GET"
+    path: "/api/projects/{project}/invitations"
+    auth: "owner"
+    query: never
+    body: never
+    reply: { 200: Array<Invitation> }
+    errors: "invalid_request" | "not_signed_in" | "forbidden" | "not_found" | "internal"
+  }
+  /**
+   * Creates a single-use invitation link for a role, valid for seven days.
+   */
+  invitation_create: {
+    method: "POST"
+    path: "/api/projects/{project}/invitations"
+    auth: "owner"
+    query: never
+    body: NewInvitation
+    reply: { 201: CreatedInvitation }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal"
+  }
+  /**
+   * Revokes an unused invitation for the project.
+   */
+  invitation_revoke: {
+    method: "DELETE"
+    path: "/api/projects/{project}/invitations/{invitation}"
+    auth: "owner"
+    query: never
+    body: never
+    reply: { 204: void }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "invitation_used" | "internal"
+  }
+  /**
    * The members of a project, sorted by name.
    */
   members_list: {
@@ -1226,16 +1584,26 @@ export const ROUTES = {
   account_update: { method: "PATCH", path: "/api/account" },
   password_change: { method: "POST", path: "/api/account/password" },
   admin_fonts_list: { method: "GET", path: "/api/admin/fonts" },
+  admin_oidc_delete: { method: "DELETE", path: "/api/admin/oidc" },
+  admin_oidc_get: { method: "GET", path: "/api/admin/oidc" },
+  admin_oidc_put: { method: "PUT", path: "/api/admin/oidc" },
   admin_packages_list: { method: "GET", path: "/api/admin/packages" },
   admin_package_add: { method: "POST", path: "/api/admin/packages" },
   admin_package_delete: { method: "DELETE", path: "/api/admin/packages/{namespace}/{name}/{version}" },
   users_list: { method: "GET", path: "/api/admin/users" },
   user_create: { method: "POST", path: "/api/admin/users" },
   user_delete: { method: "DELETE", path: "/api/admin/users/{user}" },
+  user_reset_link: { method: "POST", path: "/api/admin/users/{user}/reset-link" },
   health: { method: "GET", path: "/api/health" },
+  invitation_get: { method: "GET", path: "/api/invitations/{token}" },
+  invitation_accept: { method: "POST", path: "/api/invitations/{token}/accept" },
   login: { method: "POST", path: "/api/login" },
   logout: { method: "POST", path: "/api/logout" },
   logout_everywhere: { method: "POST", path: "/api/logout-everywhere" },
+  oidc_callback: { method: "GET", path: "/api/oidc/callback" },
+  oidc_start: { method: "GET", path: "/api/oidc/start" },
+  password_reset_get: { method: "GET", path: "/api/password-resets/{token}" },
+  password_reset_complete: { method: "POST", path: "/api/password-resets/{token}" },
   projects_list: { method: "GET", path: "/api/projects" },
   project_create: { method: "POST", path: "/api/projects" },
   project_delete: { method: "DELETE", path: "/api/projects/{project}" },
@@ -1249,6 +1617,9 @@ export const ROUTES = {
   checkpoint_restore: { method: "POST", path: "/api/projects/{project}/checkpoints/{checkpoint}/restore" },
   export: { method: "GET", path: "/api/projects/{project}/export.pdf" },
   files: { method: "GET", path: "/api/projects/{project}/files" },
+  invitations_list: { method: "GET", path: "/api/projects/{project}/invitations" },
+  invitation_create: { method: "POST", path: "/api/projects/{project}/invitations" },
+  invitation_revoke: { method: "DELETE", path: "/api/projects/{project}/invitations/{invitation}" },
   members_list: { method: "GET", path: "/api/projects/{project}/members" },
   member_add: { method: "POST", path: "/api/projects/{project}/members" },
   member_remove: { method: "DELETE", path: "/api/projects/{project}/members/{user}" },
