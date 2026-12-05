@@ -61,6 +61,9 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 const ownerOf = (user: string, project: string): string => `${user}/${project}`
 
 export class DeviceLog {
+  /** Marks the entries this page wrote, so it can tell them from another tab's. */
+  private readonly tab = crypto.randomUUID()
+
   private constructor(
     private readonly db: IDBDatabase,
     private readonly user: string,
@@ -86,20 +89,20 @@ export class DeviceLog {
     return ownerOf(this.user, this.project)
   }
 
-  /** Every entry of this project, oldest first, with its key. */
-  async load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[] }> {
+  /** Every entry of this project, oldest first, with its key and whether this page wrote it. */
+  async load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[] }> {
     const index = this.db.transaction("log").objectStore("log").index("owner")
     const [keys, rows] = await Promise.all([
       request(index.getAllKeys(this.owner)),
-      request(index.getAll(this.owner) as IDBRequest<{ bytes: Uint8Array }[]>),
+      request(index.getAll(this.owner) as IDBRequest<{ bytes: Uint8Array; tab?: string }[]>),
     ])
-    return { keys, blobs: rows.map((row) => row.bytes) }
+    return { keys, blobs: rows.map((row) => row.bytes), own: rows.map((row) => row.tab === this.tab) }
   }
 
   /** Adds one update and resolves with its key once it is on disk. */
   async append(bytes: Uint8Array): Promise<IDBValidKey> {
     const tx = this.db.transaction("log", "readwrite")
-    const added = request(tx.objectStore("log").add({ owner: this.owner, bytes: bytes.slice() }))
+    const added = request(tx.objectStore("log").add({ owner: this.owner, bytes: bytes.slice(), tab: this.tab }))
     await done(tx)
     return added
   }
@@ -109,7 +112,7 @@ export class DeviceLog {
     const tx = this.db.transaction("log", "readwrite")
     const store = tx.objectStore("log")
     for (const key of keys) store.delete(key)
-    const added = request(store.add({ owner: this.owner, bytes: snapshot }))
+    const added = request(store.add({ owner: this.owner, bytes: snapshot, tab: this.tab }))
     await done(tx)
     return added
   }

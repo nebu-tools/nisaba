@@ -112,8 +112,8 @@ export class SyncClient {
   private appended = 0
   private compacting = false
   private compactPlanned = false
-  /** Device log keys this client wrote or read. Another tab's entries are not among them. */
-  private readonly known = new Set<IDBValidKey>()
+  /** The device log keys this client read at start. With the entries it wrote itself, these are the ones it holds. */
+  private readonly read = new Set<IDBValidKey>()
   private retry = 0
   private malformed = 0
   private link: Link = { kind: "connecting" }
@@ -139,7 +139,7 @@ export class SyncClient {
     try {
       this.device = await this.host.openLog()
       const { keys, blobs } = await this.device.load()
-      for (const key of keys) this.known.add(key)
+      for (const key of keys) this.read.add(key)
       if (blobs.length > 0) {
         this.doc.importBatch(blobs)
         if (blobs.length > COMPACT_AFTER) await this.compact(this.device)
@@ -267,8 +267,7 @@ export class SyncClient {
     this.pendingWrites++
     device
       .append(update)
-      .then((key) => {
-        this.known.add(key)
+      .then(() => {
         this.appended++
         this.compactWhenDue(device)
       })
@@ -291,21 +290,21 @@ export class SyncClient {
 
   /**
    * Replaces the entries in the log with one snapshot. An entry this client
-   * neither wrote nor read comes from another tab; it is imported first, so
-   * the snapshot holds it. An entry written while this runs stays in the log.
+   * neither wrote nor read at start comes from another tab; it is imported
+   * first, so the snapshot holds it. An entry written while this runs stays
+   * in the log.
    */
   private async compact(device: DeviceLog): Promise<void> {
     if (this.compacting || this.stopped) return
     this.compacting = true
     try {
-      const { keys, blobs } = await device.load()
+      const { keys, blobs, own } = await device.load()
       // Entries appended from here on count toward the next round.
       this.appended = 0
-      const foreign = blobs.filter((_, i) => !this.known.has(keys[i]!))
+      const foreign = blobs.filter((_, i) => !own[i] && !this.read.has(keys[i]!))
       if (foreign.length > 0) this.doc.importBatch(foreign)
-      const key = await device.compact(keys, this.doc.export({ mode: "snapshot" }))
-      for (const old of keys) this.known.delete(old)
-      this.known.add(key)
+      await device.compact(keys, this.doc.export({ mode: "snapshot" }))
+      this.read.clear()
     } catch (error) {
       // The entries stay; the next round, 50 entries on, tries again.
       this.appended = 0

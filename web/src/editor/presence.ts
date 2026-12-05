@@ -55,6 +55,7 @@ export class Presence {
   private readonly timer: ReturnType<typeof setInterval>
   private readonly cleanups: (() => void)[] = []
   private readonly listeners = new Set<() => void>()
+  private destroyed = false
 
   constructor(
     private readonly doc: LoroDoc,
@@ -88,6 +89,8 @@ export class Presence {
   }
 
   destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
     clearInterval(this.timer)
     this.store.delete(this.key)
     for (const cleanup of this.cleanups) cleanup()
@@ -153,7 +156,7 @@ class Caret extends WidgetType {
   override eq(other: Caret): boolean {
     return other.name === this.name && other.color === this.color
   }
-  toDOM(): HTMLElement {
+  toDOM(view: EditorView): HTMLElement {
     const caret = document.createElement("span")
     caret.className = `cm-remote-caret who-${this.color}`
     caret.setAttribute("aria-hidden", "true")
@@ -161,6 +164,11 @@ class Caret extends WidgetType {
     label.className = "cm-remote-name"
     label.textContent = this.name
     caret.append(label)
+    // A name that would run past the right edge of the text hangs to the left of its caret.
+    view.requestMeasure({
+      read: () => label.getBoundingClientRect().right > view.scrollDOM.getBoundingClientRect().right,
+      write: (past) => label.classList.toggle("cm-remote-name-left", past),
+    })
     return caret
   }
   override ignoreEvent(): boolean {

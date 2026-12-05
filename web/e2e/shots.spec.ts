@@ -25,6 +25,13 @@ const FILES = [
 
 type Theme = "light" | "dark"
 
+/** Presses "Try now", unless the client's own next try came first and the banner is gone. */
+const tryNow = (page: Page): Promise<void> =>
+  banner(page)
+    .getByRole("button", { name: "Try now" })
+    .click({ timeout: 3_000 })
+    .catch(() => {})
+
 async function scenes(world: World, theme: Theme, width: number, phone: boolean): Promise<void> {
   mkdirSync(DIR, { recursive: true })
   const size = { width, height: phone ? 800 : 800 }
@@ -196,16 +203,16 @@ async function scenes(world: World, theme: Theme, width: number, phone: boolean)
   await page.keyboard.type("Written while the server was away. ")
   await shot(page, "28-state-restarting-kept")
   await world.server.start()
-  await banner(page).getByRole("button", { name: "Try now" }).click()
+  await tryNow(page)
   await expect(saveState(page)).toHaveText("Saved")
   await world.server.kill()
   await expect(saveState(page)).toHaveText("Offline. Everything is saved.")
   await shot(page, "29-state-offline-saved")
-  await page.keyboard.type("And offline. ")
+  await typeAtEnd(page, " And offline.")
   await expect(banner(page)).toContainText("The server cannot be reached", { timeout: 20_000 })
   await shot(page, "30-state-offline-kept")
   await world.server.start()
-  await banner(page).getByRole("button", { name: "Try now" }).click()
+  await tryNow(page)
   await expect(saveState(page)).toHaveText("Saved")
   await page.close()
 
@@ -222,7 +229,7 @@ async function scenes(world: World, theme: Theme, width: number, phone: boolean)
   await benPage.close()
 
   // Close codes the server sends only in rare conditions, and the states before the first answer.
-  const coded = async (name: string, code: number | undefined, reason: string, edit: boolean): Promise<void> => {
+  const coded = async (name: string, code: number | undefined, reason: string, edit: boolean, line: RegExp): Promise<void> => {
     const p = await prepare(await ada.context.newPage())
     let armed = false
     await p.routeWebSocket(/\/sync\//, (ws) => {
@@ -238,21 +245,20 @@ async function scenes(world: World, theme: Theme, width: number, phone: boolean)
     await expect(saveState(p)).toHaveText("Saved")
     armed = true
     await p.reload()
+    await expect(saveState(p)).toBeVisible()
+    if (phone) await p.getByRole("button", { name: "Source" }).click()
     await expect(p.locator(".cm-content")).toBeVisible()
-    if (edit) {
-      await p.locator(".cm-content").click()
-      await p.keyboard.type("An unsent word. ")
-    }
-    await p.waitForTimeout(600)
+    if (edit) await typeAtEnd(p, "An unsent word. ")
+    await expect(saveState(p)).toHaveText(line, { timeout: 30_000 })
     await shot(p, name)
     await p.close()
   }
-  await coded("33-state-connecting", undefined, "", false)
-  await coded("34-state-busy", 1013, "another update holds the space; try again", true)
-  await coded("35-state-full", 4130, "the project is at its size limit", true)
-  await coded("36-state-signed-out", 4401, "your session expired; sign in again", true)
-  await coded("37-state-updated", 4400, "this server speaks protocol 3", false)
-  await coded("38-state-sync-failed", 4000, "malformed frame", true)
+  await coded("33-state-connecting", undefined, "", false, /Connecting/)
+  await coded("34-state-busy", 1013, "another update holds the space; try again", true, /busy/)
+  await coded("35-state-full", 4130, "the project is at its size limit", true, /full/)
+  await coded("36-state-signed-out", 4401, "your session expired; sign in again", true, /Signed out/)
+  await coded("37-state-updated", 4400, "this server speaks protocol 3", false, /Reload needed/)
+  await coded("38-state-sync-failed", 4000, "malformed frame", true, /Sync failed/)
 
   // Saving, and saving that the server has not confirmed.
   const slow = await prepare(await ada.context.newPage())
@@ -266,8 +272,8 @@ async function scenes(world: World, theme: Theme, width: number, phone: boolean)
   await slow.goto(`${world.base}/p/${project.id}`)
   await expect(saveState(slow)).toHaveText("Saved")
   dropAcks = true
-  await slow.locator(".cm-content").click()
-  await slow.keyboard.type("Waiting. ")
+  if (phone) await slow.getByRole("button", { name: "Source" }).click()
+  await typeAtEnd(slow, " Waiting.")
   await expect(saveState(slow)).toHaveText("Saving…")
   await shot(slow, "39-state-saving")
   await expect(saveState(slow)).toHaveText("Saving… the server has not confirmed yet", { timeout: 20_000 })
@@ -287,8 +293,8 @@ async function scenes(world: World, theme: Theme, width: number, phone: boolean)
   await unsafe.goto(`${world.base}/p/${project.id}`)
   await expect(saveState(unsafe)).toHaveText("Saved")
   hold = true
-  await unsafe.locator(".cm-content").click()
-  await unsafe.keyboard.type("Only in memory. ")
+  if (phone) await unsafe.getByRole("button", { name: "Source" }).click()
+  await typeAtEnd(unsafe, " Only in memory.")
   await expect(saveState(unsafe)).toHaveText("Not saved on this device")
   await shot(unsafe, "41-state-not-on-device")
   await unsafe.close()

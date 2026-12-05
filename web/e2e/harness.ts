@@ -92,6 +92,24 @@ export interface ProjectInfo {
   name: string
 }
 
+/**
+ * On a busy machine, about one navigation in thirty of a new Firefox page is never reported to Playwright:
+ * the page loads and syncs, and `goto` waits until the test's time is over, also with `waitUntil: "commit"`.
+ * So a navigation that is not reported within 10 s is made once more.
+ */
+function navigateTwice(page: Page): void {
+  const goto = page.goto.bind(page)
+  page.goto = async (url, options) => {
+    try {
+      return await goto(url, { timeout: 10_000, ...options })
+    } catch (error) {
+      if (!(error instanceof Error) || !/Timeout/.test(error.message)) throw error
+      if (page.url() === url && (await page.evaluate(() => document.readyState).catch(() => "")) === "complete") return null
+      return goto(url, options)
+    }
+  }
+}
+
 export class World {
   constructor(
     readonly server: Server,
@@ -107,6 +125,7 @@ export class World {
   async context(): Promise<BrowserContext> {
     const context = await this.browser.newContext({ ...this.options, baseURL: this.base })
     this.contexts.push(context)
+    context.on("page", navigateTwice)
     return context
   }
 

@@ -961,6 +961,12 @@ a.row-main:hover .row-title {
   white-space: nowrap;
 }
 
+.save-line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .save-state .dot {
   flex: none;
   width: 8px;
@@ -1375,10 +1381,10 @@ a.row-main:hover .row-title {
 }
 
 .problem {
-  display: grid;
-  grid-template-columns: minmax(0, 12rem) minmax(0, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   justify-content: flex-start;
-  gap: 10px;
+  gap: 0 12px;
   width: 100%;
   padding: 3px 12px;
   border: 0;
@@ -1399,6 +1405,11 @@ span.problem {
 
 button.problem:hover {
   background: var(--line);
+}
+
+.problem-text {
+  flex: 1 1 14rem;
+  min-width: 0;
 }
 
 .problem-where {
@@ -1473,10 +1484,15 @@ button.problem:hover {
 
 .cm-remote-caret {
   position: relative;
+  display: inline-block;
+  height: 1.25em;
   margin-left: -1px;
+  margin-right: -1px;
   border-left: 2px solid var(--who);
+  vertical-align: text-bottom;
 }
 
+/* The name sits above the line, like a flag on the caret, and leaves the line's own text readable. */
 .cm-remote-name {
   position: absolute;
   z-index: 5;
@@ -1489,6 +1505,12 @@ button.problem:hover {
   font: 600 10.5px/1.5 var(--sans);
   white-space: nowrap;
   pointer-events: none;
+}
+
+.cm-remote-name-left {
+  right: -2px;
+  left: auto;
+  border-radius: 3px 3px 0;
 }
 
 .cm-editor .cm-search {
@@ -1683,6 +1705,14 @@ button.problem:hover {
   .inline-fields {
     flex-direction: column;
     gap: 0;
+  }
+
+  .members > li {
+    flex-wrap: wrap;
+  }
+
+  .members .row-main {
+    flex-basis: 100%;
   }
 
   h1 {

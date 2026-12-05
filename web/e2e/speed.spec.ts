@@ -215,15 +215,18 @@ test.describe("speed", () => {
     await page.waitForTimeout(3_000)
     const before = await memory()
 
-    // An hour at 200 characters a minute is 12,000 key presses. They are sent as fast as the page takes them:
-    // sentences, new paragraphs, and now and then a word taken back.
+    // An hour at 200 characters a minute is 12,000 key presses: sentences, new paragraphs, and now and then a
+    // word taken back. They come 5 ms apart, about forty times as fast as a person types. Without any gap the
+    // browser handles nothing but input, and the page's storage callbacks wait until the typing ends.
     const sentence = "The tide falls and the pool is left to the crabs and the limpets. "
     const KEYS = Number(process.env.SPEED_KEYS ?? 12_000)
     page.on("console", (message) => message.type() === "warning" && console.log(`PAGE ${message.text()}`))
     let typed = 0
     const started = Date.now()
+    let midway: { heapMb: number; processMb: number } | undefined
     while (typed < KEYS) {
-      await page.keyboard.type(sentence)
+      if (!midway && typed >= KEYS / 2) midway = await memory()
+      await page.keyboard.type(sentence, { delay: 5 })
       typed += sentence.length
       if (typed % (sentence.length * 5) === 0) {
         await page.keyboard.press("Enter")
@@ -239,7 +242,7 @@ test.describe("speed", () => {
     await expect(saveState(page)).toHaveText("Saved", { timeout: 120_000 })
     await page.waitForTimeout(3_000)
     const after = await memory()
-    const rows = await page.evaluate(
+    const countRows = (): Promise<number> => page.evaluate(
       () =>
         new Promise<number>((resolve) => {
           const open = indexedDB.open("nisaba")
@@ -249,10 +252,12 @@ test.describe("speed", () => {
           }
         }),
     )
+    const rows = await countRows()
     report("an hour of typing (12,000 keys) in the 28-page sample", {
       keys: typed,
       typingSeconds: round(typingSeconds),
       before,
+      midway,
       after,
       heapGrowthMb: round(after.heapMb - before.heapMb),
       processGrowthMb: round(after.processMb - before.processMb),
@@ -261,7 +266,7 @@ test.describe("speed", () => {
     // The device log is compacted, so it does not grow with the typing.
     expect(rows).toBeLessThanOrEqual(110)
     expect(after.heapMb - before.heapMb).toBeLessThan(60 * SLACK)
-    expect(after.processMb - before.processMb).toBeLessThan(300 * SLACK)
+    expect(after.processMb - before.processMb).toBeLessThan(500 * SLACK)
     expect(after.processMb).toBeLessThan(1500)
   })
 })

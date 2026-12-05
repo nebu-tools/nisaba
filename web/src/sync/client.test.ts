@@ -45,8 +45,11 @@ class FakeLog {
   rows = new Map<number, Uint8Array>()
   next = 0
   compactions = 0
-  load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[] }> {
-    return Promise.resolve({ keys: [...this.rows.keys()], blobs: [...this.rows.values()] })
+  /** Keys of entries another tab wrote. */
+  foreign = new Set<number>()
+  load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[] }> {
+    const keys = [...this.rows.keys()]
+    return Promise.resolve({ keys, blobs: [...this.rows.values()], own: keys.map((k) => !this.foreign.has(k)) })
   }
   /** Set to make every write fail, as a full or broken IndexedDB does. */
   broken = false
@@ -449,7 +452,7 @@ describe("sync client", () => {
     const tab = new LoroDoc()
     tab.getText("t").insert(0, "from the other tab ")
     tab.commit()
-    await log.append(tab.export({ mode: "update" }))
+    log.foreign.add((await log.append(tab.export({ mode: "update" }))) as number)
     for (let i = 0; i < COMPACT_AFTER; i++) {
       type(client)
       await flush()

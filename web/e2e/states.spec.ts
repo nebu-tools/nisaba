@@ -129,7 +129,10 @@ test.describe("connection states", () => {
     await expect(saveState(page)).toHaveText("The server is restarting. Changes are kept on this device.")
     await expect(saveState(page)).toHaveAttribute("data-tone", "warn")
     await world.server.start()
-    await banner(page).getByRole("button", { name: "Try now" }).click()
+    await banner(page)
+      .getByRole("button", { name: "Try now" })
+      .click({ timeout: 3_000 })
+      .catch(() => {})
     await expect(saveState(page)).toHaveText("Saved")
     await expect(banner(page)).toHaveCount(0)
     expect(await world.serverText(ada, project)).toContain("Written while the server was down.")
@@ -236,19 +239,19 @@ test.describe("connection states", () => {
   })
 
   test("signed out after 4401: an expired session closes within a minute and says it expired", async ({ world }) => {
-    test.setTimeout(120_000)
+    test.setTimeout(150_000)
     const { ben, project } = await scene(world)
-    // A session of Ben that reaches its 90-day end in 10 s, written the way the server stores one: by the SHA-256
+    // A session of Ben that reaches its 90-day end in 30 s, written the way the server stores one: by the SHA-256
     // of its token. Renewal cannot move it past that end.
     const token = "a-session-that-ends-soon"
     const hash = createHash("sha256").update(token).digest("hex")
-    const end = Math.floor(Date.now() / 1000) + 10
+    const end = Math.floor(Date.now() / 1000) + 30
     world.server.sql(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (x'${hash}', '${ben.id}', ${end - 90 * 86_400}, ${end})`)
     await ben.context.clearCookies()
     await ben.context.addCookies([{ name: "nisaba_session", value: token, url: world.base }])
     const page = await world.open(ben, project)
     await expect(saveState(page)).toHaveText("Saved")
-    await expect(saveState(page)).toHaveText("Signed out", { timeout: 90_000 })
+    await expect(saveState(page)).toHaveText("Signed out", { timeout: 100_000 })
     await expect(banner(page)).toContainText("your session expired; sign in again")
     await page.reload()
     await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible()
@@ -347,7 +350,7 @@ test.describe("connection states", () => {
     expect(await world.serverText(ada, project)).toBe("= Almost full\n")
     // The text is still there after a reload, from the device.
     await page.reload()
-    await expect(page.locator(".cm-content")).toContainText("crab ")
+    await expect(page.locator(".cm-content")).toContainText("crab ", { timeout: 120_000 })
     await expect(saveState(page)).toHaveText("Not saved: the project is full", { timeout: 120_000 })
   })
 

@@ -39,7 +39,7 @@ export interface SearchResult {
 
 /** The most matches a search lists. */
 export const MATCH_LIMIT = 2000
-const PREVIEW_BEFORE = 40
+const PREVIEW_BEFORE = 14
 const PREVIEW_LENGTH = 160
 
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")

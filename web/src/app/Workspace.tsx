@@ -72,6 +72,12 @@ export function Workspace(props: { project: string; user: User; file: string | u
   const [showProblems, setShowProblems] = createSignal(true)
   const [open, setOpen] = createSignal<Open>()
   const [notice, setNotice] = createSignal<{ text: string; bad: boolean }>()
+  // Below 720 px the workspace shows one pane at a time (style.css).
+  const narrowQuery = matchMedia("(max-width: 719px)")
+  const [narrow, setNarrow] = createSignal(narrowQuery.matches)
+  const onNarrow = (): void => void setNarrow(narrowQuery.matches)
+  narrowQuery.addEventListener("change", onNarrow)
+  onCleanup(() => narrowQuery.removeEventListener("change", onNarrow))
 
   let editor: Editor | undefined
   let preview: Preview | undefined
@@ -88,7 +94,9 @@ export function Workspace(props: { project: string; user: User; file: string | u
   const cleanups: (() => void)[] = []
 
   const role = (): Role | undefined => project()?.role
-  const shown = createMemo(() => describe(status(), now(), since))
+  // The client reads until the role is known. That is not yet a role that forbids editing, so the top bar
+  // says what the connection does and not "Read-only".
+  const shown = createMemo(() => describe(role() || status().demoted ? status() : { ...status(), access: "write" }, now(), since))
   const ended = (): string | undefined => {
     const link = status().link
     return link.kind === "ended" ? link.why : undefined
@@ -344,9 +352,11 @@ export function Workspace(props: { project: string; user: User; file: string | u
     if (document.visibilityState === "visible" && !ended()) void loadProject()
   }
   const comeOnline = (): void => sync.retryNow()
+  const onPageHide = (): void => presence?.destroy()
 
   onMount(() => {
     window.addEventListener("beforeunload", beforeUnload)
+    window.addEventListener("pagehide", onPageHide)
     window.addEventListener("keydown", onKey, true)
     window.addEventListener("online", comeOnline)
     document.addEventListener("visibilitychange", refreshRole)
@@ -363,6 +373,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     })
     onCleanup(() => {
       window.removeEventListener("beforeunload", beforeUnload)
+      window.removeEventListener("pagehide", onPageHide)
       window.removeEventListener("keydown", onKey, true)
       window.removeEventListener("online", comeOnline)
       document.removeEventListener("visibilitychange", refreshRole)
@@ -418,7 +429,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
       setFiles(index.list())
       settleCurrent()
       // On a screen that shows the text, the keyboard starts in it.
-      if (matchMedia("(min-width: 720px)").matches && !document.querySelector("dialog[open]")) editor.focus()
+      if (!narrow() && !document.querySelector("dialog[open]")) editor.focus()
       // The text is on screen first. Handing every file to the typesetter is a task of its own.
       setTimeout(() => !gone && preview?.changed(), 0)
     })()
@@ -446,11 +457,11 @@ export function Workspace(props: { project: string; user: User; file: string | u
     <button
       type="button"
       class="rail-button"
-      aria-pressed={side() === which}
+      aria-pressed={side() === which && (!narrow() || pane() === "side")}
       aria-label={label}
       title={`${label} (${keyLabel(keys)})`}
       onClick={() => {
-        if (side() === which && pane() === "side") setSide(undefined)
+        if (side() === which && pane() === "side" && !narrow()) setSide(undefined)
         else showSide(which)
       }}
     >
@@ -484,9 +495,9 @@ export function Workspace(props: { project: string; user: User; file: string | u
           {currentFile()?.path}
         </span>
         <span class="grow" />
-        <span id="save-state" class="save-state" data-state={shown().state} data-tone={shown().tone}>
+        <span id="save-state" class="save-state" data-state={shown().state} data-tone={shown().tone} title={shown().line}>
           <span class="dot" aria-hidden="true" />
-          {shown().line}
+          <span class="save-line">{shown().line}</span>
         </span>
         <Show when={people().length > 0}>
           <ul class="people" aria-label="Also here">
