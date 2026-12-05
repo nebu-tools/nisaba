@@ -17,7 +17,8 @@ export interface TextRun {
   width: number
   height: number
   size: number
-  angle: number
+  /** 2x2 affine linear matrix `[a, b, c, d]` in CSS `matrix(a, b, c, d, 0, 0)` order. */
+  transform: [number, number, number, number]
 }
 
 export interface SourceLocation {

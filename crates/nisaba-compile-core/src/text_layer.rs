@@ -12,18 +12,18 @@ use crate::{Entry, ProjectWorld};
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TextRun {
     pub text: String,
-    /// Distance in pt from the page's left edge to the top-left of the run box.
+    /// Distance in pt from the page's left edge to the transformed top-left of the run box.
     pub x: f32,
-    /// Distance in pt from the page's top edge to the top-left of the run box.
+    /// Distance in pt from the page's top edge to the transformed top-left of the run box.
     pub y: f32,
-    /// Advance width in pt.
+    /// Un-transformed advance width in pt (transformed by `transform`).
     pub width: f32,
-    /// Box height in pt (ascender to descender).
+    /// Un-transformed box height in pt (ascender to descender; transformed by `transform`).
     pub height: f32,
-    /// Font size in pt.
+    /// Un-transformed font size in pt (transformed by `transform`).
     pub size: f32,
-    /// Rotation in radians (`0.0` for normal horizontal text).
-    pub angle: f32,
+    /// 2x2 affine linear matrix `[a, b, c, d]` (`[sx, ky, kx, sy]`) in CSS `matrix(a, b, c, d, 0, 0)` order.
+    pub transform: [f32; 4],
 }
 
 #[expect(
@@ -83,25 +83,22 @@ fn collect_text_runs(frame: &Frame, ts: Transform, out: &mut Vec<TextRun>) {
                 let raw_height = (ascender - descender).max(text.size);
                 let top_left = Point::new(Abs::zero(), -ascender).transform(item_ts);
 
-                let sx = item_ts.sx.get();
-                let ky = item_ts.ky.get();
-                let kx = item_ts.kx.get();
-                let sy = item_ts.sy.get();
-                let scale_x = sx.hypot(ky);
-                let scale_y = kx.hypot(sy);
-                let mut angle = ky.atan2(sx);
-                if angle.abs() < 1e-6 {
-                    angle = 0.0;
-                }
+                let clean = |v: f64| if v.abs() < 1e-6 { 0.0 } else { pt_f32(v) };
+                let transform = [
+                    clean(item_ts.sx.get()),
+                    clean(item_ts.ky.get()),
+                    clean(item_ts.kx.get()),
+                    clean(item_ts.sy.get()),
+                ];
 
                 out.push(TextRun {
                     text: text.text.to_string(),
                     x: pt_f32(top_left.x.to_pt()),
                     y: pt_f32(top_left.y.to_pt()),
-                    width: pt_f32(text.width().to_pt() * scale_x),
-                    height: pt_f32(raw_height.to_pt() * scale_y),
-                    size: pt_f32(text.size.to_pt() * scale_y),
-                    angle: pt_f32(angle),
+                    width: pt_f32(text.width().to_pt()),
+                    height: pt_f32(raw_height.to_pt()),
+                    size: pt_f32(text.size.to_pt()),
+                    transform,
                 });
             }
             FrameItem::Shape(..)
@@ -528,7 +525,7 @@ mod tests {
         c.write(
             "main.typ",
             FileContents::Text(
-                "= First Heading\n\n#box(inset: 8pt)[Grouped phrase]\n\n#rotate(90deg)[Turned]\n\n#pagebreak()\n\nSecond page text\n"
+                "= First Heading\n\n#box(inset: 8pt)[Grouped phrase]\n\n#rotate(90deg)[Turned]\n\n#scale(x: -100%)[Mirrored]\n\n#scale(x: 150%, y: 75%)[#rotate(30deg)[Sheared]]\n\n#pagebreak()\n\nSecond page text\n"
                     .into(),
             ),
         );
@@ -539,11 +536,31 @@ mod tests {
         let page0 = c.page_text(0);
         assert!(page0.iter().any(|r| r.text.contains("First")));
         assert!(page0.iter().any(|r| r.text.contains("Grouped")));
+
         let turned = page0.iter().find(|r| r.text.contains("Turned")).unwrap();
         assert!(
-            turned.angle.abs() > 1.0,
-            "expected rotated run to have non-zero angle, got {}",
-            turned.angle
+            turned.transform[1].abs() > 0.9 && turned.transform[2].abs() > 0.9,
+            "expected 90deg rotation matrix, got {:?}",
+            turned.transform
+        );
+
+        let mirrored = page0.iter().find(|r| r.text.contains("Mirrored")).unwrap();
+        let det_mirror = mirrored.transform[0] * mirrored.transform[3]
+            - mirrored.transform[1] * mirrored.transform[2];
+        assert!(
+            det_mirror < -0.5,
+            "expected reflection with negative determinant, got {:?} (det={det_mirror})",
+            mirrored.transform
+        );
+
+        let sheared = page0.iter().find(|r| r.text.contains("Sheared")).unwrap();
+        let [a, b, cx, d] = sheared.transform;
+        // Non-uniform scale followed by rotation produces non-orthogonal basis vectors (a*cx + b*d != 0).
+        let dot = a * cx + b * d;
+        assert!(
+            dot.abs() > 0.1,
+            "expected sheared non-orthogonal affine matrix, got {:?} (dot={dot})",
+            sheared.transform
         );
 
         for run in &page0 {

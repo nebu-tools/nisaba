@@ -502,7 +502,8 @@ export function Workspace(props: { project: string; user: User; file: string | u
     setShowPreview(true)
     setPane("preview")
     const found = await preview.jumpToSource(file.path, projectedOffset)
-    if (!found) say("No matching place in the preview for this position.")
+    if (found) previewElement.focus({ preventScroll: true })
+    else say("No matching place in the preview for this position.")
   }
   const showSide = (which: Side, then?: () => void): void => {
     setSide(which)

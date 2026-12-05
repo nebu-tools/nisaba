@@ -26,17 +26,19 @@ describe("preview jump helpers", () => {
     expect(pageScalePxPerPt(0, 595)).toBe(1)
 
     const layout = textRunLayout(
-      { text: "Hello", x: 59.5, y: 84.2, width: 40, height: 14, size: 11, angle: 0 },
+      { text: "Hello", x: 59.5, y: 84.2, width: 40, height: 14, size: 11, transform: [1, 0, 0, 1] },
       [595, 842],
     )
     expect(layout.leftPct).toBeCloseTo(10, 5)
     expect(layout.topPct).toBeCloseTo(10, 5)
     expect(layout.lineHeight).toBeCloseTo(14 / 11, 5)
-    expect(layout.angleRad).toBe(0)
+    expect(layout.transform).toEqual([1, 0, 0, 1])
 
-    expect(spanTransform(0, 1)).toBe("")
-    expect(spanTransform(0, 1.15)).toBe("scaleX(1.15)")
-    expect(spanTransform(Math.PI / 2, 0.9)).toBe(`rotate(${Math.PI / 2}rad) scaleX(0.9)`)
+    expect(spanTransform([1, 0, 0, 1], 1)).toBe("")
+    expect(spanTransform([1, 0, 0, 1], 1.15)).toBe("scaleX(1.15)")
+    expect(spanTransform([0, 1, -1, 0], 0.9)).toBe("matrix(0, 0.9, -1, 0, 0, 0)")
+    expect(spanTransform([-1, 0, 0, 1], 1.1)).toBe("matrix(-1.1, 0, 0, 1, 0, 0)")
+    expect(spanTransform([1.2, 0.4, -0.3, 0.8], 0.5)).toBe("matrix(0.6, 0.2, -0.3, 0.8, 0, 0)")
   })
 
   it("rejects stale compileIds", () => {

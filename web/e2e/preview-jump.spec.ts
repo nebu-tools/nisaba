@@ -79,8 +79,9 @@ test.describe("preview text layer and source/preview jumps", () => {
     await paletteInput.fill("Jump to preview")
     await page.keyboard.press("Enter")
 
-    // Preview should scroll down to page 2 and render `.preview-jump-marker` on page 2.
+    // Preview should scroll down to page 2, render `.preview-jump-marker`, and receive keyboard focus.
     await expect(page2.locator(".preview-jump-marker")).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator(".preview-scroll")).toBeFocused()
     await expect.poll(() => page.locator(".preview-scroll").evaluate((el) => el.scrollTop)).toBeGreaterThan(100)
   })
 })

@@ -43,13 +43,12 @@ export function pageScalePxPerPt(pageWidthPx: number, pageWidthPt: number): numb
 export function textRunLayout(
   run: TextRun,
   pageSize: [number, number],
-): { leftPct: number; topPct: number; lineHeight: number; angleRad: number } {
+): { leftPct: number; topPct: number; lineHeight: number; transform: [number, number, number, number] } {
   const [pageW, pageH] = pageSize
   const leftPct = pageW > 0 ? (run.x / pageW) * 100 : 0
   const topPct = pageH > 0 ? (run.y / pageH) * 100 : 0
   const lineHeight = run.height > 0 && run.size > 0 ? run.height / run.size : 1
-  const angleRad = Math.abs(run.angle) > 1e-4 ? run.angle : 0
-  return { leftPct, topPct, lineHeight, angleRad }
+  return { leftPct, topPct, lineHeight, transform: run.transform }
 }
 
 /**
@@ -60,12 +59,19 @@ export function isFreshCompile(requestCompileId: number, currentCompileId: numbe
   return requestCompileId > 0 && requestCompileId === currentCompileId
 }
 
-/** Builds a CSS `transform` string combining optional rotation and horizontal scale. */
-export function spanTransform(angleRad: number, scaleX: number): string {
-  const parts: string[] = []
-  if (Math.abs(angleRad) > 1e-4) parts.push(`rotate(${angleRad}rad)`)
-  if (Number.isFinite(scaleX) && scaleX > 0 && Math.abs(scaleX - 1) > 1e-3) {
-    parts.push(`scaleX(${scaleX})`)
+/**
+ * Builds a CSS `transform` string composing the Typst 2x2 affine matrix
+ * `[a, b, c, d]` with a local horizontal fit factor `scaleX`:
+ * `M * diag(scaleX, 1) = [a * scaleX, b * scaleX, c, d]`.
+ */
+export function spanTransform(matrix: [number, number, number, number], scaleX: number): string {
+  const sx = Number.isFinite(scaleX) && scaleX > 0 ? scaleX : 1
+  const a = matrix[0] * sx
+  const b = matrix[1] * sx
+  const c = matrix[2]
+  const d = matrix[3]
+  if (Math.abs(b) < 1e-4 && Math.abs(c) < 1e-4 && Math.abs(d - 1) < 1e-4 && a > 0) {
+    return Math.abs(a - 1) > 1e-3 ? `scaleX(${a})` : ""
   }
-  return parts.join(" ")
+  return `matrix(${a}, ${b}, ${c}, ${d}, 0, 0)`
 }

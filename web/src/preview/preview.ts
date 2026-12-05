@@ -315,10 +315,10 @@ export class Preview {
       div.append(layer)
     }
     const frag = document.createDocumentFragment()
-    const items: { span: HTMLSpanElement; run: TextRun; angleRad: number }[] = []
+    const items: { span: HTMLSpanElement; run: TextRun; transform: [number, number, number, number] }[] = []
     for (const run of runs) {
       if (!run.text) continue
-      const { leftPct, topPct, lineHeight, angleRad } = textRunLayout(run, pageSize)
+      const { leftPct, topPct, lineHeight, transform } = textRunLayout(run, pageSize)
       const span = document.createElement("span")
       span.textContent = run.text
       span.style.left = `${leftPct}%`
@@ -326,19 +326,19 @@ export class Preview {
       span.style.fontSize = `calc(${run.size} * var(--page-scale, 1) * 1px)`
       span.style.lineHeight = `${lineHeight}`
       frag.append(span)
-      items.push({ span, run, angleRad })
+      items.push({ span, run, transform })
     }
     layer.replaceChildren(frag)
 
-    // Batch-read unrotated layout widths, then write horizontal scale transforms.
+    // Batch-read untransformed layout widths, then write full affine CSS transforms.
     if (div.clientWidth > 0) {
       const measured = items.map(({ span }) => span.offsetWidth)
       for (let i = 0; i < items.length; i++) {
-        const { span, run, angleRad } = items[i]!
+        const { span, run, transform } = items[i]!
         const m = measured[i]!
         const target = run.width * scale
         const sx = m > 0 && target > 0 ? target / m : 1
-        const tf = spanTransform(angleRad, sx)
+        const tf = spanTransform(transform, sx)
         if (tf) span.style.transform = tf
       }
     }
