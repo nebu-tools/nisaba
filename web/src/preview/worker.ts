@@ -18,6 +18,7 @@
  * worker (see feed.ts).
  */
 import init, { JsLiveCompiler } from "../wasm-generated/nisaba_compile_wasm.js"
+import wasmUrl from "../wasm-generated/nisaba_compile_wasm_bg.wasm?url"
 import { applyFile, fetchOk, setLocalToday } from "./apply"
 import type { Compiled, FromWorker, ToWorker } from "./messages"
 
@@ -25,15 +26,39 @@ interface FontEntry {
   file: string
 }
 
+/** The compiler's module, passed through so the page can show how much has arrived. */
+async function compilerModule(): Promise<Response> {
+  const response = await fetchOk(wasmUrl)
+  if (!response.body) return response
+  let received = 0
+  let reported = 0
+  const counted = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        received += chunk.length
+        if (received - reported >= 1 << 20) {
+          reported = received
+          post({ type: "loading", received })
+        }
+        controller.enqueue(chunk)
+      },
+    }),
+  )
+  return new Response(counted, { headers: { "content-type": "application/wasm" } })
+}
+
 let catalogue: FontEntry[] = []
 const ready: Promise<JsLiveCompiler> = (async () => {
-  const [, fonts] = await Promise.all([init(), fetchOk("/fonts/fonts.json").then((r) => r.text())])
+  const [, fonts] = await Promise.all([init({ module_or_path: compilerModule() }), fetchOk("/fonts/fonts.json").then((r) => r.text())])
   catalogue = JSON.parse(fonts) as FontEntry[]
   return new JsLiveCompiler("main.typ", fonts)
 })()
 let shown: string[] = []
 /** The compile whose layout `shown` is. */
 let shownId = 0
+let lastCompileId = 0
+let lastCompileOk = false
+let lastCompileError = ""
 let queue: ToWorker[] = []
 let running = false
 let broken = false
@@ -55,12 +80,15 @@ async function drain(): Promise<void> {
       const batch = queue
       queue = []
       let compile: Extract<ToWorker, { type: "compile" }> | undefined
+      const pdfRequests: Extract<ToWorker, { type: "pdf" }>[] = []
       for (const msg of batch) {
         if (msg.type === "compile") compile = msg
         else if (msg.type === "render") await render(compiler, shownId, msg.index, msg.scale)
+        else if (msg.type === "pdf") pdfRequests.push(msg)
         else applyFile(compiler, msg)
       }
       if (compile) await run(compiler, compile)
+      for (const req of pdfRequests) pdf(compiler, req.request, req.compileId)
     }
   } catch (error) {
     broken = true
@@ -94,10 +122,39 @@ async function render(compiler: JsLiveCompiler, id: number, index: number, scale
   post({ type: "page", id, index, bitmap }, [bitmap])
 }
 
+let reported = 0
+/** Tells the page which files this worker has loaded, when there are new ones. */
+function reportFetched(): void {
+  const entries = performance.getEntriesByType("resource")
+  if (entries.length === reported) return
+  reported = entries.length
+  post({ type: "fetched", paths: entries.map((e) => new URL(e.name).pathname).filter((p) => p.startsWith("/assets/") || p.startsWith("/fonts/")) })
+}
+
+function pdf(compiler: JsLiveCompiler, request: number, compileId?: number): void {
+  if (compileId !== undefined && lastCompileId < compileId) {
+    post({ type: "pdf", request, error: "The document is still compiling; try again." })
+    return
+  }
+  if (!lastCompileOk) {
+    post({ type: "pdf", request, error: lastCompileError || "The document has errors, so there is no PDF." })
+    return
+  }
+  try {
+    const bytes = compiler.pdf(false)
+    post({ type: "pdf", request, bytes }, [bytes.buffer])
+  } catch (error) {
+    post({ type: "pdf", request, error: error instanceof Error ? error.message : String(error) })
+  }
+}
+
 async function run(compiler: JsLiveCompiler, msg: Extract<ToWorker, { type: "compile" }>): Promise<void> {
   const t0 = performance.now()
   const result = await compileWithFonts(compiler)
   const compileMs = performance.now() - t0
+  lastCompileId = msg.id
+  lastCompileOk = result.ok
+  lastCompileError = result.problems.find((p) => p.severity === "error")?.message ?? ""
   const changed = result.pages.flatMap((fp, i) => (fp === shown[i] ? [] : [i]))
   shown = result.pages
   shownId = msg.id
@@ -112,4 +169,5 @@ async function run(compiler: JsLiveCompiler, msg: Extract<ToWorker, { type: "com
     }
   }
   post({ type: "done", id: msg.id, compileMs, renderMs: performance.now() - t1, rendered, changed: changed.length })
+  reportFetched()
 }

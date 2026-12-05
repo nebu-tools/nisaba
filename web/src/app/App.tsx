@@ -1,173 +1,95 @@
 /**
- * The screens: first-run setup, sign-in, the project list and the
- * workspace. The route is the `p` query parameter.
+ * The app: it picks the screen from the session and the address.
+ *
+ *   no account on the server  -> first-run setup
+ *   nobody signed in          -> sign in
+ *   /p/{id}                   -> the workspace
+ *   /account, /admin          -> the account screens
+ *   anything else             -> the project list
  */
-import { For, Match, Show, Switch, createResource, createSignal, onCleanup, type JSX } from "solid-js"
-import { api } from "./api"
-import { Workspace } from "./Workspace"
+import { Match, Show, Suspense, Switch, lazy, type JSX } from "solid-js"
+import { Account } from "./Account"
+import { Admin } from "./Admin"
+import { Frame } from "./Frame"
+import { Projects } from "./Projects"
+import { follow, route } from "./router"
+import { refreshSession, session } from "./session"
+import { Setup, SignIn } from "./SignIn"
 
-const projectParam = (): string | null => new URLSearchParams(location.search).get("p")
+// The editor, the document library and the sync client load when a project opens, not for the sign-in screen.
+const Workspace = lazy(() => import("./Workspace").then((m) => ({ default: m.Workspace })))
 
 export function App(): JSX.Element {
-  const [project, setProject] = createSignal(projectParam())
-  const [session, { refetch }] = createResource(api.session)
-  // A failed session request shows its error and a retry, and retries by itself.
-  const retryTimer = setInterval(() => session.error && void refetch(), 5_000)
-  onCleanup(() => clearInterval(retryTimer))
-  const onPop = (): void => void setProject(projectParam())
-  window.addEventListener("popstate", onPop)
-  onCleanup(() => window.removeEventListener("popstate", onPop))
-  const open = (id: string): void => {
-    history.pushState(null, "", `?p=${id}`)
-    setProject(id)
+  const ready = (): Extract<ReturnType<typeof session>, { kind: "ready" }> | undefined => {
+    const s = session()
+    return s.kind === "ready" ? s : undefined
+  }
+  const user = () => ready()?.session.user ?? undefined
+  const workspace = (): { project: string; file: string | undefined } | undefined => {
+    const r = route()
+    return r.screen === "workspace" ? r : undefined
   }
   return (
-    <Show
-      when={session.error ? undefined : session()}
-      fallback={
-        <Show when={session.error} fallback={<p class="empty">Loading…</p>}>
-          {(error) => (
-            <main class="narrow">
-              <p class="error" role="alert">
-                The server could not be reached: {(error() as Error).message}
-              </p>
-              <button onClick={() => void refetch()}>Retry</button>
-            </main>
+    <Switch>
+      <Match when={session().kind === "loading"}>
+        <p class="empty center" aria-busy="true">
+          Loading…
+        </p>
+      </Match>
+      <Match when={session().kind === "error" && (session() as { message: string })}>
+        {(s) => (
+          <Frame narrow>
+            <h1>The server did not answer</h1>
+            <p class="form-error" role="alert">
+              {s().message}
+            </p>
+            <p class="hint">This page tries again every few seconds.</p>
+            <button type="button" class="primary" onClick={() => void refreshSession()}>
+              Try now
+            </button>
+          </Frame>
+        )}
+      </Match>
+      <Match when={ready()?.session.setup_needed}>
+        <Setup codeNeeded={ready()!.session.setup_code_needed} />
+      </Match>
+      <Match when={!user()}>
+        <SignIn />
+      </Match>
+      {/* A new project, or another person, is a new workspace. */}
+      <Match when={workspace()}>
+        <Show when={`${user()!.id}/${workspace()!.project}`} keyed>
+          {(_key) => (
+            <Suspense
+              fallback={
+                <p class="empty center" aria-busy="true">
+                  Opening the project…
+                </p>
+              }
+            >
+              <Workspace project={workspace()!.project} user={user()!} file={workspace()!.file} />
+            </Suspense>
           )}
         </Show>
-      }
-    >
-      {(s) => (
-        <Switch>
-          <Match when={s().setup_needed}>
-            <Setup code={s().setup_code_needed} done={() => void refetch()} />
-          </Match>
-          <Match when={!s().user}>
-            <Login done={() => void refetch()} />
-          </Match>
-          <Match when={project()}>{(id) => <Workspace project={id()} />}</Match>
-          <Match when={true}>
-            <Projects open={open} />
-          </Match>
-        </Switch>
-      )}
-    </Show>
-  )
-}
-
-/** A form that shows the error of its submit handler. */
-function Form(props: { submit: (data: FormData) => Promise<void>; children: JSX.Element }): JSX.Element {
-  const [error, setError] = createSignal("")
-  const onSubmit = async (event: SubmitEvent): Promise<void> => {
-    event.preventDefault()
-    setError("")
-    try {
-      await props.submit(new FormData(event.currentTarget as HTMLFormElement))
-    } catch (e) {
-      setError((e as Error).message)
-    }
-  }
-  return (
-    <form onSubmit={(e) => void onSubmit(e)}>
-      {props.children}
-      <p class="error" role="alert">
-        {error()}
-      </p>
-    </form>
-  )
-}
-
-const field = (data: FormData, name: string): string => String(data.get(name) ?? "")
-
-function Setup(props: { code: boolean; done: () => void }): JSX.Element {
-  return (
-    <main class="narrow">
-      <h1>Set up Nisaba</h1>
-      <p>This server has no accounts yet. The account you create here owns the server.</p>
-      <Form
-        submit={async (d) => {
-          await api.setup({
-            name: field(d, "name"),
-            email: field(d, "email"),
-            password: field(d, "password"),
-            ...(props.code ? { setup_code: field(d, "setup_code") } : {}),
-          })
-          props.done()
-        }}
-      >
-        <Show when={props.code}>
-          <label>
-            Setup code <input name="setup_code" required autocomplete="off" spellcheck={false} />
-          </label>
-          <p class="empty">The server printed the setup code to its log when it started.</p>
-        </Show>
-        <label>
-          Name <input name="name" autocomplete="name" />
-        </label>
-        <label>
-          Email <input name="email" type="email" required autocomplete="username" />
-        </label>
-        <label>
-          Password <input name="password" type="password" minLength={8} required autocomplete="new-password" />
-        </label>
-        <button>Create account</button>
-      </Form>
-    </main>
-  )
-}
-
-function Login(props: { done: () => void }): JSX.Element {
-  return (
-    <main class="narrow">
-      <h1>Sign in</h1>
-      <Form
-        submit={async (d) => {
-          await api.login({ email: field(d, "email"), password: field(d, "password") })
-          props.done()
-        }}
-      >
-        <label>
-          Email <input name="email" type="email" required autocomplete="username" />
-        </label>
-        <label>
-          Password <input name="password" type="password" required autocomplete="current-password" />
-        </label>
-        <button>Sign in</button>
-      </Form>
-    </main>
-  )
-}
-
-function Projects(props: { open: (id: string) => void }): JSX.Element {
-  const [list] = createResource(api.projects)
-  return (
-    <main class="narrow">
-      <h1>Projects</h1>
-      <Show when={list()?.length === 0}>
-        <p class="empty">No projects yet. Start one below.</p>
-      </Show>
-      <ul class="projects">
-        <For each={list()}>
-          {(p) => (
-            <li>
-              <a href={`?p=${p.id}`} onClick={(e) => (e.preventDefault(), props.open(p.id))}>
-                {p.name}
-              </a>
-            </li>
-          )}
-        </For>
-      </ul>
-      <Form
-        submit={async (d) => {
-          const { id } = await api.createProject({ name: field(d, "name"), files: [] })
-          props.open(id)
-        }}
-      >
-        <label>
-          New project <input name="name" required placeholder="Name" />
-        </label>
-        <button>Create</button>
-      </Form>
-    </main>
+      </Match>
+      <Match when={route().screen === "account"}>
+        <Account user={user()!} />
+      </Match>
+      <Match when={route().screen === "admin"}>
+        <Admin user={user()!} />
+      </Match>
+      <Match when={route().screen === "missing"}>
+        <Frame narrow>
+          <h1>No such page</h1>
+          <p class="lead">This address leads nowhere in Nisaba.</p>
+          <a href="/" onClick={follow}>
+            Go to your projects
+          </a>
+        </Frame>
+      </Match>
+      <Match when={true}>
+        <Projects user={user()!} />
+      </Match>
+    </Switch>
   )
 }

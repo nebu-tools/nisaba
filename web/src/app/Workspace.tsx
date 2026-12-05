@@ -1,143 +1,771 @@
 /**
- * The workspace screen: the file list, the editor and the preview of one
- * project. The editor, the preview and the sync client are imperative
- * modules; this component mounts them and turns their events into signals.
+ * The workspace: one project open for writing or reading.
+ *
+ * The sync client, the file index, the editor, the preview and presence are
+ * imperative modules. This component makes them, turns their events into
+ * signals, and lays out the shell: top bar, rail, side panel, editor,
+ * preview and status line. Every action is a command (commands.ts), so the
+ * palette and the keyboard reach all of them.
+ *
+ * The editor and the preview start from this device's copy as soon as
+ * IndexedDB answers. Neither waits for the server, and typing waits for
+ * neither the server nor the compiler.
  */
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Editor } from "../editor/editor"
-import { exportUrl } from "./api"
+import { Presence, type Person } from "../editor/presence"
 import type { Problem } from "../preview/messages"
 import { Preview } from "../preview/preview"
-import { SyncClient, type SaveState } from "../sync/client"
-import { projectFiles, type ProjectFile } from "../sync/files"
+import { SyncClient, browserHost, type SyncStatus } from "../sync/client"
+import { DeviceLog } from "../sync/device-log"
+import { FileIndex, type ProjectFile } from "../sync/files"
+import { describe, type BannerAction } from "../sync/status"
+import { ApiFailure, call, localDate } from "./api"
+import type { Project, Role, User } from "./api.gen"
+import { keyLabel, matches, type Command } from "./commands"
+import { FileTree } from "./FileTree"
+import { Members, roleLabel } from "./Members"
+import { Palette, ShortcutSheet, type PaletteEntry } from "./Palette"
+import { NameDialog } from "./Projects"
+import { follow, navigate, noteFile } from "./router"
+import { headings } from "./search"
+import { refreshSession, serverUnreachable } from "./session"
+import { OutlinePanel, SearchPanel } from "./SidePanels"
+import { shownTheme, toggleTheme } from "./theme"
+import { Confirm, Icon, Menu, download } from "./ui"
 
-const STATUS: Record<SaveState, string> = {
-  saved: "Saved",
-  saving: "Saving…",
-  offline: "Offline · changes kept on this device",
-  unsafe: "Not saved on this device",
-  stopped: "Stopped",
-  full: "Not saved: the project is full",
-  failed: "Sync failed",
+type Side = "files" | "outline" | "search"
+type Pane = "side" | "source" | "preview"
+type Open = "palette" | "files" | "shortcuts" | "members" | "rename" | "delete" | "leave"
+
+const canWrite = (role: Role | undefined): boolean => role === "owner" || role === "editor"
+
+/** A problem with the file it points into, when that file is in the project. */
+interface Located extends Problem {
+  file?: ProjectFile
+  line?: number
 }
 
-/** States whose note is a whole message, shown under the header. */
-const ALERT: SaveState[] = ["full", "failed"]
-
-export function Workspace(props: { project: string }): JSX.Element {
+export function Workspace(props: { project: string; user: User; file: string | undefined }): JSX.Element {
   const opened = performance.now()
-  const sync = new SyncClient(props.project)
-  const [state, setState] = createSignal<{ state: SaveState; note?: string | undefined }>({ state: sync.state() })
+  // Until the role is known the client reads only; the role comes from the server or from this device.
+  const sync = new SyncClient(browserHost(props.user.id, props.project), "read")
+  const index = new FileIndex(sync.doc)
+
+  const [status, setStatus] = createSignal<SyncStatus>(sync.status())
+  const [now, setNow] = createSignal(Date.now())
+  const [project, setProject] = createSignal<Project>()
+  const [missing, setMissing] = createSignal<string>()
+  const [loaded, setLoaded] = createSignal(false)
   const [files, setFiles] = createSignal<ProjectFile[]>([])
-  const [current, setCurrent] = createSignal("main.typ")
-  const [problems, setProblems] = createSignal<Problem[] | undefined>()
-  const [previewError, setPreviewError] = createSignal<string | undefined>()
-  const [retryPreview, setRetryPreview] = createSignal<() => void>(() => {})
-  const [openFile, setOpen] = createSignal<(path: string) => void>(() => {})
-  let editorEl!: HTMLElement
-  let previewEl!: HTMLElement
+  const [textsChanged, setTextsChanged] = createSignal(0)
+  const [current, setCurrent] = createSignal<string>()
+  const [problems, setProblems] = createSignal<Problem[]>()
+  const [previewError, setPreviewError] = createSignal<string>()
+  const [loadingBytes, setLoadingBytes] = createSignal(0)
+  const [pageCount, setPageCount] = createSignal<number>()
+  const [people, setPeople] = createSignal<Person[]>([])
+  const [cursor, setCursor] = createSignal({ line: 1, column: 1, selected: 0 })
+  const [side, setSide] = createSignal<Side | undefined>("files")
+  const [pane, setPane] = createSignal<Pane>("preview")
+  const [showPreview, setShowPreview] = createSignal(true)
+  const [showProblems, setShowProblems] = createSignal(true)
+  const [open, setOpen] = createSignal<Open>()
+  const [notice, setNotice] = createSignal<{ text: string; bad: boolean }>()
+  // Below 720 px the workspace shows one pane at a time (style.css).
+  const narrowQuery = matchMedia("(max-width: 719px)")
+  const [narrow, setNarrow] = createSignal(narrowQuery.matches)
+  const onNarrow = (): void => void setNarrow(narrowQuery.matches)
+  narrowQuery.addEventListener("change", onNarrow)
+  onCleanup(() => narrowQuery.removeEventListener("change", onNarrow))
+
+  let editor: Editor | undefined
+  let preview: Preview | undefined
+  let presence: Presence | undefined
+  let editorElement!: HTMLDivElement
+  let previewElement!: HTMLDivElement
+  let treeActions: { newFile: () => void; upload: () => void; focus: () => void } | undefined
+  let searchActions: { focus: (query?: string) => void } | undefined
+  /** When the connection was last live, or the page opened. */
+  let since = Date.now()
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined
+  /** Set when the screen is left, so work that was waiting stops. */
+  let gone = false
+  const cleanups: (() => void)[] = []
+
+  const role = (): Role | undefined => project()?.role
+  // The client reads until the role is known. That is not yet a role that forbids editing, so the top bar
+  // says what the connection does and not "Read-only".
+  const shown = createMemo(() => describe(role() || status().demoted ? status() : { ...status(), access: "write" }, now(), since))
+  const ended = (): string | undefined => {
+    const link = status().link
+    return link.kind === "ended" ? link.why : undefined
+  }
+  /** The person may type: their role allows it and the project can still take their text. */
+  // A memo: the status changes with every key press, inside the editor's own update, and what follows
+  // from `writable` must run only when the answer changes.
+  const writable = createMemo((): boolean => status().access === "write" && ended() !== "removed" && ended() !== "full")
+  const online = (): boolean => status().link.kind === "live"
+  const currentFile = createMemo(() => files().find((f) => f.id === current()))
+  const say = (text: string, bad = false): void => {
+    clearTimeout(noticeTimer)
+    setNotice({ text, bad })
+    noticeTimer = setTimeout(() => setNotice(undefined), bad ? 12_000 : 5_000)
+  }
+
+  // ---- The project and the person's role -------------------------------
+
+  /** Asks the server for the project. The role decides whether this client sends its changes. */
+  const loadProject = async (): Promise<void> => {
+    try {
+      const answer = await call("project_get", { params: { project: props.project } })
+      setProject(answer)
+      setMissing(undefined)
+      sync.setAccess(canWrite(answer.role) ? "write" : "read")
+      void sync.device?.noteOpened(answer.name, answer.role).catch(() => {})
+    } catch (error) {
+      if (error instanceof ApiFailure && error.code === "not_found") setMissing(error.message)
+      else if (!project()) {
+        // The server did not answer: go on with what this device remembers of the project.
+        const held = (await DeviceLog.held(props.user.id).catch(() => [])).find((h) => h.project === props.project)
+        if (held && !project()) {
+          setProject({ id: held.project, name: held.name, role: held.role, created_at: 0, updated_at: 0 })
+          sync.setAccess(canWrite(held.role) ? "write" : "read")
+        }
+      }
+    }
+  }
+
+  // ---- Files -----------------------------------------------------------
+
+  /** Shows a file. `quiet` is for the file the workspace picks itself: the pane on screen stays. */
+  const openFile = (id: string, select?: { from: number; to: number }, quiet = false): void => {
+    const file = index.get(id)
+    if (!file) return
+    setCurrent(id)
+    noteFile(props.project, file.path)
+    if (!quiet) setPane("source")
+    if (file.text) {
+      if (editor?.current === id && select) editor.reveal(select.from, select.to)
+      else if (editor?.current !== id) editor?.open({ id, path: file.path, text: file.text }, select)
+      else editor.focus()
+      showProblemMarks()
+      showRemoteCursors()
+    } else editor?.close()
+    publishCursor()
+  }
+
+  /** Keeps the open file valid when files come and go, on this device or another. */
+  const settleCurrent = (): void => {
+    const list = index.list()
+    if (current() && list.some((f) => f.id === current())) return
+    const wanted = untrack(() => props.file)
+    const first = (current() === undefined && wanted ? list.find((f) => f.path === wanted) : undefined) ?? list.find((f) => f.path === "main.typ") ?? list.find((f) => f.text) ?? list[0]
+    if (first) openFile(first.id, undefined, true)
+    else {
+      setCurrent(undefined)
+      editor?.close()
+    }
+  }
+
+  // ---- Problems --------------------------------------------------------
+
+  const located = createMemo<Located[]>(() => {
+    textsChanged()
+    return (problems() ?? []).map((p) => {
+      const file = p.path === undefined ? undefined : files().find((f) => f.path === p.path && f.text)
+      if (!file || p.start === undefined) return file ? { ...p, file } : p
+      const text = index.read(file.id) ?? ""
+      let line = 1
+      for (let at = text.indexOf("\n"); at >= 0 && at < p.start; at = text.indexOf("\n", at + 1)) line++
+      return { ...p, file, line }
+    })
+  })
+  const errorCount = (): number => located().filter((p) => p.severity === "error").length
+  const warningCount = (): number => located().length - errorCount()
+
+  /** Underlines, in the editor, the problems that lie in the open file and in no other. */
+  function showProblemMarks(): void {
+    const id = editor?.current
+    editor?.setProblems(
+      untrack(located)
+        .filter((p) => p.file?.id === id && p.start !== undefined)
+        .map((p) => ({ from: p.start!, to: p.end ?? p.start!, severity: p.severity, message: p.message })),
+    )
+  }
+  const goToProblem = (p: Located): void => {
+    if (p.file) openFile(p.file.id, p.start === undefined ? undefined : { from: p.start, to: p.end ?? p.start })
+  }
+  /** The problem the last step went to. */
+  let problemAt = -1
+  const stepProblem = (step: 1 | -1): void => {
+    const list = located().filter((p) => p.file)
+    if (list.length === 0) return say("The document has no problems.")
+    problemAt = (problemAt + step + list.length) % list.length
+    goToProblem(list[problemAt]!)
+  }
+
+  // ---- Presence --------------------------------------------------------
+
+  let cursorTimer: ReturnType<typeof setTimeout> | undefined
+  let selection = { anchor: 0, head: 0 }
+  function publishCursor(): void {
+    clearTimeout(cursorTimer)
+    cursorTimer = setTimeout(() => presence?.setLocal(current() ?? "", index.get(current() ?? "")?.text, selection.anchor, selection.head), 80)
+  }
+  function showRemoteCursors(): void {
+    const id = editor?.current
+    if (!id || !presence) return
+    editor?.setCursors(presence.cursors(id, index.get(id)?.text?.length ?? 0))
+  }
+
+  // ---- The PDF ---------------------------------------------------------
+
+  /**
+   * Downloads the PDF. The server makes it when it holds everything this
+   * device holds. Otherwise the compiler in this browser makes it from the
+   * text on this device, so the file never lacks a change the person sees.
+   */
+  const downloadPdf = async (): Promise<void> => {
+    const name = `${(project()?.name ?? "document").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim() || "document"}.pdf`
+    const st = status()
+    try {
+      if (st.link.kind === "live" && st.changes === "saved") {
+        say("Making the PDF…")
+        download(name, await call("export", { params: { project: props.project }, query: { today: localDate() } }), "application/pdf")
+      } else {
+        if (!preview) throw new Error("The preview is not ready yet.")
+        say("Making the PDF in this browser…")
+        download(name, await preview.pdf(), "application/pdf")
+      }
+      say("PDF downloaded.")
+    } catch (error) {
+      if (error instanceof ApiFailure && error.code === "compile_failed") {
+        setShowProblems(true)
+        say("The document has errors, so there is no PDF. The problems are listed under the preview.", true)
+      } else say(`No PDF: ${error instanceof Error ? error.message : String(error)}`, true)
+    }
+  }
+
+  /** Saves the open file's text as this device holds it. */
+  const downloadCopy = (): void => {
+    const file = currentFile()
+    if (!file?.text) return say("Open a text file to download your copy of it.", true)
+    download(file.path.split("/").pop()!, index.read(file.id) ?? "", "text/plain")
+  }
+
+  // ---- Commands --------------------------------------------------------
+
+  const focusEditor = (): void => {
+    setPane("source")
+    editor?.focus()
+  }
+  const showSide = (which: Side, then?: () => void): void => {
+    setSide(which)
+    setPane("side")
+    queueMicrotask(() => then?.())
+  }
+  const commands: Command[] = [
+    { id: "palette", title: "Open the command palette", group: "Go to", keys: "Mod+K", run: () => setOpen("palette") },
+    { id: "go-file", title: "Go to a file", group: "Go to", keys: "Mod+P", run: () => setOpen("files") },
+    { id: "files", title: "Show the files", group: "Go to", keys: "Mod+Shift+E", run: () => showSide("files", () => treeActions?.focus()) },
+    { id: "outline", title: "Show the outline", group: "Go to", keys: "Mod+Shift+O", run: () => showSide("outline", () => document.querySelector<HTMLElement>(".outline button")?.focus()) },
+    { id: "search", title: "Search in the project", group: "Go to", keys: "Mod+Shift+F", run: () => showSide("search", () => searchActions?.focus(editorSelection())) },
+    { id: "editor", title: "Go to the editor", group: "Go to", keys: "Alt+Shift+E", run: focusEditor },
+    { id: "next-problem", title: "Go to the next problem", group: "Go to", keys: "F8", run: () => stepProblem(1) },
+    { id: "previous-problem", title: "Go to the previous problem", group: "Go to", keys: "Shift+F8", run: () => stepProblem(-1) },
+    { id: "goto-line", title: "Go to a line", group: "Go to", run: () => (setPane("source"), editor?.run("goto-line")) },
+    { id: "projects", title: "Back to the project list", group: "Go to", run: () => navigate("/") },
+
+    { id: "toggle-side", title: "Show or hide the side panel", group: "View", keys: "Mod+B", run: () => setSide(side() ? undefined : "files") },
+    { id: "toggle-preview", title: "Show or hide the preview", group: "View", keys: "Alt+Shift+P", run: () => (setShowPreview(!showPreview()), setPane(showPreview() ? "preview" : "source")) },
+    { id: "toggle-problems", title: "Show or hide the problem list", group: "View", run: () => setShowProblems(!showProblems()) },
+    { id: "theme", title: "Switch between the light and the dark theme", group: "View", run: toggleTheme },
+
+    { id: "find", title: "Find and replace in the file", group: "Edit", run: () => (setPane("source"), editor?.run("find")) },
+    { id: "next-occurrence", title: "Add the next occurrence to the selection", group: "Edit", run: () => (setPane("source"), editor?.run("next-occurrence")) },
+    { id: "undo", title: "Undo", group: "Edit", available: writable, run: () => editor?.run("undo") },
+    { id: "redo", title: "Redo", group: "Edit", available: writable, run: () => editor?.run("redo") },
+    { id: "new-file", title: "New file", group: "Edit", keys: "Alt+N", available: writable, run: () => showSide("files", () => treeActions?.newFile()) },
+    { id: "upload", title: "Upload files", group: "Edit", available: () => writable() && online(), run: () => showSide("files", () => treeActions?.upload()) },
+
+    { id: "pdf", title: "Download the PDF", group: "Project", keys: "Mod+Shift+D", run: () => void downloadPdf() },
+    { id: "members", title: "Members and roles", group: "Project", available: () => !serverUnreachable(), run: () => setOpen("members") },
+    { id: "rename", title: "Rename the project", group: "Project", available: () => role() === "owner" && online(), run: () => setOpen("rename") },
+    { id: "leave", title: "Leave the project", group: "Project", available: online, run: () => setOpen("leave") },
+    { id: "delete", title: "Delete the project", group: "Project", available: () => role() === "owner" && online(), run: () => setOpen("delete") },
+    { id: "retry", title: "Connect to the server now", group: "Project", available: () => status().link.kind === "reconnecting", run: () => sync.retryNow() },
+    { id: "save", title: "Save", group: "Project", keys: "Mod+S", run: () => say(`Nisaba saves by itself. Now: ${shown().line}`) },
+
+    { id: "shortcuts", title: "Show the keyboard shortcuts", group: "Help", keys: "F1", run: () => setOpen("shortcuts") },
+  ]
+  const available = (): Command[] => commands.filter((c) => c.available?.() !== false)
+  const editorSelection = (): string | undefined => {
+    const view = editor?.view
+    if (!view) return undefined
+    const { from, to } = view.state.selection.main
+    const text = view.state.sliceDoc(from, Math.min(to, from + 200))
+    return text && !text.includes("\n") ? text : undefined
+  }
+
+  const paletteEntries = (): PaletteEntry[] => [
+    ...available()
+      .filter((c) => c.id !== "palette")
+      .map((c): PaletteEntry => ({ kind: "command", title: c.title, ...(c.keys ? { detail: keyLabel(c.keys) } : {}), run: c.run })),
+    ...files().map((f): PaletteEntry => ({ kind: "file", title: f.path, run: () => (openFile(f.id), focusEditor()) })),
+    ...files()
+      .filter((f) => f.text && f.path.endsWith(".typ"))
+      .flatMap((f) =>
+        headings(index.read(f.id) ?? "").map(
+          (h): PaletteEntry => ({ kind: "heading", title: h.title, detail: `${f.path}:${h.line}`, run: () => openFile(f.id, { from: h.from, to: h.from }) }),
+        ),
+      ),
+  ]
+
+  const onKey = (event: KeyboardEvent): void => {
+    if (event.defaultPrevented) return
+    // A dialog owns the keyboard while it is open. The palette key still closes the palette.
+    if (document.querySelector("dialog[open]")) {
+      if ((open() === "palette" || open() === "files") && matches(event, "Mod+K")) {
+        event.preventDefault()
+        setOpen(undefined)
+      }
+      return
+    }
+    for (const command of commands) {
+      if (!command.keys || !matches(event, command.keys) || command.available?.() === false) continue
+      event.preventDefault()
+      event.stopPropagation()
+      command.run()
+      return
+    }
+    // Escape in a side panel or the preview goes back to the text.
+    if (event.key === "Escape" && !(event.target as HTMLElement).closest(".cm-editor, .menu")) focusEditor()
+  }
+
+  // ---- Start and stop --------------------------------------------------
 
   const beforeUnload = (event: BeforeUnloadEvent): void => {
     if (sync.unprotected) event.preventDefault()
   }
-  window.addEventListener("beforeunload", beforeUnload)
-  const unsubscribe = sync.subscribe((s, note) => setState({ state: s, note }))
+  const refreshRole = (): void => {
+    if (document.visibilityState === "visible" && !ended()) void loadProject()
+  }
+  const comeOnline = (): void => sync.retryNow()
+  const onPageHide = (): void => presence?.destroy()
 
-  onMount(async () => {
-    await sync.start()
-    await sync.loaded
-    const editor = new Editor(editorEl, sync.doc)
-    const preview = new Preview(
-      previewEl,
-      sync.doc,
-      props.project,
-      { problems: setProblems, failed: setPreviewError },
-      opened,
-    )
-    setRetryPreview(() => () => preview.retry())
-    const open = (path: string): void => {
-      const text = projectFiles(sync.doc).find((f) => f.path === path)?.text
-      if (!text) return
-      editor.open(text)
-      setCurrent(path)
-    }
-    const refresh = (): void => {
-      setFiles(projectFiles(sync.doc))
-      preview.changed()
-    }
-    const unsubscribeDoc = sync.doc.subscribe(refresh)
-    refresh()
-    open(current())
-    setOpen(() => open)
-    onCleanup(() => {
-      unsubscribeDoc()
-      editor.destroy()
-      preview.destroy()
+  onMount(() => {
+    window.addEventListener("beforeunload", beforeUnload)
+    window.addEventListener("pagehide", onPageHide)
+    window.addEventListener("keydown", onKey, true)
+    window.addEventListener("online", comeOnline)
+    document.addEventListener("visibilitychange", refreshRole)
+    const tick = setInterval(() => setNow(Date.now()), 1000)
+    // A role can change while the page is open; ask now and then.
+    const roleTimer = setInterval(refreshRole, 60_000)
+    let wasDemoted = false
+    const unsubscribe = sync.subscribe((s) => {
+      if (s.link.kind === "live") since = Date.now()
+      setStatus(s)
+      // The server took writing away: ask what the role is now.
+      if (s.demoted && !wasDemoted) void loadProject()
+      wasDemoted = s.demoted
     })
-  })
-  onCleanup(() => {
-    unsubscribe()
-    window.removeEventListener("beforeunload", beforeUnload)
+    onCleanup(() => {
+      window.removeEventListener("beforeunload", beforeUnload)
+      window.removeEventListener("pagehide", onPageHide)
+      window.removeEventListener("keydown", onKey, true)
+      window.removeEventListener("online", comeOnline)
+      document.removeEventListener("visibilitychange", refreshRole)
+      clearInterval(tick)
+      clearInterval(roleTimer)
+      clearTimeout(noticeTimer)
+      clearTimeout(cursorTimer)
+      unsubscribe()
+      gone = true
+      for (const cleanup of cleanups) cleanup()
+      presence?.destroy()
+      editor?.destroy()
+      preview?.destroy()
+      index.destroy()
+      sync.stop()
+    })
+
+    void (async () => {
+      await sync.start()
+      void loadProject()
+      await sync.loaded
+      if (gone) return
+      setLoaded(true)
+      editor = new Editor(editorElement, sync.doc, {
+        cursor: (line, column, selected, anchor, head) => {
+          setCursor({ line, column, selected })
+          selection = { anchor, head }
+          publishCursor()
+        },
+      })
+      editor.setReadOnly(!writable())
+      preview = new Preview(
+        previewElement,
+        index,
+        props.project,
+        { problems: setProblems, failed: setPreviewError, loading: setLoadingBytes, pages: setPageCount },
+        opened,
+      )
+      presence = new Presence(sync.doc, sync, props.user)
+      const offPresence = presence.subscribe(() => {
+        setPeople(presence!.people())
+        showRemoteCursors()
+      })
+      const offIndex = index.subscribe((change) => {
+        if (change.tree) {
+          setFiles(index.list())
+          settleCurrent()
+        }
+        if (change.texts.length > 0) setTextsChanged((n) => n + 1)
+        preview?.changed()
+      })
+      cleanups.push(offPresence, offIndex)
+      setFiles(index.list())
+      settleCurrent()
+      // On a screen that shows the text, the keyboard starts in it.
+      if (!narrow() && !document.querySelector("dialog[open]")) editor.focus()
+      // The text is on screen first. Handing every file to the typesetter is a task of its own.
+      setTimeout(() => !gone && preview?.changed(), 0)
+    })()
   })
 
-  const errors = (): string =>
-    (problems() ?? [])
-      .filter((p) => p.severity === "error")
-      .map((p) => p.message)
-      .join("\n")
+  createEffect(() => {
+    // Read the signal first: the editor may not exist yet, and the effect must still follow the role.
+    const readOnly = !writable()
+    editor?.setReadOnly(readOnly)
+  })
+  createEffect(on(located, showProblemMarks))
+  createEffect(() => (document.title = project() ? `${project()!.name} · Nisaba` : "Nisaba"))
+  onCleanup(() => (document.title = "Nisaba"))
+
+  const bannerAction = (action: BannerAction): { label: string; run: () => void } =>
+    ({
+      retry: { label: "Try now", run: () => sync.retryNow() },
+      reload: { label: "Reload", run: () => location.reload() },
+      "sign-in": { label: "Sign in", run: () => void refreshSession() },
+      projects: { label: "Back to projects", run: () => navigate("/") },
+      download: { label: "Download my copy of this file", run: downloadCopy },
+    })[action]
+
+  const railButton = (which: Side, label: string, icon: "files" | "outline" | "search", keys: string): JSX.Element => (
+    <button
+      type="button"
+      class="rail-button"
+      aria-pressed={side() === which && (!narrow() || pane() === "side")}
+      aria-label={label}
+      title={`${label} (${keyLabel(keys)})`}
+      onClick={() => {
+        if (side() === which && pane() === "side" && !narrow()) setSide(undefined)
+        else showSide(which)
+      }}
+    >
+      <Icon name={icon} />
+    </button>
+  )
 
   return (
-    <div class="shell">
-      <header>
-        <a href="/">Projects</a>
-        {/* The link is built when clicked, so the date is today's. */}
-        <a href={exportUrl(props.project)} onClick={(e) => (e.currentTarget.href = exportUrl(props.project))}>
-          Export PDF
+    <div class="shell" data-pane={pane()} classList={{ "no-side": !side(), "no-preview": !showPreview() }}>
+      <header class="topbar">
+        <h1 class="sr-only">{project()?.name ?? "Project"}</h1>
+        <a class="back" href="/" onClick={follow} aria-label="Back to projects" title="Back to projects">
+          <Icon name="back" />
+          <span class="back-text">Projects</span>
         </a>
-        <span id="status" role="status" data-state={state().state}>
-          {state().note && !ALERT.includes(state().state)
-            ? `${STATUS[state().state]} (${state().note})`
-            : STATUS[state().state]}
+        <Menu
+          label={`Project ${project()?.name ?? ""}`}
+          title="Project actions"
+          class="ghost project-name"
+          items={[
+            { label: "Members and roles", run: () => setOpen("members"), disabled: serverUnreachable() },
+            ...(role() === "owner" ? [{ label: "Rename", run: () => void setOpen("rename"), disabled: !online() }] : []),
+            { label: "Leave", run: () => void setOpen("leave"), disabled: !online() },
+            ...(role() === "owner" ? [{ label: "Delete", danger: true, run: () => void setOpen("delete"), disabled: !online() }] : []),
+          ]}
+        >
+          <span class="project-title">{project()?.name ?? "Project"}</span>
+          <Icon name="chevron" class="down" />
+        </Menu>
+        <span class="open-path" title={currentFile()?.path}>
+          {currentFile()?.path}
         </span>
+        <span class="grow" />
+        <span id="save-state" class="save-state" data-state={shown().state} data-tone={shown().tone} title={shown().line}>
+          <span class="dot" aria-hidden="true" />
+          <span class="save-line">{shown().line}</span>
+        </span>
+        <Show when={people().length > 0}>
+          <ul class="people" aria-label="Also here">
+            <For each={people()}>
+              {(p) => (
+                <li>
+                  <button
+                    type="button"
+                    class={`person who-${p.color}`}
+                    title={`${p.name}${files().find((f) => f.id === p.file) ? `, in ${files().find((f) => f.id === p.file)!.path}` : ""}`}
+                    onClick={() => p.file && openFile(p.file)}
+                  >
+                    <span aria-hidden="true">{initials(p.name)}</span>
+                    <span class="sr-only">{p.name}. Go to their file.</span>
+                  </button>
+                </li>
+              )}
+            </For>
+          </ul>
+        </Show>
+        <button type="button" class="quiet share" disabled={serverUnreachable()} onClick={() => setOpen("members")}>
+          <Icon name="people" /> <span class="wide-only">Share</span>
+        </button>
+        <button type="button" class="quiet" title={`Download the PDF (${keyLabel("Mod+Shift+D")})`} onClick={() => void downloadPdf()}>
+          <Icon name="download" /> PDF
+        </button>
+        <button type="button" class="ghost square" aria-label="Command palette" title={`Command palette (${keyLabel("Mod+K")})`} onClick={() => setOpen("palette")}>
+          <Icon name="command" />
+        </button>
       </header>
-      <Show when={ALERT.includes(state().state) && state().note}>
-        {(note) => (
-          <p id="sync-alert" class="note" role="alert">
-            {note()}{" "}
-            <Show when={state().state === "failed"}>
-              <button onClick={() => location.reload()}>Reload</button>
-            </Show>
+
+      <Show when={shown().banner}>
+        {(banner) => (
+          <p id="sync-banner" class="strip" data-state={shown().state} classList={{ bad: shown().tone === "bad", warn: shown().tone === "warn" }} role={banner().urgent ? "alert" : "status"}>
+            <span>{banner().text}</span>
+            <For each={banner().actions}>
+              {(action) => (
+                <button type="button" class="quiet" onClick={bannerAction(action).run}>
+                  {bannerAction(action).label}
+                </button>
+              )}
+            </For>
           </p>
         )}
       </Show>
-      <nav id="files" aria-label="Files">
-        <For each={files()}>
-          {(f) => (
-            <a
-              href="#"
-              aria-current={f.path === current() ? "true" : undefined}
-              onClick={(e) => (e.preventDefault(), openFile()(f.path))}
-            >
-              {f.path}
-            </a>
-          )}
-        </For>
+
+      <nav class="rail" aria-label="Panels">
+        {railButton("files", "Files", "files", "Mod+Shift+E")}
+        {railButton("outline", "Outline", "outline", "Mod+Shift+O")}
+        {railButton("search", "Search in project", "search", "Mod+Shift+F")}
+        <button type="button" class="rail-button narrow-only" aria-pressed={pane() === "source"} aria-label="Source" title="Source" onClick={() => setPane("source")}>
+          <Icon name="source" />
+        </button>
+        <button type="button" class="rail-button narrow-only" aria-pressed={pane() === "preview"} aria-label="Preview" title="Preview" onClick={() => (setShowPreview(true), setPane("preview"))}>
+          <Icon name="preview" />
+        </button>
+        <span class="grow" />
+        <button type="button" class="rail-button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (F1)" onClick={() => setOpen("shortcuts")}>
+          <Icon name="keyboard" />
+        </button>
+        <button type="button" class="rail-button" aria-label={shownTheme() === "dark" ? "Use the light theme" : "Use the dark theme"} title="Switch theme" onClick={toggleTheme}>
+          <Icon name={shownTheme() === "dark" ? "sun" : "moon"} />
+        </button>
       </nav>
-      <section id="editor" ref={(el) => (editorEl = el)} />
-      <section id="preview" aria-label="Preview" ref={(el) => (previewEl = el)}>
-        <Show when={previewError()}>
-          {(message) => (
-            <p class="note" role="alert">
-              {message()} It retries by itself. <button onClick={() => retryPreview()()}>Retry now</button>
-            </p>
-          )}
+
+      <main class="work">
+      <div class="side">
+        <Show when={loaded()}>
+          <Switch>
+            <Match when={side() === "files"}>
+              <FileTree doc={sync.doc} project={props.project} files={files()} current={current()} canWrite={writable()} online={online()} open={(id) => openFile(id)} actions={(a) => (treeActions = a)} />
+            </Match>
+            <Match when={side() === "outline"}>
+              <OutlinePanel text={() => (textsChanged(), currentFile()?.text ? index.read(currentFile()!.id) : undefined)} path={() => currentFile()?.path} go={(h) => current() && openFile(current()!, { from: h.from, to: h.from })} />
+            </Match>
+            <Match when={side() === "search"}>
+              <SearchPanel doc={sync.doc} index={index} textsChanged={textsChanged} canWrite={writable()} open={openFile} actions={(a) => (searchActions = a)} />
+            </Match>
+          </Switch>
         </Show>
-        <Show when={problems()} fallback={<p class="empty note">Preparing preview…</p>}>
-          <Show when={errors()}>
-            <p class="note">{errors()}</p>
+      </div>
+
+      <section class="source" aria-label="Source">
+        <Show when={missing()}>
+          <div class="blank">
+            <p>This project does not exist, or you are not a member of it.</p>
+            <a href="/" onClick={follow}>
+              Back to projects
+            </a>
+          </div>
+        </Show>
+        <Show when={!loaded() && !missing()}>
+          <p class="empty pad" aria-busy="true">
+            {status().link.kind === "connecting" ? "Opening the project…" : "This device holds no copy of this project, so it opens once the server can be reached."}
+          </p>
+        </Show>
+        <Show when={loaded() && currentFile() && !currentFile()!.text}>
+          <AssetView project={props.project} file={currentFile()!} />
+        </Show>
+        <Show when={loaded() && files().length > 0 && !currentFile()}>
+          <p class="empty pad">Pick a file in the file panel.</p>
+        </Show>
+        <div class="editor-host" ref={(el) => (editorElement = el)} hidden={!currentFile()?.text} />
+      </section>
+
+      <section class="preview" aria-label="Preview">
+        <div class="preview-scroll" ref={(el) => (previewElement = el)} tabindex="0" role="region" aria-label="Typeset pages">
+          <Show when={previewError()}>
+            {(message) => (
+              <p class="preview-note" role="alert">
+                {message()} It retries by itself.{" "}
+                <button type="button" class="quiet" onClick={() => preview?.retry()}>
+                  Retry now
+                </button>
+              </p>
+            )}
           </Show>
+          <Show when={loaded() && problems() === undefined && !previewError()}>
+            <p class="preview-note" role="status">
+              {loadingBytes() > 0 ? `Loading the typesetter… ${(loadingBytes() / (1 << 20)).toFixed(0)} MB` : "Preparing the preview…"}
+            </p>
+          </Show>
+        </div>
+        <Show when={showProblems() && located().length > 0}>
+          <section class="problems" aria-label="Problems">
+            <header class="panel-head">
+              <h2>
+                {errorCount() > 0 ? `${errorCount()} ${errorCount() === 1 ? "error" : "errors"}` : ""}
+                {errorCount() > 0 && warningCount() > 0 ? ", " : ""}
+                {warningCount() > 0 ? `${warningCount()} ${warningCount() === 1 ? "warning" : "warnings"}` : ""}
+              </h2>
+              <button type="button" class="ghost square" aria-label="Hide the problem list" onClick={() => setShowProblems(false)}>
+                <Icon name="close" />
+              </button>
+            </header>
+            <ul>
+              <For each={located()}>
+                {(p) => (
+                  <li data-severity={p.severity}>
+                    <Show when={p.file} fallback={<span class="problem">{p.path ? `${p.path}: ` : ""}{p.message}</span>}>
+                      <button type="button" class="problem" onClick={() => goToProblem(p)}>
+                        <span class="problem-where">
+                          {p.file!.path}
+                          {p.line !== undefined ? `:${p.line}` : ""}
+                        </span>
+                        <span class="problem-text">
+                          <span class="sr-only">{p.severity === "error" ? "Error: " : "Warning: "}</span>
+                          {p.message}
+                        </span>
+                      </button>
+                    </Show>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </section>
         </Show>
       </section>
+
+      </main>
+
+      <footer class="statusbar">
+        <Show when={located().length > 0} fallback={<span>{problems() ? "No problems" : ""}</span>}>
+          <button type="button" class="status-button" data-bad={errorCount() > 0} aria-expanded={showProblems()} onClick={() => setShowProblems(!showProblems())}>
+            {errorCount()} {errorCount() === 1 ? "error" : "errors"}, {warningCount()} {warningCount() === 1 ? "warning" : "warnings"}
+          </button>
+        </Show>
+        <Show when={notice()}>
+          {(n) => (
+            <span class="notice" classList={{ bad: n().bad }} role="status">
+              {n().text}
+            </span>
+          )}
+        </Show>
+        <span class="grow" />
+        <Show when={role()}>
+          <span title="Your role in this project">{roleLabel(role()!)}</span>
+        </Show>
+        <Show when={pageCount() !== undefined}>
+          <span>
+            {pageCount()} {pageCount() === 1 ? "page" : "pages"}
+          </span>
+        </Show>
+        <Show when={currentFile()?.text}>
+          <span class="position">
+            Line {cursor().line}, column {cursor().column}
+            <Show when={cursor().selected > 0}> ({cursor().selected} selected)</Show>
+          </span>
+        </Show>
+      </footer>
+
+      <Switch>
+        <Match when={open() === "palette"}>
+          <Palette entries={paletteEntries} onClose={() => setOpen(undefined)} />
+        </Match>
+        <Match when={open() === "files"}>
+          <Palette entries={paletteEntries} only="file" onClose={() => setOpen(undefined)} />
+        </Match>
+        <Match when={open() === "shortcuts"}>
+          <ShortcutSheet commands={commands} onClose={() => setOpen(undefined)} />
+        </Match>
+        <Match when={open() === "members" && project()}>
+          {(p) => <Members project={p()} me={props.user.id} onClose={() => (setOpen(undefined), void loadProject())} onLeft={() => navigate("/")} onChanged={() => void loadProject()} />}
+        </Match>
+        <Match when={open() === "rename" && project()}>
+          {(p) => (
+            <NameDialog
+              title={`Rename ${p().name}`}
+              action="Rename"
+              initial={p().name}
+              onClose={() => setOpen(undefined)}
+              save={async (name) => {
+                setProject(await call("project_update", { params: { project: props.project }, body: { name } }))
+                void sync.device?.noteOpened(name, p().role).catch(() => {})
+                setOpen(undefined)
+              }}
+            />
+          )}
+        </Match>
+        <Match when={open() === "leave" && project()}>
+          {(p) => (
+            <Confirm
+              title={`Leave ${p().name}?`}
+              text="You will no longer see this project. An owner can add you again."
+              action="Leave project"
+              onClose={() => setOpen(undefined)}
+              run={async () => {
+                await call("member_remove", { params: { project: props.project, user: props.user.id } })
+                navigate("/")
+              }}
+            />
+          )}
+        </Match>
+        <Match when={open() === "delete" && project()}>
+          {(p) => (
+            <Confirm
+              title={`Delete ${p().name}?`}
+              text="This deletes the project's files and history for every member. It cannot be undone."
+              action="Delete project"
+              onClose={() => setOpen(undefined)}
+              run={async () => {
+                await call("project_delete", { params: { project: props.project } })
+                navigate("/")
+              }}
+            />
+          )}
+        </Match>
+      </Switch>
+    </div>
+  )
+}
+
+function initials(name: string): string {
+  const words = name.trim().split(/\s+/)
+  return ((words[0]?.[0] ?? "?") + (words.length > 1 ? (words[words.length - 1]![0] ?? "") : "")).toUpperCase()
+}
+
+/** A file that is not text: an image is shown, anything else is offered as a download. */
+function AssetView(props: { project: string; file: ProjectFile }): JSX.Element {
+  const url = (): string => `/api/projects/${encodeURIComponent(props.project)}/assets/${props.file.hash ?? ""}`
+  return (
+    <div class="asset">
+      <Show when={/\.(png|jpe?g|gif|svg|webp)$/i.test(props.file.path)} fallback={<p class="empty">{props.file.path} is not a text file, so it has no source to show.</p>}>
+        <img src={url()} alt={`The image ${props.file.path}`} />
+      </Show>
+      <a href={url()} download={props.file.path.split("/").pop()}>
+        Download {props.file.path}
+      </a>
     </div>
   )
 }

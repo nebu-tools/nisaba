@@ -1,28 +1,253 @@
 /**
- * How a project lives in its Loro document: a root `files` map keyed by a
- * random file id, each entry a map with a `path` and either a `text`
- * container or the `hash` of an asset.
+ * How a project lives in its Loro document, and every change the file tree
+ * makes to it.
+ *
+ * The root `files` map is keyed by a random file id. Each entry is a map
+ * with a `path` and either a `text` container or the `hash` of an asset.
+ * Folders do not exist on their own: a folder is a common start of paths.
+ *
+ * `FileIndex` reads the document once and then follows its events, so a
+ * keystroke costs one text read of the file it changed and nothing for the
+ * others. The preview, the search and the outline all read through it.
  */
-import type { LoroDoc, LoroMap, LoroText } from "loro-crdt"
+import { LoroMap, LoroText, type ContainerID, type LoroDoc, type LoroEventBatch } from "loro-crdt"
+import { LIMITS } from "../app/api.gen"
 
 export interface ProjectFile {
+  id: string
   path: string
   text?: LoroText
   hash?: string
 }
 
-/** Every file of the project, sorted by path. */
+/** The commit origin of file tree changes. The editor's undo leaves them alone. */
+export const TREE_ORIGIN = "tree"
+
+/** Every file of the project, sorted by path, then by id. */
 export function projectFiles(doc: LoroDoc): ProjectFile[] {
   const files = doc.getMap("files")
   const out: ProjectFile[] = []
-  for (const key of files.keys()) {
-    const entry = files.get(key) as LoroMap | undefined
+  for (const id of files.keys()) {
+    const entry = files.get(id) as LoroMap | undefined
     if (!entry || typeof entry.get !== "function") continue
     const path = entry.get("path")
     if (typeof path !== "string") continue
     const text = entry.get("text") as LoroText | undefined
     const hash = entry.get("hash") as string | undefined
-    out.push({ path, ...(text ? { text } : {}), ...(hash ? { hash } : {}) })
+    out.push({ id, path, ...(text ? { text } : {}), ...(typeof hash === "string" ? { hash } : {}) })
   }
-  return out.sort((a, b) => a.path.localeCompare(b.path))
+  return out.sort((a, b) => (a.path === b.path ? a.id.localeCompare(b.id) : a.path < b.path ? -1 : 1))
+}
+
+/** Why `path` cannot name a file, or undefined when it can. The server makes the same checks. */
+export function pathProblem(path: string): string | undefined {
+  if (path.length === 0) return "Give the file a name."
+  if (new TextEncoder().encode(path).length > LIMITS.pathMaxBytes) return `A path has at most ${LIMITS.pathMaxBytes} bytes.`
+  if (path.startsWith("/")) return "A path is relative to the project and does not start with /."
+  if (path.includes("\\")) return "Use / between folders, not \\."
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(path)) return "A path cannot hold control characters."
+  for (const part of path.split("/")) {
+    if (part === "") return "A path cannot have an empty part or end with /."
+    if (part === "." || part === "..") return "A path cannot have a part named . or .."
+  }
+  return undefined
+}
+
+/** File name endings that are edited as text. Anything else is uploaded as an asset. */
+const TEXT_ENDINGS = ["typ", "bib", "yml", "yaml", "toml", "json", "csv", "txt", "md", "tex", "cls", "sty", "xml", "html", "css", "js", "ts", "py", "r", "sh"]
+
+export function isTextPath(path: string): boolean {
+  const dot = path.lastIndexOf(".")
+  return dot >= 0 && TEXT_ENDINGS.includes(path.slice(dot + 1).toLowerCase())
+}
+
+const randomId = (): string => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("")
+
+function commit(doc: LoroDoc): void {
+  doc.commit({ origin: TREE_ORIGIN })
+}
+
+/** Adds a text file and returns its id. */
+export function createTextFile(doc: LoroDoc, path: string, text = ""): string {
+  const id = randomId()
+  const entry = doc.getMap("files").setContainer(id, new LoroMap())
+  entry.set("path", path)
+  const body = entry.setContainer("text", new LoroText())
+  if (text) body.insert(0, text)
+  commit(doc)
+  return id
+}
+
+/** Gives the file `id` a new path. A rename and a move are the same change. */
+export function moveFile(doc: LoroDoc, id: string, path: string): void {
+  const entry = doc.getMap("files").get(id) as LoroMap | undefined
+  if (!entry) return
+  entry.set("path", path)
+  commit(doc)
+}
+
+/** Moves every file under the folder `from` to the folder `to`, as one change. */
+export function moveFolder(doc: LoroDoc, from: string, to: string): void {
+  const files = doc.getMap("files")
+  for (const file of projectFiles(doc)) {
+    if (!file.path.startsWith(`${from}/`)) continue
+    ;(files.get(file.id) as LoroMap).set("path", `${to}/${file.path.slice(from.length + 1)}`)
+  }
+  commit(doc)
+}
+
+/** Removes the files with these ids, as one change. */
+export function deleteFiles(doc: LoroDoc, ids: string[]): void {
+  const files = doc.getMap("files")
+  for (const id of ids) files.delete(id)
+  commit(doc)
+}
+
+/** One node of the tree the file panel shows. */
+export interface TreeNode {
+  /** The name of this part of the path. */
+  name: string
+  /** The whole path of the file or folder. */
+  path: string
+  /** Set for a file. */
+  file?: ProjectFile
+  /** Another file has the same path (DESIGN.md section 3). */
+  conflict?: boolean
+  children: TreeNode[]
+}
+
+/** The files as a tree: folders first, then files, each by name. */
+export function buildTree(files: ProjectFile[]): TreeNode[] {
+  const root: TreeNode = { name: "", path: "", children: [] }
+  const count = new Map<string, number>()
+  for (const file of files) count.set(file.path, (count.get(file.path) ?? 0) + 1)
+  for (const file of files) {
+    const parts = file.path.split("/")
+    let node = root
+    for (let i = 0; i < parts.length - 1; i++) {
+      const path = parts.slice(0, i + 1).join("/")
+      let next = node.children.find((c) => !c.file && c.path === path)
+      if (!next) {
+        next = { name: parts[i]!, path, children: [] }
+        node.children.push(next)
+      }
+      node = next
+    }
+    node.children.push({ name: parts[parts.length - 1]!, path: file.path, file, children: [], ...((count.get(file.path) ?? 0) > 1 ? { conflict: true } : {}) })
+  }
+  const sort = (node: TreeNode): void => {
+    node.children.sort((a, b) => (!a.file === !b.file ? a.name.localeCompare(b.name, undefined, { numeric: true }) : a.file ? 1 : -1))
+    node.children.forEach(sort)
+  }
+  sort(root)
+  return root.children
+}
+
+/**
+ * The files of a document, kept current from its events.
+ *
+ * `list()` is rebuilt only when a file is added, removed or moved. `read(id)`
+ * gives a file's text as a string and reads the document again only after
+ * that text changed. `rev(id)` counts those changes.
+ */
+export class FileIndex {
+  private files: ProjectFile[] | undefined
+  private readonly texts = new Map<string, { rev: number; string: string | undefined }>()
+  private readonly byContainer = new Map<ContainerID, string>()
+  private readonly unsubscribe: () => void
+  private readonly listeners = new Set<(change: { tree: boolean; texts: string[] }) => void>()
+  /** Changes not yet told to the listeners. */
+  private pending: { tree: boolean; texts: Set<string> } | undefined
+
+  constructor(private readonly doc: LoroDoc) {
+    this.unsubscribe = doc.subscribe((batch) => this.follow(batch))
+  }
+
+  destroy(): void {
+    this.unsubscribe()
+    this.listeners.clear()
+  }
+
+  /**
+   * Calls `listener` after changes: whether the tree changed, and the ids of
+   * the texts that did. Loro reports a change inside the call that made it,
+   * which for typing is the editor's own update. The listeners run one
+   * microtask later, when that update has ended, and get the changes of all
+   * calls in between as one.
+   */
+  subscribe(listener: (change: { tree: boolean; texts: string[] }) => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  private follow(batch: LoroEventBatch): void {
+    let tree = false
+    const texts: string[] = []
+    for (const event of batch.events) {
+      const id = event.diff.type === "text" ? this.byContainer.get(event.target) : undefined
+      if (id === undefined) {
+        tree = true
+        continue
+      }
+      const held = this.texts.get(id)
+      if (held) {
+        held.rev++
+        held.string = undefined
+      }
+      texts.push(id)
+    }
+    if (tree) {
+      this.files = undefined
+      this.list()
+    }
+    if (!this.pending) {
+      this.pending = { tree: false, texts: new Set() }
+      queueMicrotask(() => {
+        const change = this.pending!
+        this.pending = undefined
+        for (const listener of this.listeners) listener({ tree: change.tree, texts: [...change.texts] })
+      })
+    }
+    this.pending.tree ||= tree
+    for (const id of texts) this.pending.texts.add(id)
+  }
+
+  list(): ProjectFile[] {
+    if (this.files) return this.files
+    this.files = projectFiles(this.doc)
+    const present = new Set<string>()
+    this.byContainer.clear()
+    for (const file of this.files) {
+      if (!file.text) continue
+      present.add(file.id)
+      this.byContainer.set(file.text.id, file.id)
+      if (!this.texts.has(file.id)) this.texts.set(file.id, { rev: 0, string: undefined })
+    }
+    for (const id of this.texts.keys()) if (!present.has(id)) this.texts.delete(id)
+    return this.files
+  }
+
+  get(id: string): ProjectFile | undefined {
+    return this.list().find((f) => f.id === id)
+  }
+
+  /** The first file at `path`. */
+  at(path: string): ProjectFile | undefined {
+    return this.list().find((f) => f.path === path)
+  }
+
+  /** The text of file `id`, or undefined for an asset or a file that is gone. */
+  read(id: string): string | undefined {
+    const file = this.get(id)
+    const held = this.texts.get(id)
+    if (!file?.text || !held) return undefined
+    held.string ??= file.text.toString()
+    return held.string
+  }
+
+  rev(id: string): number {
+    this.list()
+    return this.texts.get(id)?.rev ?? 0
+  }
 }

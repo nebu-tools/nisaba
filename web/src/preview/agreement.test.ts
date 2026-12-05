@@ -7,11 +7,14 @@
  */
 import { readFileSync } from "node:fs"
 import { LoroDoc, LoroMap, LoroText } from "loro-crdt/nodejs"
-import { beforeAll, describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it, vi } from "vitest"
 import { JsLiveCompiler, initSync } from "../wasm-generated/nisaba_compile_wasm.js"
 import { applyFile, type FileMessage } from "./apply"
 import { Feed, type FileState, fileStates } from "./feed"
 import type { Compiled, ToWorker } from "./messages"
+
+// The feed reads the document through sync/files.ts, which loads Loro; Node uses its own build.
+vi.mock("../loro", () => import("loro-crdt/nodejs"))
 
 const here = (path: string): URL => new URL(path, import.meta.url)
 const fontsJson = readFileSync(here("../../public/fonts/fonts.json"), "utf8")
@@ -62,7 +65,7 @@ function preview(doc: LoroDoc): { compile(): Promise<Compiled> } {
     files: () => fileStates(doc),
     post: (msg) => {
       if (msg.type === "compile") pending = msg
-      else if (msg.type !== "render") applyFile(compiler, msg satisfies FileMessage)
+      else if (msg.type !== "render" && msg.type !== "pdf") applyFile(compiler, msg satisfies FileMessage)
     },
     restart: () => {
       throw new Error("the worker should not restart")

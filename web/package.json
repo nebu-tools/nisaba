@@ -7,25 +7,29 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint --deny-warnings src bench vite.config.ts",
+    "lint": "oxlint --deny-warnings src bench e2e vite.config.ts playwright.config.ts",
     "test": "vitest run",
     "build": "vite build",
     "bench": "node bench/measure.mjs ../target/release/nisaba",
-    "postinstall": "patch-package"
+    "e2e": "playwright test"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.1",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/search": "6.7.2",
     "@codemirror/state": "6.7.1",
     "@codemirror/view": "6.43.8",
+    "@lezer/highlight": "1.2.5",
     "codemirror": "6.0.2",
-    "loro-codemirror": "0.3.3",
     "loro-crdt": "1.18.0",
     "solid-js": "1.9.19"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@playwright/test": "1.62.1",
     "@types/node": "22.20.1",
     "oxlint": "1.77.0",
-    "patch-package": "8.0.1",
     "typescript": "7.0.2",
     "vite": "8.2.1",
     "vite-plugin-solid": "2.11.16",

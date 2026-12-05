@@ -35,7 +35,7 @@
  * background fetch of a skipped asset that arrives calls `changed`.
  */
 import type { LoroDoc } from "loro-crdt"
-import { projectFiles } from "../sync/files"
+import { projectFiles, type FileIndex } from "../sync/files"
 import type { FromWorker, ToWorker } from "./messages"
 
 /** One file as the document holds it now. */
@@ -50,6 +50,31 @@ export function fileStates(doc: LoroDoc): FileState[] {
   return projectFiles(doc).map((f) =>
     f.text ? { path: f.path, text: f.text.toString() } : { path: f.path, ...(f.hash ? { hash: f.hash } : {}) },
   )
+}
+
+/**
+ * The files of an index as the feed compares them. `text` is read only when
+ * the feed looks at it, and the index reads a text again only after it
+ * changed, so an unchanged file costs one comparison of two references.
+ * Of two files with one path, the first is typeset.
+ */
+export function indexStates(index: FileIndex): FileState[] {
+  const out: FileState[] = []
+  let last: string | undefined
+  for (const f of index.list()) {
+    if (f.path === last) continue
+    last = f.path
+    if (f.text) {
+      const id = f.id
+      out.push({
+        path: f.path,
+        get text(): string {
+          return index.read(id) ?? ""
+        },
+      })
+    } else out.push({ path: f.path, ...(f.hash ? { hash: f.hash } : {}) })
+  }
+  return out
 }
 
 export interface FeedHost {
@@ -103,6 +128,7 @@ export class Feed {
   private attempt = 0
   private fetches = 0
   private stopped = false
+  private waiters: { resolve: (id: number) => void; reject: (error: Error) => void }[] = []
 
   constructor(private readonly host: FeedHost) {}
 
@@ -119,6 +145,7 @@ export class Feed {
    * layout or page of an older one, as from a worker that was replaced or a
    * compile the watchdog gave up on, must not reach the screen. */
   accepts(msg: FromWorker): boolean {
+    if (msg.type === "loading" || msg.type === "pdf" || msg.type === "fetched") return true
     return msg.type === "failed" || msg.id === this.id
   }
 
@@ -150,6 +177,50 @@ export class Feed {
     // A compile that worked resets the retry delays.
     this.attempt = 0
     if (this.dirty) this.compile()
+    else this.resolveWaiters(this.id)
+  }
+
+  /**
+   * Ensures the latest source revision has finished compiling and resolves
+   * with its compile id. Rejects if the preview fails or is stopped first.
+   */
+  ensureCompiled(): Promise<number> {
+    if (this.stopped) return Promise.reject(new Error("the preview was closed"))
+    if (this.current.kind === "failed") this.retry()
+    else if (this.current.kind === "idle" && (this.id === 0 || this.dirty || this.hasUnsentChanges())) this.compile()
+    if (this.current.kind === "idle") return Promise.resolve(this.id)
+    return new Promise<number>((resolve, reject) => {
+      this.waiters.push({ resolve, reject })
+    })
+  }
+
+  private hasUnsentChanges(): boolean {
+    const files = this.host.files()
+    if (files.length !== this.sent.size) return true
+    for (const file of files) {
+      const held = this.sent.get(file.path)
+      if (!held) return true
+      if (file.text !== undefined) {
+        if (held.kind !== "text" || held.text !== file.text) return true
+      } else if (file.hash !== undefined) {
+        if (held.kind !== "asset" || held.hash !== file.hash) return true
+      }
+    }
+    return false
+  }
+
+  private resolveWaiters(id: number): void {
+    if (this.waiters.length === 0) return
+    const list = this.waiters
+    this.waiters = []
+    for (const w of list) w.resolve(id)
+  }
+
+  private rejectWaiters(error: Error): void {
+    if (this.waiters.length === 0) return
+    const list = this.waiters
+    this.waiters = []
+    for (const w of list) w.reject(error)
   }
 
   /** The worker died, could not start, or reported a failure. */
@@ -162,6 +233,7 @@ export class Feed {
     this.host.clearTimer(this.watchdog)
     this.host.clearTimer(this.retryTimer)
     for (const abort of this.aborts) abort.abort()
+    this.rejectWaiters(new Error("the preview was closed"))
   }
 
   private compile(): void {
@@ -283,6 +355,7 @@ export class Feed {
     const attempt = this.attempt++
     this.current = { kind: "failed", message, attempt }
     this.host.failed(message)
+    this.rejectWaiters(new Error(message))
     this.retryTimer = this.host.setTimer(() => this.retry(), RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]!)
   }
 }

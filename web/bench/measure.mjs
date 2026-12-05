@@ -45,9 +45,10 @@ try {
     await page.getByLabel("Name").fill("Sam Example")
     await page.getByLabel("Email").fill("sam@example.org")
     await page.getByLabel("Password").fill("correct horse battery")
-    await page.getByRole("button", { name: "Create account" }).click()
-    await page.getByLabel("New project").fill("Notes")
-    await page.getByRole("button", { name: "Create" }).click()
+    await page.getByRole("button", { name: "Create the administrator account" }).click()
+    await page.getByRole("button", { name: "Start a project" }).click()
+    await page.getByLabel("Name").fill("Notes")
+    await page.getByRole("button", { name: "Create project" }).click()
     await page.locator(".cm-content").waitFor()
     results.coldStartToEditorMs = round(performance.now() - spawnAt)
     await page.locator(".page canvas").first().waitFor({ timeout: 180_000 })
@@ -63,14 +64,14 @@ try {
   // First preview of the 30-page fixture, from a cold browser cache.
   const page = await context.newPage()
   const t0 = performance.now()
-  await page.goto(`${base}/?p=${id}`)
+  await page.goto(`${base}/p/${id}`)
   await page.locator(".page canvas").first().waitFor({ timeout: 180_000 })
   results.fixtureFirstPreviewMs = round(performance.now() - t0)
   results.fixturePages = await page.locator(".page").count()
   results.fixtureCycle0 = await page.evaluate(() => window.__nisaba.firstPreviewMs)
 
   // Keystroke to painted page while typing into a chapter.
-  await page.locator("#files a", { hasText: "chapters/ch01.typ" }).click()
+  await page.getByRole("treeitem", { name: "ch01.typ", exact: true }).click()
   await page.locator(".cm-content").click()
   await page.keyboard.press("Control+Home")
   for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowDown")
@@ -105,11 +106,11 @@ try {
     let online = false
     // While offline, the page's socket opens but the server never answers.
     await offline.routeWebSocket(/\/sync\//, (ws) => { if (online) ws.connectToServer(); else sockets.push(ws) })
-    await offline.goto(`${base}/?p=${id}`)
+    await offline.goto(`${base}/p/${id}`)
     await offline.locator(".cm-content").click()
     await offline.keyboard.press("Control+End")
     await offline.keyboard.type("\nWritten while offline.")
-    await offline.getByRole("status").filter({ hasText: "Offline · changes kept on this device" }).waitFor()
+    await offline.locator("#save-state").filter({ hasText: "Changes are kept on this device." }).waitFor()
     await offline.waitForTimeout(300)
     await offline.reload()
     await offline.locator(".cm-content", { hasText: "Written while offline." }).waitFor({ timeout: 10_000 })
@@ -118,7 +119,7 @@ try {
     results.serverHadOfflineEditBeforeReconnect = before.includes("Written while offline.")
     online = true
     for (const ws of sockets) await ws.close({ code: 4000, reason: "test reconnect" })
-    await offline.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor({ timeout: 30_000 })
+    await offline.locator("#save-state").filter({ hasText: /^Saved$/ }).waitFor({ timeout: 30_000 })
     const after = await (await context.request.get(`${base}/api/projects/${id}/files`)).text()
     results.serverHasOfflineEditAfterReconnect = after.includes("Written while offline.")
     await offline.close()

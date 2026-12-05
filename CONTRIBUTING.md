@@ -28,6 +28,17 @@ cargo test --workspace
 
 The server embeds `web/dist-server`, so build the web client before you test the server.
 
+The browser tests drive the real server binary in Chromium and Firefox. Each test starts its own server on a free port with an empty data directory. Build the client and a release binary first:
+
+```sh
+cargo build --release -p nisaba-server
+cd web
+bunx playwright install chromium firefox
+bun run e2e
+```
+
+`NISABA_BIN` names another binary. `e2e/speed.spec.ts` measures the client's speed targets (DESIGN.md section 11) in Chromium and fails beyond them; on a machine that is busy with other work, `SPEED_SLACK=3` multiplies the targets. `SHOTS=1 bun run e2e shots` writes a screenshot of every screen and state, in both themes, to `/tmp/nisaba-web-shots`.
+
 The measurements in the pull request text come from a test that is off by default:
 
 ```sh
@@ -42,6 +53,8 @@ On Linux, `cargo test` includes `crates/nisaba-server/tests/sandbox.rs`, which f
 - A new route needs an entry in `routes.rs` and a handler in `crates/nisaba-server/src/http/mod.rs`; the conformance test `every_route_answers_as_described` then calls it.
 - Put a new fixed limit in `crates/nisaba-server/src/limits.rs`, and test it at its edge.
 - Add a test for each change in behaviour.
+- The web client calls the API only through `call` in `web/src/app/api.ts`, and a screen branches on an error's `code`, never on its message.
+- Every action of the workspace is a command in `web/src/app/Workspace.tsx`, so the palette and the shortcut sheet list it.
 - Commit no build output, `.env` files or secrets.
 
 ## Licence

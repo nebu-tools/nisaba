@@ -50,10 +50,12 @@ crates/
                       fingerprints, raster and PDF output
   nisaba-compile-wasm/ wasm-bindgen wrapper of LiveCompiler for the browser
 web/
-  src/app/            screens and the workspace shell
-  src/sync/           sync client and the device log in IndexedDB
-  src/editor/         CodeMirror setup, review marks, comments, presence
+  src/app/            screens, the workspace shell, commands and the API call
+  src/sync/           sync client, its status, the device log in IndexedDB
+                      and the project's files
+  src/editor/         CodeMirror bound to Loro, Typst colours, presence
   src/preview/        preview worker and page view
+  public/sw.js        the service worker that keeps the app's own files
   bench/              the test document generator and the benchmark script
   e2e/                Playwright tests against the real binary
 ```
@@ -409,22 +411,91 @@ store, in the order it saw them. When a project opens, the client imports
 these entries before it connects, so the editor shows the last state the
 device knew, also offline. When there are more than 50 entries at start, and
 after every 50 appends while the project is open, the client replaces the
-entries with one snapshot in one IndexedDB transaction.
+entries with one snapshot in one IndexedDB transaction. It does this when
+the main thread is idle.
 
-Before the first Ack of a session, and while offline, the device log is the
-only copy of new edits. The save indicator therefore has these states:
+A log belongs to one account and one project: its entries carry the key
+`{user id}/{project id}`. Two people who use one browser never see each
+other's unsent text, and a person who signs in again finds theirs. Signing
+out does not delete it.
 
-| State | Text | Meaning |
-|---|---|---|
-| saved | Saved | The server acknowledged every local change. |
-| saving | Saving… | Connected; some changes are not acknowledged yet. |
-| offline | Offline · changes kept on this device | Not connected; every change is in IndexedDB. |
-| unsafe | Not saved on this device | IndexedDB failed or is unavailable, and some changes exist only in memory. |
-| stopped | Stopped (with the reason) | The server ended access (4004, 4401, 4003). |
-| full | Not saved: the project is full | The project reached its limit (4130). The edits stay on the device. |
-| failed | Sync failed | Three malformed-frame closes in a row, or a protocol mismatch (4400). A Reload button is shown. |
+Two tabs of one person write to the same log. Every entry carries a random
+mark of the tab that wrote it, and a tab remembers the keys of the entries
+it read at start. Before it compacts, it imports every entry that has
+another tab's mark and that it did not read, so the snapshot holds what the
+other tab wrote, and a snapshot never replaces an edit it lacks.
+
+The database also holds, per account, the projects opened on this device
+with their name and the person's role. The project list shows them when the
+server cannot be reached.
+
+### What the client says about the connection and the changes
+
+The sync client reports one status with two independent parts, and
+`web/src/sync/status.ts` turns it into words. The top bar always answers
+"have my changes reached the server?". A banner under it appears only when
+the person should know more or can do something.
+
+The connection (`link`):
+
+| Link | When |
+|---|---|
+| connecting | The first connection of this visit has no Welcome yet. |
+| live | Welcome arrived. |
+| reconnecting | The connection ended and the client tries again after its backoff. The cause is `network` (1000, 1006, 4000 and a connection that was silent for 45 s), `restarting` (1012) or `busy` (1013, 4002, 4008, 4029, 4500). |
+| ended | The client stopped: `signed-out` (4401), `removed` (4004), `full` (4130), `updated` (4400) or `failed` (three malformed frames in a row). |
+
+The changes (`changes`):
+
+| Changes | Meaning |
+|---|---|
+| saved | The newest version vector the server sent includes every local change. This stays true while disconnected, until the person edits. |
+| saving | Live, and some changes are not acknowledged yet. |
+| kept | Some changes are not on the server; every one is in IndexedDB. |
+| unsafe | IndexedDB failed or is unavailable, and some changes exist only in memory. |
+| unknown | Before the first Welcome of a visit, with no edit made in it. |
+
+The client also holds `access`, `write` or `read`. A viewer and a commenter
+read: the client sends no update and the editor is read-only. After 4003
+the client sets `read` itself, reconnects and reads on. Until the workspace
+knows the person's role, from the server or from this device, the client
+reads and sends nothing, and the top bar says what the connection does, not
+"Read-only".
+
+What the top bar says:
+
+| State | Text |
+|---|---|
+| Live, saved | Saved |
+| Live, saving | Saving… |
+| Live, saving for 10 s without an Ack | Saving… the server has not confirmed yet |
+| Connecting | Connecting… and, after an edit, "Changes are kept on this device." |
+| Reconnecting, network | Offline. Everything is saved. / Offline. Changes are kept on this device. |
+| Reconnecting, 1012 | The server is restarting. (and the same second sentence) |
+| Reconnecting, busy | The server is busy. (and the same second sentence) |
+| Read access | Read-only |
+| Ended, 4401 | Signed out |
+| Ended, 4004 | No access |
+| Ended, 4130 | Not saved: the project is full |
+| Ended, 4400 | Reload needed |
+| Ended, malformed frames | Sync failed |
+| Unsafe, in any link | Not saved on this device |
+
+The banner says, in whole sentences: for a viewer, that the role does not
+allow editing; after 4003, that the role changed, that earlier changes are
+kept on this device and were not sent, and it offers the open file's text
+as a download; while reconnecting, what happened and when the next try is,
+with "Try now" (for a lost network only after 10 s); after 4401 and 4004,
+the server's reason from the close frame and the way on ("Sign in", "Back
+to projects"); for a full project, that the edits are kept on this device
+and that copying the text into a new project lets the person go on.
 
 In the unsafe state the page asks for confirmation before it closes.
+
+The workspace asks the server for the person's role when it opens, when the
+server closes with 4003, when the tab becomes visible, and once a minute.
+A role that allows writing again sets `access` back to `write`, and the
+client sends what the server lacks, including changes kept from before.
 
 ### Close codes and failure handling
 
@@ -434,15 +505,15 @@ In the unsafe state the page asks for confirmation before it closes.
 | 1006 | Connection lost | Reconnect with backoff. |
 | 1012 | The server is stopping; it finished every update it had received | Reconnect with backoff. |
 | 4000 | Malformed frame, or parts out of order, or a Presence frame over 64 KiB | Reconnect with backoff. After three in a row with no Ack between them, stop and show "Sync failed" with a Reload button. |
-| 4004 | Unknown project, or the user is not a member, was removed, or the project was deleted | Stop; the save state says "Stopped" with the reason. |
+| 4004 | Unknown project, or the user is not a member, was removed, or the project was deleted | Stop; the top bar says "No access" and the banner gives the reason. The editor is read-only. |
 | 1013 | Try again later: the server holds too many large updates in parts at once, or an unfinished one holds the space this update needs in its project | Reconnect with backoff and send again. |
 | 4002 | Too slow | The client did not read its frames: its queue on the server filled, or one frame waited 30 s to be sent. Reconnect with backoff. |
 | 4008 | An update in parts did not finish before its deadline | Reconnect with backoff and send again. |
-| 4003 | Not allowed: the role does not allow the update, or changed so that the user may no longer write | Reload the role and continue read-only. Local changes stay in IndexedDB. |
+| 4003 | Not allowed: the role does not allow the update, or changed so that the user may no longer write | Reconnect and continue read-only; ask the server for the role. Local changes stay in IndexedDB and go out if the role returns. |
 | 4029 | Too many connections: the project has too many sockets, or the account has 32 open | Reconnect with backoff. |
 | 4130 | The update, or its declared length, does not fit beside what the project stores, under its 32 MiB | Stop; do not retry. The save state says "Not saved: the project is full", and a note says that the edits are kept on this device and that copying the text into a new project lets the user go on. |
 | 4400 | Protocol version mismatch | Show "Nisaba was updated. Reload to continue." Local changes stay in IndexedDB and go out after the reload. |
-| 4401 | No valid session: never had one, signed out, signed out everywhere, expired, ended by a password change in another session, or the account was deleted | Stop; the save state says "Stopped" with the reason. A reload shows the sign-in screen. Local changes stay in IndexedDB. |
+| 4401 | No valid session: never had one, signed out, signed out everywhere, expired, ended by a password change in another session, or the account was deleted | Stop; the top bar says "Signed out" and the banner gives the reason and a "Sign in" button. Local changes stay in IndexedDB and go out after the sign-in. |
 | 4409 | Project replaced | Planned with the archive (section 10): offer the unsent changes as a download, then clear the device log and reload. |
 | 4500 | Server error, such as a full disk; nothing of the update was kept | Reconnect with backoff. |
 
@@ -803,7 +874,19 @@ The browser runs `LiveCompiler` in a dedicated worker.
    width times the device pixel ratio. It sends each page as an `ImageBitmap`,
    which the page draws into a canvas without copying.
 5. Changed pages that are off screen are marked stale. The page asks for them
-   when they scroll into view.
+   when they scroll into view. When the pane changes its width, the visible
+   pages are drawn again at the new width.
+
+The page learns which files changed from the file index (section 9), which
+follows the document's events. A key press reads the text of the one file it
+changed and sends that file; the other files are neither read nor compared.
+The compiler replaces a file's text by its common start and end with the
+old text, so Typst parses again only around the edit, and its memoized
+results keep every part of the layout the edit did not touch.
+
+The worker also answers a request for the PDF of the last layout that
+compiled. The workspace uses it when the server does not hold every change
+this device holds (section 9).
 
 Rasterizing in the worker matters. An SVG page of the test document is about
 400 KB of markup. Inserting one into the page cost the main thread about
@@ -1077,6 +1160,73 @@ signals.
 The client has one module per screen and per panel. It has no `effect`
 library and no schema library.
 
+The code of the workspace (the editor, Loro, the sync client) is a separate
+chunk. The sign-in screen and the project list do not load it; the project
+list fetches it in the background, so a project opens at once.
+
+### The editor binding
+
+`web/src/editor/binding.ts` binds one CodeMirror view to one Loro text. An
+edit in the editor is written to the Loro text in the same step and
+committed under the binding's own origin; nothing waits for the network or
+the compiler. Every other change to that text reaches the editor as the
+deltas Loro reports: an import from the server, an undo, a replace across
+the project. Loro's JavaScript positions and CodeMirror's are both UTF-16
+offsets. The binding is Nisaba's own and replaces the patched
+`loro-codemirror` package.
+
+Undo is Loro's `UndoManager`, so it takes back this person's changes and
+leaves other people's text alone. One manager lives as long as a file is
+open in the editor; opening another file starts a new undo history. File
+tree changes are committed under the origin `tree`, which undo skips, so
+Ctrl+Z in the text never renames a file. A replace across the project is
+one commit, and one undo takes it back in every file.
+
+### Files
+
+`web/src/sync/files.ts` holds every change the file tree makes: a new text
+file, a rename or move (one change of `path`), a folder move (the `path` of
+each file in it, in one commit) and a delete. They are changes to the
+project document and sync like text. The client checks a path with the
+server's rules before it writes it. An uploaded file whose name ends like a
+text file and whose bytes are UTF-8 becomes text in the document; the same
+path again replaces the text. Any other upload goes to
+`POST /api/projects/{id}/assets`, and the client then removes older entries
+with that path.
+
+`FileIndex` reads the document once and then follows its events. It tells
+its listeners which texts changed, and turns a text into a string again
+only after it changed. The preview, the search and the outline read through
+it, so a key press costs one read of the file it changed and nothing for
+the others.
+
+### Presence
+
+Each client keeps one entry in a Loro ephemeral store under its peer id:
+the person's name, the file they are in and their selection as Loro
+cursors. The entries travel in Presence frames (section 4). The top bar
+shows the other clients as initials; choosing one opens their file. The
+editor draws the cursors and selections of clients that are in the same
+file, with the person's name. An entry that is not refreshed for 30 s is
+dropped; a client refreshes its own every 10 s.
+
+### The app's own files, offline
+
+A service worker (`web/public/sw.js`) keeps the app's own files, so the
+page loads while the server cannot be reached. Files under `/assets/` and
+the font files are answered from its cache first; the page and every other
+file from the network first, with the last good answer as the fallback. It
+keeps no answer of the API, no project file and nothing of the sync socket.
+`shell.json`, written by the build, lists the hashed files of the current
+build; files of older builds are dropped from the cache.
+
+The app remembers who was signed in. When `GET /api/session` fails for
+lack of an answer and a person is remembered, the app starts for that
+person from what IndexedDB holds for their account: the project list names
+the projects on this device, and such a project opens, edits and typesets
+from the device log. The app asks the server again every 5 s. With nobody
+remembered, it shows the error and a retry button.
+
 ### HTTP API types
 
 The HTTP API and the sync protocol have one description, `api/openapi.json`,
@@ -1105,6 +1255,23 @@ handler panics. The test `every_route_answers_as_described` walks the
 description and calls every route on the real binary with valid input and
 with each kind of invalid input the description implies, and checks every
 answer against the schemas.
+
+In the client, `call(route, { params, query, body })` in
+`web/src/app/api.ts` is the only way to the API. It takes a route's name
+from `Routes`, so the path parameters, the query, the body and the answer
+are typed by the description. A refusal is an `ApiFailure` with the
+server's `code`, `message`, `field`, `retry_after` and `problems`. When no
+answer in the error shape comes, as with a lost connection or an error page
+of a proxy, the code is `unreachable`, the one code the client makes
+itself. Any route that answers `not_signed_in` makes the app ask for the
+session again, which shows the sign-in screen.
+
+Every form shows the server's `message` next to the `field` the error
+names, and puts the cursor there. For the codes that name no field
+(`wrong_credentials`, `wrong_setup_code`, `email_taken`, `already_member`)
+the form says which field the message belongs to. No screen compares the
+text of a message. `too_many_attempts` and `busy` carry `retry_after`; the
+form counts the seconds down and holds its button until they have passed.
 
 ### Serving the client
 
@@ -1140,46 +1307,102 @@ API answers carry `Cache-Control: no-store` unless they set their own.
 
 ### Screens
 
-| Screen | Content |
-|---|---|
-| Setup | First-run form: setup code, name, email, password. |
-| Sign in | Email and password, and "Sign in with …" when OIDC is set. |
-| Invitation | Make an account or sign in, then join the project. |
-| Projects | Projects you are a member of, most recent first; search; "New project"; "Import archive". |
-| Workspace | The editor for one project (below). |
-| Account | Name, password, editor preferences, sign out. |
-| Administration | Users, password-reset links, OIDC settings, package cache. Administrators only. |
+Each screen has an address, and the server answers every such address with
+the client, so a reload stays on the screen.
+
+| Screen | Address | Content | Since |
+|---|---|---|---|
+| Setup | any, while no account exists | First-run form: setup code when the server needs one, name, email, password. | N3 |
+| Sign in | any, while nobody is signed in | Email and password. "Sign in with …" when OIDC is set (N8). | N3 |
+| Projects | `/` | Projects you are a member of, most recent first; a filter by name; "New project"; per project: rename and delete for an owner, members, leave. A mark on projects this device holds. "Import archive" comes with N9. | N3 |
+| Workspace | `/p/{project}`, `?file=` names the open file | The editor for one project (below). | N3 |
+| Account | `/account` | Name, password, theme, sign out, sign out on every device. Editor preferences come later. | N3 |
+| Accounts | `/admin` | Administrators only: every account, a form that makes one with a first password, delete. Password-reset links and OIDC settings come with N8, the package cache with N6. | N3 |
+| Invitation | | Make an account or sign in, then join the project. | N8 |
+
+Members and roles are a dialog, opened from the project list and from the
+workspace: the list, and for an owner a form to add a member by email, a
+role choice per member and a remove button. Anyone may leave. The server's
+refusal to drop the last owner is shown at the member it was about.
 
 ### The workspace
 
 ```
-┌───────────────────────────────────────────────────────────────────────┐
-│ ‹ Projects / Rock pools ▾   chapters/ch02.typ     Saved  ●●  Share  Export │
-├──┬────────────┬──────────────────────────────┬──────────────────┬──┤
-│F │ file tree  │                              │                  │P │
-│O │ or outline │          editor              │     preview      │R │
-│R │ or refs    │                              │  or review list  │  │
-│S │ or search  │                              │                  │  │
-│H │ or history │                              │                  │  │
-└──┴────────────┴──────────────────────────────┴──────────────────┴──┘
+┌──────────────────────────────────────────────────────────────────────┐
+│ ‹ Projects  Rock pools ▾ │ chapters/ch02.typ      ● Saved  BE  Share  PDF  ⌘ │
+├──┬───────────┬─────────────────────────────┬─────────────────────────┤
+│F │ file tree │                             │                         │
+│O │ or outline│          editor             │        preview          │
+│S │ or search │                             │                         │
+│  │           │                             ├─────────────────────────┤
+│  │           │                             │ problems                │
+├──┴───────────┴─────────────────────────────┴─────────────────────────┤
+│ 1 error, 0 warnings                      Editor  28 pages  Line 4, column 9 │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-The top bar has five controls. On the left are the way back to projects
-and the project name, which opens a menu with Rename, Project settings,
-Download archive and Delete. Next is the open file's path. On the right are
-the save state, the people present, Share and Export.
+The top bar holds the way back to projects; the project name, which opens
+a menu with Members and roles, Rename, Leave and Delete; the open file's
+path; the save state; the people present; Share, which opens the members;
+PDF; and the command palette. Project settings and the archive download
+join the menu with their build steps.
 
-Everything else moves to two vertical rails. The left rail switches the left
-panel between Files, Outline, References, Search and History. The right rail
-switches the right panel between Preview and Review, the list of suggestions
-and comment threads. Each rail button has a keyboard shortcut. The command
-palette (Ctrl+K or Cmd+K) lists every command, file and heading, so no feature
-depends on finding its button. Account settings and sign-out move into the
-account menu on the Projects screen and the palette.
+The left rail switches the left panel between Files, Outline and Search;
+References and History join it with N5 and N7. The right side is the
+preview, with the list of problems under it; the review list joins it with
+N4. A status line at the bottom shows the problem count, short messages,
+the person's role, the page count and the cursor position.
+
+A problem names its file and line. Choosing one opens that file and
+selects the range. The editor underlines the problems of the open file
+only: a problem in an included file marks nothing in the file that includes
+it. Compiler ranges are UTF-16 offsets into the file the compiler names,
+which are editor positions as they are. F8 and Shift+F8 walk the problems.
+
+Every action is a command (`web/src/app/commands.ts`). The command palette
+(Ctrl+K or Cmd+K) lists every command, file and heading, so no feature
+depends on finding its button. F1 opens a sheet of every key. The keys:
+
+| Key | Does |
+|---|---|
+| Mod+K | Command palette |
+| Mod+P | Go to a file |
+| Mod+Shift+E, Mod+Shift+O, Mod+Shift+F | Files, outline, search in the project |
+| Mod+B, Alt+Shift+P | Show or hide the side panel, the preview |
+| Alt+Shift+E, or Escape outside the editor | Go to the editor |
+| F8, Shift+F8 | Next, previous problem |
+| Alt+N | New file |
+| Mod+Shift+D | Download the PDF |
+| Mod+S | Says that Nisaba saves by itself, and the save state |
+| F1 | Keyboard shortcuts |
+| Mod+F, Mod+G, Mod+D, Mod+Shift+L, Alt+G | In the editor: find and replace, find next, add the next occurrence, select every occurrence, go to a line |
+
+Mod is Cmd on a Mac and Ctrl elsewhere. Tab indents in the editor; Escape
+and then Tab leaves it. In the file tree the arrow keys move, Enter opens,
+F2 renames or moves, and Delete deletes.
 
 Project search runs in the client. The client holds every text file of the
 project, so it searches them directly and shows matches by file with their
-lines. Replace-all is one Loro change.
+lines; it can match case, whole words and regular expressions, and lists at
+most 2000 matches. Replace-all is one Loro change.
+
+PDF downloads the server's export when the server holds everything this
+device holds: the connection is live and the changes are saved. Otherwise
+the compiler in the browser makes the PDF from the text on this device, so
+the file never lacks a change the person can see, and it works offline. A
+document with errors gives no PDF and a message that says so.
+
+The interface has a light and a dark theme. It follows the system until
+the person picks one; the choice is kept on the device. Colours are
+variables of the style sheet, and the editor and its syntax colours use the
+same variables. The display face is Libertinus Serif, the face Typst sets
+documents in by default; the page takes it from the font files the server
+already holds for the typesetter.
+
+The layout holds from 900 px wide. Below 720 px the workspace shows one
+pane at a time, picked in a bar at the bottom: the pages first, then the
+source, the files and the search. The project list and the other screens
+reflow to one column.
 
 ### Loading, empty, offline and error states
 
@@ -1188,42 +1411,44 @@ Loading:
 - Opening a project shows the file tree and the editor from the device log
   as soon as IndexedDB answers, before the socket connects.
 - The first time, the preview loads the compiler. The preview pane says
-  "Loading the typesetter (first time only)" and shows the bytes received.
-  After that the browser cache serves it.
-- When a step takes longer than 3 s, the screen names the step: "Waiting for
-  the server", "Loading the typesetter", "Typesetting 28 pages".
+  "Loading the typesetter…" with the megabytes received, and "Preparing the
+  preview…" before and after that. After the first time the browser cache
+  and the service worker serve it. Naming a step that takes longer than 3 s
+  ("Waiting for the server", "Typesetting 28 pages") comes later.
 
 Empty:
 
-- No projects: "Start a project" and "Import an archive", with one sentence
-  that says what a project is.
+- No projects: one sentence that says what a project is, and "Start a
+  project". "Import an archive" comes with N9.
 - An empty file: a hint line in the editor that disappears on typing.
-- No references: "Import references" with the accepted formats.
-- No comments: "Select text and press Ctrl+Alt+M to comment."
+- A file without headings: the outline says what a heading is.
 
 Offline:
 
-- The save state says "Offline · changes kept on this device". After 10 s
-  offline, a quiet banner says that editing and the preview continue and that
-  the changes go to the server on reconnection.
-- Export uses the browser compiler. Share, invitations and history, which need
-  the server, are disabled and say why.
-- A project never opened on this device cannot open offline. The Projects
-  screen marks the projects the device holds.
+- The top bar says "Offline. Changes are kept on this device." After 10 s a
+  quiet banner says that editing and the preview continue and that the
+  changes go to the server on reconnection, with the time of the next try
+  and "Try now".
+- PDF uses the browser compiler. Members, rename, leave, delete and upload,
+  which need the server, are disabled.
+- A project never opened on this device cannot open offline, and the
+  workspace says so. The Projects screen marks the projects the device
+  holds, and lists only those while the server cannot be reached.
 
 Errors:
 
 - A compile error keeps the last good pages, dims them, and labels them
-  "Showing the last version that compiled". A strip under the preview lists
+  "Showing the last version that compiled". A list under the preview shows
   the problems. Selecting a problem opens its file at its range. The editor
-  underlines the same ranges.
+  underlines the ranges that lie in the open file.
 - Losing write access (4003) turns the editor read-only with a banner. Local
-  changes stay on the device and the banner offers them as a download.
-- An expired session (4401) stops sync and says so in the save state; a
-  reload shows the sign-in screen. Unsent changes stay in IndexedDB.
-- When the session request fails, the app shows the error and a Retry
+  changes stay on the device and the banner offers the open file's text as
+  a download.
+- An ended session (4401) stops sync and says so in the top bar and a
+  banner with "Sign in". Unsent changes stay in IndexedDB.
+- When the session request fails, the app shows the error and a retry
   button, and retries by itself every 5 s.
-- When IndexedDB is unavailable, as in some private windows, the save state
+- When IndexedDB is unavailable, as in some private windows, the top bar
   says "Not saved on this device" while changes are unacknowledged, and the
   page asks for confirmation before it closes.
 
@@ -1277,6 +1502,13 @@ absolute path, a `..` component or a duplicate path stops the import.
 | Update to Ack on a local network, 95th percentile | < 50 ms | 5.0–5.9 ms over loopback (see below) |
 | Room open, snapshot plus 500 log entries | < 100 ms | 8.1–8.7 ms for a snapshot of 1 MiB of text and 499 entries (see below) |
 | First visit, compiler download on a 50 Mbit/s link | < 3 s | 7.8 MB module (brotli) plus the faces the document uses; about 1.3 s by size, not measured on a link |
+| Key press to its character on screen, median / 95th percentile, 28 pages | < 33 / 50 ms | 12.6 / 19.8 ms |
+| Key press to its character on screen, median, project with 1 MiB of text | < 33 ms | 19.5 ms |
+| Project with 1 MiB of text to the open file in the editor, from the server / from the device log | < 1.5 / 1 s | 0.39 / 0.30 s |
+| Main-thread tasks of 50 ms or more while typing, 28 pages and 1 MiB | none | none |
+| Longest main-thread task while the 1 MiB project opens from the device log | < 100 ms | 55 ms |
+| After 12,000 key presses (an hour of typing): growth of the page's heap / of its process | < 60 / 500 MB | 2.1 / 115 MB |
+| After 12,000 key presses: entries in the device log | at most 110 | 25 |
 | Concurrent editors in one project | 20 | not measured |
 | Open projects on one server, 2 GB RAM | 200 | not measured |
 
@@ -1289,6 +1521,20 @@ was 14 to 31 at the time, so they are indications only. The test document is
 generated by `web/bench/fixture.mjs`: a field guide to rock pools in ten
 chapter files, with five SVG figures, five PNG figures, an outline and 60
 BibTeX entries cited throughout.
+
+The seven client rows from "Key press to its character" on are measured by
+`web/e2e/speed.spec.ts` in headless Chromium, which fails beyond a target.
+It runs by hand and not in CI, because it needs a quiet machine;
+`SPEED_SLACK` multiplies the targets on a busy one. The numbers are from
+one run in build step N3 on the same workstation while its load average was
+6 to 12, with no slack. In that run the same test measured the two
+keystroke-to-page rows at 66 ms (median) and 77 ms (95th percentile). The
+hour of typing is 12,000 key presses 5 ms apart with new paragraphs and
+deletions. The process memory is the resident memory of the page's process,
+which holds the typesetter; it was 535 MB before, 754 MB halfway and 650 MB
+after. Opening the 1 MiB project from the server has one main-thread task of
+97 ms; the target of no task of 50 ms holds for
+typing, not yet for opening.
 
 To reproduce:
 
