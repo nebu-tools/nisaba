@@ -76,3 +76,41 @@ impl JsLiveCompiler {
         self.inner.pdf(kind).map_err(|e| JsError::new(&e))
     }
 }
+
+/// Builds `references.yml` (Hayagriva YAML) from `entries_json`, a JSON array
+/// of `[id, csl_json_string]` pairs from the Loro `references` map.
+#[wasm_bindgen]
+pub fn references_to_hayagriva(entries_json: &str) -> Result<String, JsError> {
+    let entries: Vec<(String, String)> =
+        serde_json::from_str(entries_json).map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(nisaba_compile_core::references::hayagriva_from_csl(
+        entries
+            .iter()
+            .map(|(id, json)| (id.as_str(), json.as_str())),
+    ))
+}
+
+/// Parses imported reference bytes with `pinakes`, assigns non-colliding
+/// citation keys, and finds potential duplicates against `existing_json`
+/// (`[[id, csl_json_string], ...]`). Returns an `ImportPreview` as JSON.
+#[expect(clippy::needless_pass_by_value, reason = "wasm-bindgen ABI")]
+#[wasm_bindgen]
+pub fn import_references(
+    bytes: &[u8],
+    format: Option<String>,
+    existing_json: &str,
+) -> Result<String, JsError> {
+    let existing: Vec<(String, String)> =
+        serde_json::from_str(existing_json).map_err(|e| JsError::new(&e.to_string()))?;
+    let preview =
+        nisaba_compile_core::references::import_references(bytes, format.as_deref(), &existing)
+            .map_err(|e| JsError::new(&e))?;
+    serde_json::to_string(&preview).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Extracts citation keys and metadata from a `.bib` file using `pinakes`.
+#[wasm_bindgen]
+pub fn extract_bib_entries(text: &str) -> Result<String, JsError> {
+    let entries = nisaba_compile_core::references::extract_bib_entries(text);
+    serde_json::to_string(&entries).map_err(|e| JsError::new(&e.to_string()))
+}

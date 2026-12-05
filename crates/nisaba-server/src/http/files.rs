@@ -205,10 +205,18 @@ pub async fn export(
     member(&app, &headers, &project, Need::Member)?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
     let view = q.view.unwrap_or_default();
-    let (files, projections) = room.read(|doc| project::files_in_view_projected(doc, view));
+    let (files, projections, references_yml) = room.read(|doc| {
+        let (files, projections) = project::files_in_view_projected(doc, view);
+        let references_yml = project::references_yml(doc);
+        (files, projections, references_yml)
+    });
     let store = app.store_ref();
     let mut contents = Vec::new();
+    let mut has_references_yml = false;
     for file in files {
+        if file.path == nisaba_compile_core::references::REFERENCES_YML {
+            has_references_yml = true;
+        }
         match (file.text, file.hash) {
             (Some(text), _) => contents.push((file.path, FileContents::Text(text))),
             // An asset the project does not hold is left out, and the
@@ -220,6 +228,14 @@ pub async fn export(
             }
             (None, None) => {}
         }
+    }
+    if let Some(yml) = references_yml
+        && !has_references_yml
+    {
+        contents.push((
+            nisaba_compile_core::references::REFERENCES_YML.to_owned(),
+            FileContents::Text(yml),
+        ));
     }
     let packages = app.inner.packages.for_files(&contents).await;
     let request = ExportRequest {

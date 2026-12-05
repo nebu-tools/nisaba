@@ -1361,4 +1361,45 @@ mod tests {
         let u = export_diff(&c, &doc);
         assert!(check_commenter_update(&doc, &u, "u_comm").is_ok());
     }
+
+    #[test]
+    fn commenter_cannot_mutate_references_map() {
+        let (doc, _fid) = base_doc();
+        let existing_item = r#"{"id":"r1","type":"article-journal","citation-key":"adeyemi2019moths","title":"Moths"}"#;
+        doc.get_map("references")
+            .insert("ref1", existing_item)
+            .unwrap();
+        doc.commit();
+
+        // 1. Inserting a new reference is forbidden.
+        let c1 = fork_for_peer(&doc, 2);
+        c1.get_map("references")
+            .insert("ref2", r#"{"id":"r2","type":"book","title":"Other"}"#)
+            .unwrap();
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c1, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+
+        // 2. Updating an existing reference is forbidden.
+        let c2 = fork_for_peer(&doc, 3);
+        c2.get_map("references")
+            .insert(
+                "ref1",
+                r#"{"id":"r1","type":"article-journal","title":"Changed"}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c2, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+
+        // 3. Deleting an existing reference is forbidden.
+        let c3 = fork_for_peer(&doc, 4);
+        c3.get_map("references").delete("ref1").unwrap();
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c3, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+    }
 }

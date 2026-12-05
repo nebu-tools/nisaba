@@ -82,6 +82,8 @@ export function indexStates(index: FileIndex, view: View = "written"): FileState
 export interface FeedHost {
   /** The project's files now. */
   files(): FileState[]
+  /** Optional `[id, csl_json]` pairs from the Loro `references` map. */
+  references?(): [string, string][]
   /** Sends a message to the current worker. */
   post(msg: ToWorker): void
   /** Terminates the worker and starts a fresh one. */
@@ -118,6 +120,8 @@ export class Feed {
   private dirty = false
   private id = 0
   private readonly sent = new Map<string, Sent>()
+  /** Last serialized `references` entries sent to the worker (`undefined` when none/unsent). */
+  private sentRefs: string | undefined
   private readonly assets = new Map<string, Uint8Array>()
   /** Assets whose last fetch failed; the next compile runs without them. */
   private readonly skipped = new Set<string>()
@@ -147,7 +151,7 @@ export class Feed {
    * layout or page of an older one, as from a worker that was replaced or a
    * compile the watchdog gave up on, must not reach the screen. */
   accepts(msg: FromWorker): boolean {
-    if (msg.type === "loading" || msg.type === "pdf" || msg.type === "fetched") return true
+    if (msg.type === "loading" || msg.type === "pdf" || msg.type === "fetched" || msg.type === "import-refs" || msg.type === "extract-bib") return true
     return msg.type === "failed" || msg.id === this.id
   }
 
@@ -207,6 +211,10 @@ export class Feed {
       } else if (file.hash !== undefined) {
         if (held.kind !== "asset" || held.hash !== file.hash) return true
       }
+    }
+    if (this.host.references && !files.some((f) => f.path === "references.yml")) {
+      const nextRefs = JSON.stringify(this.host.references())
+      if (nextRefs !== (this.sentRefs ?? "[]")) return true
     }
     return false
   }
@@ -274,6 +282,17 @@ export class Feed {
           }
           this.fetchBeside(file.hash)
         } else missing.push(file.hash)
+      }
+    }
+    if (this.host.references) {
+      if (present.has("references.yml")) {
+        this.sentRefs = undefined
+      } else {
+        const nextRefs = JSON.stringify(this.host.references())
+        if (nextRefs !== (this.sentRefs ?? "[]")) {
+          this.sentRefs = nextRefs
+          this.host.post({ type: "references", entriesJson: nextRefs })
+        }
       }
     }
     if (missing.length > 0) {
@@ -353,6 +372,7 @@ export class Feed {
     if (this.current.kind === "fetching") for (const abort of this.aborts) abort.abort()
     this.host.restart()
     this.sent.clear()
+    this.sentRefs = undefined
     this.dirty = false
     const attempt = this.attempt++
     this.current = { kind: "failed", message, attempt }

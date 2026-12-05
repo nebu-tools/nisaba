@@ -14,6 +14,29 @@ use crate::api::{FileEntry, View};
 use crate::limits::PATH_MAX;
 
 pub const FILES: &str = "files";
+pub const REFERENCES: &str = "references";
+
+/// Reads the project's `references` map and renders it as Hayagriva YAML
+/// (`references.yml`) using `pinakes`. Returns `None` when the map has no
+/// valid references.
+#[must_use]
+pub fn references_yml(doc: &LoroDoc) -> Option<String> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    doc.get_map(REFERENCES).for_each(|id, value| {
+        if let ValueOrContainer::Value(LoroValue::String(json)) = value {
+            entries.push((id.to_owned(), json.to_string()));
+        }
+    });
+    if entries.is_empty() {
+        return None;
+    }
+    let yml = nisaba_compile_core::references::hayagriva_from_csl(
+        entries
+            .iter()
+            .map(|(id, json)| (id.as_str(), json.as_str())),
+    );
+    (!yml.is_empty()).then_some(yml)
+}
 
 /// A file to add to a project.
 pub enum NewFile {

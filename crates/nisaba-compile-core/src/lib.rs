@@ -17,6 +17,8 @@
 //! has not given with [`LiveCompiler::add_package`] fails with a problem
 //! that names it, and lists it in [`Compiled::missing_packages`].
 
+pub mod references;
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 

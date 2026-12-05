@@ -14,12 +14,24 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Editor } from "../editor/editor"
 import { cmToLoroOffset } from "../editor/binding"
+import type { CitationOption } from "../editor/citations"
 import { Presence, type Person } from "../editor/presence"
 import type { Problem } from "../preview/messages"
 import { Preview } from "../preview/preview"
 import { SyncClient, browserHost, type SyncStatus } from "../sync/client"
 import { DeviceLog } from "../sync/device-log"
 import { FileIndex, type ProjectFile } from "../sync/files"
+import {
+  applyImportDecisions,
+  deleteReference,
+  extractBibEntriesFallback,
+  listReferences,
+  rawReferences,
+  updateReference,
+  type BibEntry,
+  type ImportDecision,
+  type ImportPreview,
+} from "../sync/references"
 import {
   acceptAllSuggestions,
   acceptSuggestion,
@@ -41,6 +53,7 @@ import { FileTree } from "./FileTree"
 import { Members, roleLabel } from "./Members"
 import { Palette, ShortcutSheet, type PaletteEntry } from "./Palette"
 import { NameDialog } from "./Projects"
+import { ReferencesPanel } from "./ReferencesPanel"
 import { ReviewPanel, type DraftComment } from "./ReviewPanel"
 import { follow, navigate, noteFile } from "./router"
 import { headings } from "./search"
@@ -49,7 +62,7 @@ import { OutlinePanel, SearchPanel } from "./SidePanels"
 import { shownTheme, toggleTheme } from "./theme"
 import { Confirm, Icon, Menu, download } from "./ui"
 
-type Side = "files" | "outline" | "search" | "review"
+type Side = "files" | "outline" | "search" | "references" | "review"
 type Pane = "side" | "source" | "preview"
 type Open = "palette" | "files" | "shortcuts" | "members" | "rename" | "delete" | "leave"
 
@@ -82,6 +95,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
   const [files, setFiles] = createSignal<ProjectFile[]>([])
   const [textsChanged, setTextsChanged] = createSignal(0)
   const [threadsChanged, setThreadsChanged] = createSignal(0)
+  const [referencesChanged, setReferencesChanged] = createSignal(0)
   const [current, setCurrent] = createSignal<string>()
   const [suggesting, setSuggesting] = createSignal(false)
   const [reviewView, setReviewView] = createSignal<View>("written")
@@ -114,6 +128,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
   let previewElement!: HTMLDivElement
   let treeActions: { newFile: () => void; upload: () => void; focus: () => void } | undefined
   let searchActions: { focus: (query?: string) => void } | undefined
+  let refActions: { focus: () => void; openImport: () => void } | undefined
   /** When the connection was last live, or the page opened. */
   let since = Date.now()
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
@@ -148,6 +163,47 @@ export function Workspace(props: { project: string; user: User; file: string | u
     return listThreads(sync.doc, files())
   })
   const openReviewCount = createMemo(() => suggestions().length + threads().filter((t) => !t.resolved).length)
+  const references = createMemo(() => {
+    referencesChanged()
+    return listReferences(sync.doc)
+  })
+  const bibCache = new Map<string, { rev: number; entries: BibEntry[] }>()
+  const citationOptions = (): CitationOption[] => {
+    const out: CitationOption[] = references().map((r) => ({
+      key: r.citationKey,
+      title: r.title,
+      authors: r.authors,
+      ...(r.year !== undefined ? { year: r.year } : {}),
+      source: "library",
+    }))
+    for (const f of index.list()) {
+      if (!f.text || !f.path.toLowerCase().endsWith(".bib")) continue
+      const rev = index.rev(f.id)
+      let cached = bibCache.get(f.id)
+      if (!cached || cached.rev !== rev) {
+        const text = index.read(f.id) ?? ""
+        cached = { rev, entries: extractBibEntriesFallback(text) }
+        bibCache.set(f.id, cached)
+        const fileId = f.id
+        void preview
+          ?.extractBibEntries(text)
+          .then((entries) => {
+            if (index.rev(fileId) === rev) bibCache.set(fileId, { rev, entries })
+          })
+          .catch(() => {})
+      }
+      for (const e of cached.entries) {
+        out.push({
+          key: e.key,
+          title: e.title,
+          authors: e.authors,
+          ...(e.year !== undefined ? { year: e.year } : {}),
+          source: f.path,
+        })
+      }
+    }
+    return out
+  }
   const say = (text: string, bad = false): void => {
     clearTimeout(noticeTimer)
     setNotice({ text, bad })
@@ -389,6 +445,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "files", title: "Show the files", group: "Go to", keys: "Mod+Shift+E", run: () => showSide("files", () => treeActions?.focus()) },
     { id: "outline", title: "Show the outline", group: "Go to", keys: "Mod+Shift+O", run: () => showSide("outline", () => document.querySelector<HTMLElement>(".outline button")?.focus()) },
     { id: "search", title: "Search in the project", group: "Go to", keys: "Mod+Shift+F", run: () => showSide("search", () => searchActions?.focus(editorSelection())) },
+    { id: "references", title: "Show references", group: "Go to", keys: "Mod+Shift+B", run: () => showSide("references", () => refActions?.focus()) },
     { id: "review", title: "Show review (suggestions and comments)", group: "Go to", keys: "Mod+Shift+R", run: () => showSide("review") },
     { id: "editor", title: "Go to the editor", group: "Go to", keys: "Alt+Shift+E", run: focusEditor },
     { id: "next-problem", title: "Go to the next problem", group: "Go to", keys: "F8", run: () => stepProblem(1) },
@@ -421,6 +478,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "reject-all", title: "Reject all suggestions", group: "Edit", available: () => canManage() && suggestions().length > 0, run: onRejectAll },
     { id: "new-file", title: "New file", group: "Edit", keys: "Alt+N", available: canManage, run: () => showSide("files", () => treeActions?.newFile()) },
     { id: "upload", title: "Upload files", group: "Edit", available: () => canManage() && online(), run: () => showSide("files", () => treeActions?.upload()) },
+    { id: "import-references", title: "Import references", group: "Edit", available: canManage, run: () => showSide("references", () => refActions?.openImport()) },
 
     { id: "pdf", title: "Download the PDF", group: "Project", keys: "Mod+Shift+D", run: () => void downloadPdf() },
     { id: "members", title: "Members and roles", group: "Project", available: () => !serverUnreachable(), run: () => setOpen("members") },
@@ -537,6 +595,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
           publishCursor()
         },
         authorName,
+        citations: citationOptions,
       })
       editor.setReadOnly(!writable())
       editor.setSuggesting(isSuggesting() ? props.user.id : undefined)
@@ -546,6 +605,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
         props.project,
         { problems: setProblems, failed: setPreviewError, loading: setLoadingBytes, pages: setPageCount },
         opened,
+        () => rawReferences(sync.doc),
       )
       preview.setView(reviewView())
       presence = new Presence(sync.doc, sync, props.user)
@@ -560,10 +620,13 @@ export function Workspace(props: { project: string; user: User; file: string | u
         }
         if (change.texts.length > 0) setTextsChanged((n) => n + 1)
         if (change.threads) setThreadsChanged((n) => n + 1)
-        if (change.tree || change.texts.length > 0) preview?.changed()
+        if (change.references) setReferencesChanged((n) => n + 1)
+        if (change.tree || change.texts.length > 0 || change.references) preview?.changed()
       })
       cleanups.push(offPresence, offIndex)
       setFiles(index.list())
+      setThreadsChanged((n) => n + 1)
+      setReferencesChanged((n) => n + 1)
       settleCurrent()
       // On a screen that shows the text, the keyboard starts in it.
       if (!narrow() && !document.querySelector("dialog[open]")) editor.focus()
@@ -599,7 +662,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
       download: { label: "Download my copy of this file", run: downloadCopy },
     })[action]
 
-  const railButton = (which: Side, label: string, icon: "files" | "outline" | "search" | "review", keys: string, badge?: () => number): JSX.Element => {
+  const railButton = (which: Side, label: string, icon: "files" | "outline" | "search" | "references" | "review", keys: string, badge?: () => number): JSX.Element => {
     const count = (): number => badge?.() ?? 0
     return (
       <button
@@ -730,6 +793,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
         {railButton("files", "Files", "files", "Mod+Shift+E")}
         {railButton("outline", "Outline", "outline", "Mod+Shift+O")}
         {railButton("search", "Search in project", "search", "Mod+Shift+F")}
+        {railButton("references", "References", "references", "Mod+Shift+B")}
         {railButton("review", "Review", "review", "Mod+Shift+R", openReviewCount)}
         <button type="button" class="rail-button narrow-only" aria-pressed={pane() === "source"} aria-label="Source" title="Source" onClick={() => setPane("source")}>
           <Icon name="source" />
@@ -758,6 +822,54 @@ export function Workspace(props: { project: string; user: User; file: string | u
             </Match>
             <Match when={side() === "search"}>
               <SearchPanel doc={sync.doc} index={index} textsChanged={textsChanged} canWrite={canManage()} open={openFile} actions={(a) => (searchActions = a)} />
+            </Match>
+            <Match when={side() === "references"}>
+              <ReferencesPanel
+                references={references}
+                canManage={canManage()}
+                canInsert={writable() && Boolean(currentFile()?.text)}
+                onPreviewImport={async (bytes, format) => {
+                  if (!preview) throw new Error("The compiler is not ready yet.")
+                  return preview.importReferences(bytes, format, rawReferences(sync.doc))
+                }}
+                onCommitImport={(prev: ImportPreview, decisions: ImportDecision[]) => {
+                  const res = applyImportDecisions(sync.doc, prev.items, decisions)
+                  setReferencesChanged((n) => n + 1)
+                  preview?.changed()
+                  const parts: string[] = []
+                  if (res.added > 0) parts.push(`added ${res.added}`)
+                  if (res.replaced > 0) parts.push(`replaced ${res.replaced}`)
+                  if (res.skipped > 0) parts.push(`skipped ${res.skipped}`)
+                  if (parts.length > 0) say(`References: ${parts.join(", ")}.`)
+                }}
+                onUpdate={(id, cslJson) => {
+                  updateReference(sync.doc, id, cslJson)
+                  setReferencesChanged((n) => n + 1)
+                  preview?.changed()
+                  say("Reference saved.")
+                }}
+                onDelete={(id) => {
+                  deleteReference(sync.doc, id)
+                  setReferencesChanged((n) => n + 1)
+                  preview?.changed()
+                  say("Reference deleted.")
+                }}
+                onInsertCitation={(key) => {
+                  if (editor?.insertText(`@${key}`)) say(`Inserted @${key}.`)
+                  else say("Open a text file to insert a citation.", true)
+                }}
+                onInsertBibliography={() => {
+                  if (editor?.insertText('#bibliography("references.yml")\n')) say('Inserted #bibliography("references.yml").')
+                  else say("Open a text file to insert a bibliography.", true)
+                }}
+                onCopyCitation={(key) => {
+                  void navigator.clipboard?.writeText(`@${key}`).then(
+                    () => say(`Copied @${key}.`),
+                    () => say(`@${key}`),
+                  )
+                }}
+                actions={(a) => (refActions = a)}
+              />
             </Match>
             <Match when={side() === "review"}>
               <ReviewPanel

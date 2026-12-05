@@ -1,4 +1,5 @@
 /** Messages between the preview and its worker. */
+import type { BibEntry, ImportPreview } from "../sync/references"
 
 export interface Problem {
   severity: "error" | "warning"
@@ -21,10 +22,16 @@ export type ToWorker =
   | { type: "text"; path: string; text: string }
   | { type: "bytes"; path: string; bytes: Uint8Array }
   | { type: "remove"; path: string }
+  /** Updates the synthesized `references.yml` from `[id, csl_json]` pairs. */
+  | { type: "references"; entriesJson: string }
   | { type: "compile"; id: number; visible: number[]; scale: number }
   | { type: "render"; index: number; scale: number }
   /** Asks for the PDF of the compiled revision `compileId`. */
   | { type: "pdf"; request: number; compileId?: number }
+  /** Parses imported references and runs pinakes duplicate detection. */
+  | { type: "import-refs"; request: number; bytes: Uint8Array; format?: string; existingJson: string }
+  /** Extracts BibTeX entries for `@` completion using pinakes. */
+  | { type: "extract-bib"; request: number; text: string }
 
 export type FromWorker =
   | ({ type: "layout"; id: number; changed: number[] } & Compiled)
@@ -35,6 +42,10 @@ export type FromWorker =
   | { type: "loading"; received: number }
   /** The answer to a `pdf` request: the file, or why there is none. */
   | { type: "pdf"; request: number; bytes?: Uint8Array; error?: string }
+  /** The answer to an `import-refs` request. */
+  | { type: "import-refs"; request: number; preview?: ImportPreview; error?: string }
+  /** The answer to an `extract-bib` request. */
+  | { type: "extract-bib"; request: number; entries?: BibEntry[]; error?: string }
   /** The paths of the files the worker has loaded: the compiler and the fonts in use. The page has them kept for offline use. */
   | { type: "fetched"; paths: string[] }
   /** The worker cannot go on: it could not start, a font did not load, or the compiler failed. */
