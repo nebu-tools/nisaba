@@ -232,6 +232,21 @@
         ],
         "type": "object"
       },
+      "ArchiveQuery": {
+        "additionalProperties": false,
+        "description": "The query of `GET /api/projects/{project}/archive.zip`.",
+        "properties": {
+          "history": {
+            "default": null,
+            "description": "Include `history.loro` with full edit history. Default `true`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "AssetAdded": {
         "description": "The content hash of an uploaded asset.",
         "properties": {
@@ -554,6 +569,7 @@
           "last_owner",
           "sole_owner",
           "last_admin",
+          "project_replaced",
           "invitation_expired",
           "invitation_used",
           "reset_expired",
@@ -740,6 +756,21 @@
         "required": [
           "path"
         ],
+        "type": "object"
+      },
+      "ImportProjectQuery": {
+        "additionalProperties": false,
+        "description": "The query of `POST /api/projects/import`.",
+        "properties": {
+          "name": {
+            "default": null,
+            "description": "Optional project name override (1 to 200 characters). Defaults to the\nname stored in `nisaba.json`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "Invitation": {
@@ -1174,6 +1205,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "epoch": {
+            "description": "Random token that changes only when an archive import replaces the\nproject's document.",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -1195,7 +1230,8 @@
           "name",
           "role",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "epoch"
         ],
         "type": "object"
       },
@@ -1324,6 +1360,21 @@
             "type": "string"
           }
         ]
+      },
+      "SyncQuery": {
+        "additionalProperties": false,
+        "description": "The query of `GET /sync/{project}`.",
+        "properties": {
+          "epoch": {
+            "default": null,
+            "description": "The project epoch held in the client's device log. When present and\ndifferent from the server's current epoch, the socket closes with 4409.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "User": {
         "description": "A person with an account, without the password hash.",
@@ -3815,6 +3866,135 @@
         "x-nisaba-auth": "session"
       }
     },
+    "/api/projects/import": {
+      "post": {
+        "operationId": "project_import",
+        "parameters": [
+          {
+            "description": "Optional project name override (1 to 200 characters). Defaults to the\nname stored in `nisaba.json`.",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 67108864
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large",
+              "project_full"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Imports a project archive (`.zip`) into a new project owned by the caller.",
+        "x-nisaba-auth": "session",
+        "x-nisaba-query": {
+          "$ref": "#/components/schemas/ImportProjectQuery"
+        }
+      }
+    },
     "/api/projects/{project}": {
       "delete": {
         "operationId": "project_delete",
@@ -4116,6 +4296,104 @@
         ],
         "summary": "Renames a project.",
         "x-nisaba-auth": "owner"
+      }
+    },
+    "/api/projects/{project}/archive.zip": {
+      "get": {
+        "operationId": "project_archive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Include `history.loro` with full edit history. Default `true`.",
+            "in": "query",
+            "name": "history",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {}
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Downloads the project as a `.zip` archive containing `nisaba.json`, `files/`, `references.json`, `comments.json`, and optionally `history.loro`.",
+        "x-nisaba-auth": "member",
+        "x-nisaba-query": {
+          "$ref": "#/components/schemas/ArchiveQuery"
+        }
       }
     },
     "/api/projects/{project}/assets": {
@@ -4566,6 +4844,19 @@
               "not_found"
             ]
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-nisaba-error-codes": [
+              "project_replaced"
+            ]
+          },
           "413": {
             "content": {
               "application/json": {
@@ -4792,6 +5083,19 @@
             "description": "Not Found",
             "x-nisaba-error-codes": [
               "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-nisaba-error-codes": [
+              "project_replaced"
             ]
           },
           "413": {
@@ -5105,6 +5409,140 @@
         ],
         "summary": "Every file of the project as the server holds it now, sorted by path.",
         "x-nisaba-auth": "member"
+      }
+    },
+    "/api/projects/{project}/import": {
+      "post": {
+        "operationId": "project_replace_import",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 67108864
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large",
+              "project_full"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint, bumping the project's epoch, and closing open sync sockets with 4409.",
+        "x-nisaba-auth": "owner"
       }
     },
     "/api/projects/{project}/invitations": {
@@ -6305,6 +6743,19 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The project epoch held in the client's device log. When present and\ndifferent from the server's current epoch, the socket closes with 4409.",
+            "in": "query",
+            "name": "epoch",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -6352,7 +6803,10 @@
           }
         },
         "summary": "The sync socket (`x-nisaba-sync`). A handshake whose Origin is not the public address gets 403. Every other refusal is a close code after the upgrade.",
-        "x-nisaba-auth": "anyone"
+        "x-nisaba-auth": "anyone",
+        "x-nisaba-query": {
+          "$ref": "#/components/schemas/SyncQuery"
+        }
       }
     }
   },
@@ -6430,6 +6884,11 @@
     {
       "code": "last_admin",
       "meaning": "The server would have no administrator left.",
+      "status": 409
+    },
+    {
+      "code": "project_replaced",
+      "meaning": "The project was replaced by an archive import; reload and try again.",
       "status": 409
     },
     {
@@ -6647,9 +7106,9 @@
       {
         "action": "Offer the unsent changes as a download, then clear the device log and reload.",
         "code": 4409,
-        "meaning": "Planned with the project archive: the project's document was replaced.",
+        "meaning": "The project's document was replaced by an archive import.",
         "name": "replaced",
-        "sent": false
+        "sent": true
       },
       {
         "action": "Reconnect with backoff.",

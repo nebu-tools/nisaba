@@ -10,12 +10,12 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 
 use super::types::{
     AcceptInvitation, AcceptedInvitation, AccountChange, AdminFonts, AdminOidc, AdminPackages,
-    ApiError, AssetAdded, AssetQuery, CachedPackage, Checkpoint, CheckpointDetail,
+    ApiError, ArchiveQuery, AssetAdded, AssetQuery, CachedPackage, Checkpoint, CheckpointDetail,
     CheckpointRestoreResult, CompletePasswordReset, CreatedInvitation, Credentials, ErrorCode,
-    ExportQuery, FileEntry, Health, Invitation, InvitationInfo, Member, NewAccount, NewCheckpoint,
-    NewInvitation, NewMember, NewProject, OidcCallbackQuery, OidcStartQuery, OidcUpdate,
-    PackageAddRequest, PasswordChange, PasswordResetInfo, PasswordResetLink, Project,
-    ProjectChange, RoleChange, Session, SetupRequest, User,
+    ExportQuery, FileEntry, Health, ImportProjectQuery, Invitation, InvitationInfo, Member,
+    NewAccount, NewCheckpoint, NewInvitation, NewMember, NewProject, OidcCallbackQuery,
+    OidcStartQuery, OidcUpdate, PackageAddRequest, PasswordChange, PasswordResetInfo,
+    PasswordResetLink, Project, ProjectChange, RoleChange, Session, SetupRequest, SyncQuery, User,
 };
 
 /// Who may call a route.
@@ -563,6 +563,19 @@ pub const ROUTES: &[Route] = &[
         ),
     },
     Route {
+        id: "project_import",
+        method: "POST",
+        path: "/api/projects/import",
+        summary: "Imports a project archive (`.zip`) into a new project owned by the caller.",
+        auth: Auth::Session,
+        query: Some(ty!(ImportProjectQuery)),
+        body: Body::Bytes { max: MAX_IMPORT },
+        ok: (201, Reply::Json(ty!(Project))),
+        also: &[],
+        errors: &[E::InvalidField, E::ProjectFull, E::StorageFull],
+        example: None,
+    },
+    Route {
         id: "project_get",
         method: "GET",
         path: "/api/projects/{project}",
@@ -603,6 +616,35 @@ pub const ROUTES: &[Route] = &[
         ok: (204, Reply::Empty),
         also: &[],
         errors: &[],
+        example: None,
+    },
+    Route {
+        id: "project_archive",
+        method: "GET",
+        path: "/api/projects/{project}/archive.zip",
+        summary: "Downloads the project as a `.zip` archive containing `nisaba.json`, `files/`, \
+                  `references.json`, `comments.json`, and optionally `history.loro`.",
+        auth: M,
+        query: Some(ty!(ArchiveQuery)),
+        body: Body::None,
+        ok: (200, Reply::Bytes("application/zip")),
+        also: &[],
+        errors: &[],
+        example: None,
+    },
+    Route {
+        id: "project_replace_import",
+        method: "POST",
+        path: "/api/projects/{project}/import",
+        summary: "Replaces an existing project's document from a `.zip` archive after saving a \
+                  pre-import checkpoint, bumping the project's epoch, and closing open sync \
+                  sockets with 4409.",
+        auth: Owner,
+        query: None,
+        body: Body::Bytes { max: MAX_IMPORT },
+        ok: (200, Reply::Json(ty!(Project))),
+        also: &[],
+        errors: &[E::ProjectFull, E::StorageFull],
         example: None,
     },
     Route {
@@ -786,7 +828,7 @@ pub const ROUTES: &[Route] = &[
         },
         ok: (201, Reply::Json(ty!(Checkpoint))),
         also: &[],
-        errors: &[E::InvalidField, E::StorageFull],
+        errors: &[E::InvalidField, E::ProjectReplaced, E::StorageFull],
         example: Some(r#"{"name":"Before chapter rewrite"}"#),
     },
     Route {
@@ -814,7 +856,12 @@ pub const ROUTES: &[Route] = &[
         body: Body::None,
         ok: (200, Reply::Json(ty!(CheckpointRestoreResult))),
         also: &[],
-        errors: &[E::ProjectFull, E::TryAgain, E::StorageFull],
+        errors: &[
+            E::ProjectReplaced,
+            E::ProjectFull,
+            E::TryAgain,
+            E::StorageFull,
+        ],
         example: None,
     },
     Route {
@@ -914,7 +961,7 @@ pub const ROUTES: &[Route] = &[
         summary: "The sync socket (`x-nisaba-sync`). A handshake whose Origin is not the public \
                   address gets 403. Every other refusal is a close code after the upgrade.",
         auth: Anyone,
-        query: None,
+        query: Some(ty!(SyncQuery)),
         body: Body::None,
         ok: (101, Reply::Upgrade),
         also: &[],

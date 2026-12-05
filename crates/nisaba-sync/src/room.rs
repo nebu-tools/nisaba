@@ -140,6 +140,7 @@ impl Drop for Reservation {
 
 pub struct Room<S> {
     project: String,
+    epoch: String,
     store: Arc<S>,
     limits: Limits,
     write: tokio::sync::Mutex<Log>,
@@ -184,6 +185,7 @@ impl<S: RoomStore> Room<S> {
         };
         Ok(Self {
             project: project.to_owned(),
+            epoch: stored.epoch,
             store,
             limits,
             quota: Arc::new(Mutex::new(Quota {
@@ -356,6 +358,12 @@ impl<S: RoomStore> Room<S> {
         drop(log);
         self.compact_if_due();
         Ok((output, edits_after))
+    }
+
+    /// The project epoch this room was opened against.
+    #[must_use]
+    pub fn epoch(&self) -> &str {
+        &self.epoch
     }
 
     /// Reads the document.
@@ -540,12 +548,13 @@ impl<S: RoomStore> Room<S> {
             held.len = update.len();
         }
         let bytes = update.to_vec();
+        let epoch = self.epoch.clone();
         let admit = Arc::clone(access);
         let admit_uid = commenter_uid.map(str::to_owned);
         // The store asks `admit` inside its own lock, in the step that
         // appends, so access cannot end between the check and the write.
         if !blocking(&self.store, &self.project, move |s, p| {
-            s.append(p, &bytes, &|| match (&admit_uid, admit()) {
+            s.append(p, &epoch, &bytes, &|| match (&admit_uid, admit()) {
                 (_, Some(Role::Editor)) => true,
                 (Some(uid), Some(Role::Commenter(ref cur))) => cur == uid,
                 _ => false,
@@ -615,12 +624,17 @@ impl<S: RoomStore> Room<S> {
             return Ok(());
         }
         let snapshot_len = snapshot.len();
+        let epoch = self.epoch.clone();
         // The log still holds everything until the store's swap commits, so
         // a failed compaction loses nothing. The next update tries again.
-        let left = blocking(&self.store, &self.project, move |s, p| {
-            s.compact(p, &covers, &snapshot)
+        let Some(left) = blocking(&self.store, &self.project, move |s, p| {
+            s.compact(p, &epoch, &covers, &snapshot)
         })
-        .await?;
+        .await?
+        else {
+            self.closed.store(true, Ordering::Release);
+            return Ok(());
+        };
         *log = Log {
             size: left,
             snapshot: snapshot_len,
@@ -835,7 +849,7 @@ mod tests {
                 room.settled().await;
             }
         }
-        let Stored { snapshot, log } = store.load("p").unwrap();
+        let Stored { snapshot, log, .. } = store.load("p").unwrap();
         assert!(snapshot.is_some());
         assert_eq!(log.len(), 1);
         let room = room(&store, limits).await;
@@ -1071,20 +1085,23 @@ mod tests {
         fn append(
             &self,
             project: &str,
+            expected_epoch: &str,
             update: &[u8],
             admit: &dyn Fn() -> bool,
         ) -> Result<bool, String> {
             self.reached.wait();
             self.go.wait();
-            self.inner.append(project, update, admit)
+            self.inner.append(project, expected_epoch, update, admit)
         }
         fn compact(
             &self,
             project: &str,
+            expected_epoch: &str,
             covers: &VersionVector,
             snapshot: &[u8],
-        ) -> Result<LogSize, String> {
-            self.inner.compact(project, covers, snapshot)
+        ) -> Result<Option<LogSize>, String> {
+            self.inner
+                .compact(project, expected_epoch, covers, snapshot)
         }
     }
 
@@ -1205,18 +1222,25 @@ mod tests {
             fn load(&self, p: &str) -> Result<Stored, String> {
                 self.0.inner.load(p)
             }
-            fn append(&self, p: &str, u: &[u8], a: &dyn Fn() -> bool) -> Result<bool, String> {
-                self.0.inner.append(p, u, a)
+            fn append(
+                &self,
+                p: &str,
+                e: &str,
+                u: &[u8],
+                a: &dyn Fn() -> bool,
+            ) -> Result<bool, String> {
+                self.0.inner.append(p, e, u, a)
             }
             fn compact(
                 &self,
                 p: &str,
+                e: &str,
                 covers: &VersionVector,
                 snapshot: &[u8],
-            ) -> Result<LogSize, String> {
+            ) -> Result<Option<LogSize>, String> {
                 self.0.reached.wait();
                 self.0.go.wait();
-                self.0.inner.compact(p, covers, snapshot)
+                self.0.inner.compact(p, e, covers, snapshot)
             }
         }
         let slow = Arc::new(Slow(Gated {
@@ -1258,7 +1282,7 @@ mod tests {
         room.settled().await;
         // The update that came during the compaction is in the log, the
         // two before it are in the snapshot.
-        let Stored { snapshot, log } = slow.0.inner.load("p").unwrap();
+        let Stored { snapshot, log, .. } = slow.0.inner.load("p").unwrap();
         assert!(snapshot.is_some());
         assert_eq!(log.len(), 1);
         let reopened = Room::open("p", Arc::clone(&slow), Limits::default())

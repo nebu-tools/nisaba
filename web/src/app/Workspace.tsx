@@ -61,11 +61,11 @@ import { headings } from "./search"
 import { refreshSession, serverUnreachable } from "./session"
 import { OutlinePanel, SearchPanel } from "./SidePanels"
 import { shownTheme, toggleTheme } from "./theme"
-import { Confirm, Icon, Menu, download } from "./ui"
+import { Confirm, Dialog, Icon, Menu, download } from "./ui"
 
 type Side = "files" | "outline" | "search" | "references" | "review" | "history"
 type Pane = "side" | "source" | "preview"
-type Open = "palette" | "files" | "shortcuts" | "members" | "rename" | "delete" | "leave"
+type Open = "palette" | "files" | "shortcuts" | "members" | "rename" | "delete" | "leave" | "import-archive"
 
 const canDirectEdit = (role: Role | undefined): boolean => role === "owner" || role === "editor"
 const canSyncWrite = (role: Role | undefined): boolean => role === "owner" || role === "editor" || role === "commenter"
@@ -147,7 +147,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     return link.kind === "ended" ? link.why : undefined
   }
   /** The person may type (directly or as suggestions): their role allows it and the project can still take their text. */
-  const writable = createMemo((): boolean => status().access === "write" && ended() !== "removed" && ended() !== "full")
+  const writable = createMemo((): boolean => status().access === "write" && ended() !== "removed" && ended() !== "full" && ended() !== "replaced")
   /** The person may directly edit text, manage files, and accept/reject suggestions. */
   const canManage = createMemo((): boolean => writable() && canDirectEdit(role()))
   /** True when keystrokes produce tracked changes (`ins`/`del`) instead of direct edits. */
@@ -215,7 +215,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
   // ---- The project and the person's role -------------------------------
 
   /** Asks the server for the project. The role decides whether this client sends its changes. */
-  const loadProject = async (): Promise<void> => {
+  const loadProject = async (): Promise<Project | undefined> => {
     try {
       const answer = await call("project_get", { params: { project: props.project } })
       setProject(answer)
@@ -229,16 +229,18 @@ export function Workspace(props: { project: string; user: User; file: string | u
           setMemberNames(map)
         })
         .catch(() => {})
+      return answer
     } catch (error) {
       if (error instanceof ApiFailure && error.code === "not_found") setMissing(error.message)
       else if (!project()) {
         // The server did not answer: go on with what this device remembers of the project.
         const held = (await DeviceLog.held(props.user.id).catch(() => [])).find((h) => h.project === props.project)
         if (held && !project()) {
-          setProject({ id: held.project, name: held.name, role: held.role, created_at: 0, updated_at: 0 })
+          setProject({ id: held.project, name: held.name, role: held.role, created_at: 0, updated_at: 0, epoch: held.epoch ?? "" })
           sync.setAccess(canSyncWrite(held.role) ? "write" : "read")
         }
       }
+      return undefined
     }
   }
 
@@ -430,6 +432,54 @@ export function Workspace(props: { project: string; user: User; file: string | u
     download(file.path.split("/").pop()!, index.read(file.id) ?? "", "text/plain")
   }
 
+  /** Saves all local text files so unsent changes are preserved before clearing cache after 4409. */
+  const downloadUnsentChanges = (): void => {
+    const textFiles = files().filter((f) => f.text)
+    if (textFiles.length === 0) return say("No text files to download.", true)
+    const base = (project()?.name ?? "project").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim() || "project"
+    if (textFiles.length === 1) {
+      const only = textFiles[0]!
+      download(only.path.split("/").pop()!, index.read(only.id) ?? "", "text/plain")
+      return
+    }
+    const bundle = textFiles.map((f) => `===== ${f.path} =====\n${index.read(f.id) ?? ""}`).join("\n\n")
+    download(`${base}-unsent.txt`, bundle, "text/plain")
+  }
+
+  /** Clears this project's local IndexedDB cache and reloads to pick up a replaced document. */
+  const clearAndReload = async (): Promise<void> => {
+    sync.stop()
+    try {
+      if (sync.device) {
+        await sync.device.forget()
+      } else {
+        const log = await DeviceLog.open(props.user.id, props.project)
+        try {
+          await log.forget()
+        } finally {
+          log.close()
+        }
+      }
+    } catch {
+      // Ignore IndexedDB errors when clearing local cache.
+    }
+    location.reload()
+  }
+
+  /** Downloads the project as a `.zip` archive (with or without edit history). */
+  const downloadArchive = async (includeHistory: boolean): Promise<void> => {
+    const base = (project()?.name ?? "project").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim() || "project"
+    const name = `${base}${includeHistory ? "" : "-no-history"}.zip`
+    try {
+      say("Preparing the archive…")
+      const blob = await call("project_archive", { params: { project: props.project }, query: { history: includeHistory } })
+      download(name, blob, "application/zip")
+      say("Archive downloaded.")
+    } catch (error) {
+      say(`No archive: ${error instanceof Error ? error.message : String(error)}`, true)
+    }
+  }
+
   // ---- Commands --------------------------------------------------------
 
   const focusEditor = (): void => {
@@ -484,6 +534,21 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "import-references", title: "Import references", group: "Edit", available: canManage, run: () => showSide("references", () => refActions?.openImport()) },
 
     { id: "pdf", title: "Download the PDF", group: "Project", keys: "Mod+Shift+D", run: () => void downloadPdf() },
+    { id: "download-archive", title: "Download archive (.zip)", group: "Project", available: online, run: () => void downloadArchive(true) },
+    {
+      id: "download-archive-no-history",
+      title: "Download archive without history (.zip)",
+      group: "Project",
+      available: online,
+      run: () => void downloadArchive(false),
+    },
+    {
+      id: "import-archive",
+      title: "Import archive into this project",
+      group: "Project",
+      available: () => role() === "owner" && online(),
+      run: () => setOpen("import-archive"),
+    },
     { id: "members", title: "Members and roles", group: "Project", available: () => !serverUnreachable(), run: () => setOpen("members") },
     { id: "rename", title: "Rename the project", group: "Project", available: () => role() === "owner" && online(), run: () => setOpen("rename") },
     { id: "leave", title: "Leave the project", group: "Project", available: online, run: () => setOpen("leave") },
@@ -586,8 +651,16 @@ export function Workspace(props: { project: string; user: User; file: string | u
     })
 
     void (async () => {
-      await sync.start()
-      void loadProject()
+      const storedEpoch = await sync.prepare()
+      if (gone) return
+      if (storedEpoch) {
+        await sync.start()
+        void loadProject()
+      } else {
+        const initial = await loadProject()
+        if (gone || missing()) return
+        await sync.start(initial?.epoch)
+      }
       await sync.loaded
       if (gone) return
       setLoaded(true)
@@ -660,9 +733,12 @@ export function Workspace(props: { project: string; user: User; file: string | u
     ({
       retry: { label: "Try now", run: () => sync.retryNow() },
       reload: { label: "Reload", run: () => location.reload() },
+      "reload-project": { label: "Reload project", run: () => void clearAndReload() },
+      "clear-reload": { label: "Clear local cache and reload", run: () => void clearAndReload() },
       "sign-in": { label: "Sign in", run: () => void refreshSession() },
       projects: { label: "Back to projects", run: () => navigate("/") },
       download: { label: "Download my copy of this file", run: downloadCopy },
+      "download-unsent": { label: "Download unsent changes", run: downloadUnsentChanges },
     })[action]
 
   const railButton = (which: Side, label: string, icon: Side, keys: string, badge?: () => number): JSX.Element => {
@@ -703,6 +779,9 @@ export function Workspace(props: { project: string; user: User; file: string | u
           class="ghost project-name"
           items={[
             { label: "Members and roles", run: () => setOpen("members"), disabled: serverUnreachable() },
+            { label: "Download archive (.zip)", run: () => void downloadArchive(true), disabled: !online() },
+            { label: "Download archive without history (.zip)", run: () => void downloadArchive(false), disabled: !online() },
+            ...(role() === "owner" ? [{ label: "Import archive…", run: () => void setOpen("import-archive"), disabled: !online() }] : []),
             ...(role() === "owner" ? [{ label: "Rename", run: () => void setOpen("rename"), disabled: !online() }] : []),
             { label: "Leave", run: () => void setOpen("leave"), disabled: !online() },
             ...(role() === "owner" ? [{ label: "Delete", danger: true, run: () => void setOpen("delete"), disabled: !online() }] : []),
@@ -1084,8 +1163,82 @@ export function Workspace(props: { project: string; user: User; file: string | u
             />
           )}
         </Match>
+        <Match when={open() === "import-archive" && project()}>
+          {(p) => (
+            <ReplaceArchiveDialog
+              projectName={p().name}
+              onClose={() => setOpen(undefined)}
+              onReplace={async (file) => {
+                await call("project_replace_import", { params: { project: props.project }, body: file })
+                await clearAndReload()
+              }}
+            />
+          )}
+        </Match>
       </Switch>
     </div>
+  )
+}
+
+function ReplaceArchiveDialog(props: { projectName: string; onClose: () => void; onReplace: (file: File) => Promise<void> }): JSX.Element {
+  const [file, setFile] = createSignal<File>()
+  const [busy, setBusy] = createSignal(false)
+  const [error, setError] = createSignal<string>()
+
+  const onSubmit = async (event: SubmitEvent): Promise<void> => {
+    event.preventDefault()
+    const picked = file()
+    if (!picked) {
+      setError("Choose a .zip archive first.")
+      return
+    }
+    setBusy(true)
+    setError(undefined)
+    try {
+      await props.onReplace(picked)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title={`Import archive into ${props.projectName}`} onClose={props.onClose}>
+      <p>
+        Importing an archive replaces this project&apos;s document. A pre-import checkpoint is saved in History first, and open collaborators are disconnected so
+        their local caches do not mix with the new document.
+      </p>
+      <form onSubmit={(e) => void onSubmit(e)} novalidate>
+        <div class="field">
+          <label for="replace-archive-file">Archive file (.zip)</label>
+          <input
+            id="replace-archive-file"
+            type="file"
+            accept=".zip,application/zip"
+            disabled={busy()}
+            onChange={(e) => {
+              setFile(e.currentTarget.files?.[0])
+              setError(undefined)
+            }}
+          />
+        </div>
+        <Show when={error()}>
+          {(msg) => (
+            <p class="form-error" role="alert">
+              {msg()}
+            </p>
+          )}
+        </Show>
+        <div class="dialog-actions">
+          <button type="button" class="quiet" disabled={busy()} onClick={props.onClose}>
+            Cancel
+          </button>
+          <button type="submit" class="danger" disabled={busy() || !file()}>
+            {busy() ? "Importing…" : "Replace project"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
   )
 }
 

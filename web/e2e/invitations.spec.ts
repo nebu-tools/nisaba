@@ -31,6 +31,7 @@ test.describe("invitations and password-reset links", () => {
     await ownerPage.getByRole("button", { name: "Actions for Tide Notes" }).click()
     await ownerPage.getByRole("menuitem", { name: "Members" }).click()
     await expect(ownerPage.getByRole("dialog")).toBeVisible()
+    await expect(ownerPage.getByRole("dialog").getByRole("list", { name: "Members" }).getByRole("listitem")).toHaveCount(1)
 
     await ownerPage.getByRole("button", { name: "Create invite link" }).click()
     const inviteInput = ownerPage.getByLabel("Invitation URL")

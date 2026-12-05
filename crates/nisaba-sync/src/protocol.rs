@@ -53,7 +53,7 @@ pub mod close {
     pub const VERSION: u16 = 4400;
     /// The session is missing, expired, signed out, or its account is gone.
     pub const SIGNED_OUT: u16 = 4401;
-    /// Planned with the project archive: the project's document was replaced.
+    /// The project's document was replaced by an archive import.
     pub const REPLACED: u16 = 4409;
     pub const SERVER_ERROR: u16 = 4500;
 
@@ -66,7 +66,7 @@ pub mod close {
         pub meaning: &'static str,
         pub action: &'static str,
         /// The client sees this code, but the server never sends it: 1006
-        /// is the browser's own, 4409 is planned.
+        /// is the browser's own.
         pub sent: bool,
     }
 
@@ -175,9 +175,9 @@ pub mod close {
         Code {
             code: REPLACED,
             name: "replaced",
-            meaning: "Planned with the project archive: the project's document was replaced.",
+            meaning: "The project's document was replaced by an archive import.",
             action: "Offer the unsent changes as a download, then clear the device log and reload.",
-            sent: false,
+            sent: true,
         },
         Code {
             code: SERVER_ERROR,

@@ -18,7 +18,7 @@
  * (`changes`). status.ts turns it into the words on screen.
  */
 import { LoroDoc, VersionVector } from "loro-crdt"
-import { DeviceLog } from "./device-log"
+import { DeviceLog, EpochMismatchError } from "./device-log"
 import { Assembler, Close, PROTOCOL, split, type Frame } from "./frames"
 import { configureTextStyles } from "./review"
 
@@ -36,10 +36,10 @@ export type Link =
   /**
    * The client stopped and will not connect again in this visit.
    * `signed-out`: 4401. `removed`: 4004. `full`: 4130. `failed`: three
-   * malformed frames in a row. `updated`: 4400. `reason` is the server's
-   * sentence, when it sent one.
+   * malformed frames in a row. `updated`: 4400. `replaced`: 4409. `reason`
+   * is the server's sentence, when it sent one.
    */
-  | { kind: "ended"; why: "signed-out" | "removed" | "full" | "failed" | "updated"; reason: string }
+  | { kind: "ended"; why: "signed-out" | "removed" | "full" | "failed" | "updated" | "replaced"; reason: string }
 
 export interface SyncStatus {
   link: Link
@@ -76,7 +76,7 @@ export const VERIFY_TIMEOUT_MS = 10_000
 /** What the client needs from the browser. Tests pass their own. */
 export interface ClientHost {
   openLog(): Promise<DeviceLog>
-  socket(): WebSocket
+  socket(epoch?: string): WebSocket
   setTimeout(f: () => void, ms: number): unknown
   clearTimeout(handle: unknown): void
   now(): number
@@ -84,12 +84,17 @@ export interface ClientHost {
   idle(f: () => void): void
   /** Verifies that the active browser session still matches this client's account before opening a socket. */
   verifyAccount?(): Promise<"match" | "mismatch" | "unreachable">
+  /** Fetches the project's current epoch when the device log has none yet. */
+  fetchEpoch?(): Promise<{ kind: "epoch"; epoch: string } | { kind: "not-found" } | { kind: "unreachable" }>
 }
 
 export function browserHost(user: string, project: string): ClientHost {
   return {
     openLog: () => DeviceLog.open(user, project),
-    socket: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/sync/${encodeURIComponent(project)}`),
+    socket: (epoch?: string) => {
+      const base = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/sync/${encodeURIComponent(project)}`
+      return new WebSocket(epoch ? `${base}?epoch=${encodeURIComponent(epoch)}` : base)
+    },
     setTimeout: (f, ms) => setTimeout(f, ms),
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     now: () => Date.now(),
@@ -105,6 +110,24 @@ export function browserHost(user: string, project: string): ClientHost {
         return data.user?.id === user ? "match" : "mismatch"
       } catch {
         return "unreachable"
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    },
+    fetchEpoch: async () => {
+      const controller = typeof AbortController === "function" ? new AbortController() : undefined
+      const timer = controller ? setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS) : undefined
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(project)}`, {
+          cache: "no-store",
+          signal: controller?.signal ?? null,
+        })
+        if (res.status === 404) return { kind: "not-found" }
+        if (!res.ok) return { kind: "unreachable" }
+        const data = (await res.json()) as { epoch?: string }
+        return data.epoch ? { kind: "epoch", epoch: data.epoch } : { kind: "unreachable" }
+      } catch {
+        return { kind: "unreachable" }
       } finally {
         if (timer !== undefined) clearTimeout(timer)
       }
@@ -146,6 +169,10 @@ export class SyncClient {
   private lastHeard = 0
   private connectSeq = 0
   private stopped = false
+  private prepared = false
+  private unboundCache = false
+  private epoch: string | undefined
+  private epochPersisted = false
   private readonly listeners = new Set<(status: SyncStatus) => void>()
   private readonly presenceListeners = new Set<(state: Uint8Array) => void>()
 
@@ -158,20 +185,63 @@ export class SyncClient {
     this.loaded = new Promise((resolve) => (this.ready = resolve))
   }
 
-  async start(): Promise<void> {
+  /**
+   * Opens the device log, loads any cached blobs into `doc`, and returns the
+   * stored epoch if this device already holds one. Safe to call before
+   * `start()`; `start()` also calls it if it has not run yet.
+   */
+  async prepare(): Promise<string | undefined> {
+    if (this.prepared) return this.epoch
+    this.prepared = true
     try {
       this.device = await this.host.openLog()
-      const { keys, blobs } = await this.device.load()
+      const { keys, blobs, epoch: storedEpoch } = await this.device.load()
+      if (storedEpoch) {
+        this.epoch = storedEpoch
+        this.epochPersisted = true
+      }
       for (const key of keys) this.read.add(key)
       if (blobs.length > 0) {
         this.doc.importBatch(blobs)
+        if (!storedEpoch) {
+          // Nonempty cache without a recorded epoch (legacy pre-epoch copy):
+          // keep local text readable for recovery, never silently bind it to a
+          // new server epoch.
+          this.unboundCache = true
+          this.ready()
+          return undefined
+        }
         if (blobs.length > COMPACT_AFTER) await this.compact(this.device)
         this.ready()
       }
     } catch {
       this.device = undefined
     }
+    return this.epoch
+  }
+
+  /**
+   * Starts syncing. When the device log already holds a stored epoch, that
+   * epoch is always used and `expectedEpoch` is ignored. Nonempty caches
+   * without a stored epoch enter explicit recovery (`replaced`) instead of
+   * adopting `expectedEpoch`. Otherwise `expectedEpoch` (fetched from
+   * `project_get`) is sent as `?epoch=` and persisted to the device log only
+   * after the server accepts it in `Welcome`.
+   */
+  async start(expectedEpoch?: string): Promise<void> {
+    if (!this.prepared) await this.prepare()
     if (this.stopped) return
+    if (this.unboundCache) {
+      this.end(
+        "replaced",
+        "this device holds a local copy from an earlier version without a project epoch; download any unsent changes and reload",
+      )
+      return
+    }
+    if (!this.epoch && expectedEpoch) {
+      this.epoch = expectedEpoch
+      this.epochPersisted = false
+    }
     this.doc.subscribeLocalUpdates((update) => {
       this.pendingSince ??= this.host.now()
       this.keep(update)
@@ -285,17 +355,36 @@ export class SyncClient {
     this.send({ type: "update", update: this.doc.export({ mode: "update", from: this.acked }) })
   }
 
+  private handleEpochMismatch(): void {
+    if (this.stopped || (this.link.kind === "ended" && this.link.why === "replaced")) return
+    this.host.clearTimeout(this.retryTimer)
+    this.host.clearTimeout(this.heartbeat)
+    this.host.clearTimeout(this.verifyTimer)
+    const ws = this.ws
+    this.ws = undefined
+    this.welcomed = false
+    if (ws) {
+      ws.onclose = ws.onmessage = ws.onopen = null
+      ws.close(Close.normal)
+    }
+    this.end("replaced", "this project was replaced in another tab")
+  }
+
   private keep(update: Uint8Array): void {
     const device = this.device
     if (!device) return
+    if (this.link.kind === "ended" && this.link.why === "replaced") return
     this.pendingWrites++
     device
-      .append(update)
+      .append(update, this.epoch)
       .then(() => {
         this.appended++
         this.compactWhenDue(device)
       })
-      .catch(() => (this.writeFailed = true))
+      .catch((error) => {
+        this.writeFailed = true
+        if (error instanceof EpochMismatchError) this.handleEpochMismatch()
+      })
       .finally(() => {
         this.pendingWrites--
         this.emit()
@@ -320,9 +409,10 @@ export class SyncClient {
    */
   private async compact(device: DeviceLog): Promise<void> {
     if (this.compacting || this.stopped) return
+    if (this.link.kind === "ended" && this.link.why === "replaced") return
     this.compacting = true
     try {
-      const { keys, blobs, own } = await device.load()
+      const { keys, blobs, own } = await device.load(this.epoch)
       // Entries appended from here on count toward the next round.
       this.appended = 0
       const foreign = blobs.filter((_, i) => !own[i] && !this.read.has(keys[i]!))
@@ -332,9 +422,13 @@ export class SyncClient {
         this.flush()
         this.emit()
       }
-      await device.compact(keys, this.doc.export({ mode: "snapshot" }))
+      await device.compact(keys, this.doc.export({ mode: "snapshot" }), this.epoch)
       this.read.clear()
     } catch (error) {
+      if (error instanceof EpochMismatchError) {
+        this.handleEpochMismatch()
+        return
+      }
       // The entries stay; the next round, 50 entries on, tries again.
       this.appended = 0
       console.warn("The device log could not be compacted:", error)
@@ -354,7 +448,7 @@ export class SyncClient {
     if (this.stopped) return
     this.host.clearTimeout(this.verifyTimer)
     const seq = ++this.connectSeq
-    if (this.host.verifyAccount) {
+    if (this.host.verifyAccount || (!this.epoch && this.host.fetchEpoch)) {
       void this.verifyAndConnect(seq)
       return
     }
@@ -362,32 +456,56 @@ export class SyncClient {
   }
 
   private async verifyAndConnect(seq: number): Promise<void> {
-    let timer: unknown
-    const result = await Promise.race([
-      this.host.verifyAccount!().catch(() => "unreachable" as const),
-      new Promise<"unreachable">((resolve) => {
-        timer = this.host.setTimeout(() => resolve("unreachable"), VERIFY_TIMEOUT_MS)
-        this.verifyTimer = timer
-      }),
-    ]).finally(() => {
-      this.host.clearTimeout(timer)
-      if (this.verifyTimer === timer) this.verifyTimer = undefined
-    })
-    if (this.stopped || seq !== this.connectSeq) return
-    if (result === "mismatch") {
-      this.end("signed-out", "another account is signed in")
-      return
+    if (this.host.verifyAccount) {
+      let timer: unknown
+      const result = await Promise.race([
+        this.host.verifyAccount().catch(() => "unreachable" as const),
+        new Promise<"unreachable">((resolve) => {
+          timer = this.host.setTimeout(() => resolve("unreachable"), VERIFY_TIMEOUT_MS)
+          this.verifyTimer = timer
+        }),
+      ]).finally(() => {
+        this.host.clearTimeout(timer)
+        if (this.verifyTimer === timer) this.verifyTimer = undefined
+      })
+      if (this.stopped || seq !== this.connectSeq) return
+      if (result === "mismatch") {
+        this.end("signed-out", "another account is signed in")
+        return
+      }
+      if (result === "unreachable") {
+        this.scheduleReconnect(Close.lost)
+        return
+      }
     }
-    if (result === "unreachable") {
-      this.scheduleReconnect(Close.lost)
-      return
+    if (!this.epoch && this.host.fetchEpoch) {
+      let timer: unknown
+      const fetched = await Promise.race([
+        this.host.fetchEpoch().catch(() => ({ kind: "unreachable" as const })),
+        new Promise<{ kind: "unreachable" }>((resolve) => {
+          timer = this.host.setTimeout(() => resolve({ kind: "unreachable" }), VERIFY_TIMEOUT_MS)
+          this.verifyTimer = timer
+        }),
+      ]).finally(() => {
+        this.host.clearTimeout(timer)
+        if (this.verifyTimer === timer) this.verifyTimer = undefined
+      })
+      if (this.stopped || seq !== this.connectSeq) return
+      if (fetched.kind === "unreachable") {
+        this.scheduleReconnect(Close.lost)
+        return
+      }
+      if (fetched.kind === "epoch") {
+        this.epoch = fetched.epoch
+        this.epochPersisted = false
+      }
     }
     this.openSocket()
   }
 
   private openSocket(): void {
     if (this.stopped) return
-    const ws = this.host.socket()
+    const ws = this.host.socket(this.epoch)
     const parts = new Assembler()
     ws.binaryType = "arraybuffer"
     this.ws = ws
@@ -442,6 +560,8 @@ export class SyncClient {
         return this.end("removed", reason)
       case Close.signedOut:
         return this.end("signed-out", reason)
+      case Close.replaced:
+        return this.end("replaced", reason)
       case Close.forbidden:
         // The role no longer allows writing. Read on; the changes stay here.
         this.access = "read"
@@ -465,6 +585,13 @@ export class SyncClient {
   private receive(frame: Frame): void {
     switch (frame.type) {
       case "welcome": {
+        if (this.epoch && !this.epochPersisted && this.device) {
+          this.epochPersisted = true
+          void this.device.setEpoch(this.epoch).catch((error) => {
+            this.epochPersisted = false
+            if (error instanceof EpochMismatchError) this.handleEpochMismatch()
+          })
+        }
         if (frame.catchUp.length > 0) this.importRemote(frame.catchUp)
         this.acked = VersionVector.decode(frame.version)
         this.welcomed = true

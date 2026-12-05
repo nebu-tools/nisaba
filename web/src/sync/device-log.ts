@@ -23,6 +23,8 @@ export interface Held {
   /** The person's role when they last opened it with the server reachable. */
   role: Role
   openedAt: number
+  /** The project epoch this device log belongs to. */
+  epoch?: string
 }
 
 const DB = "nisaba"
@@ -58,6 +60,14 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
   })
 }
 
+/** Thrown when a device-log write or load targets a stale project epoch. */
+export class EpochMismatchError extends Error {
+  constructor() {
+    super("device log epoch mismatch")
+    this.name = "EpochMismatchError"
+  }
+}
+
 const ownerOf = (user: string, project: string): string => `${user}/${project}`
 
 export class DeviceLog {
@@ -89,47 +99,154 @@ export class DeviceLog {
     return ownerOf(this.user, this.project)
   }
 
-  /** Every entry of this project, oldest first, with its key and whether this page wrote it. */
-  async load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[] }> {
-    const index = this.db.transaction("log").objectStore("log").index("owner")
-    const [keys, rows] = await Promise.all([
+  /**
+   * Every entry of this project, oldest first, with its key, whether this page
+   * wrote it, and the stored project epoch — all read in one transaction.
+   * When `expectedEpoch` is provided, rejects with [`EpochMismatchError`] if
+   * the stored epoch does not match and filters entries to `expectedEpoch`.
+   */
+  async load(expectedEpoch?: string): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[]; epoch: string | undefined }> {
+    const tx = this.db.transaction(["log", "held"], "readonly")
+    const heldStore = tx.objectStore("held")
+    const index = tx.objectStore("log").index("owner")
+    const [held, allKeys, allRows] = await Promise.all([
+      request(heldStore.get(this.owner) as IDBRequest<Held | undefined>),
       request(index.getAllKeys(this.owner)),
-      request(index.getAll(this.owner) as IDBRequest<{ bytes: Uint8Array; tab?: string }[]>),
+      request(index.getAll(this.owner) as IDBRequest<{ bytes: Uint8Array; tab?: string; epoch?: string }[]>),
     ])
-    return { keys, blobs: rows.map((row) => row.bytes), own: rows.map((row) => row.tab === this.tab) }
+    const epoch = held?.epoch
+    if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
+      throw new EpochMismatchError()
+    }
+    const keys: IDBValidKey[] = []
+    const blobs: Uint8Array[] = []
+    const own: boolean[] = []
+    for (let i = 0; i < allRows.length; i++) {
+      const row = allRows[i]!
+      if (expectedEpoch !== undefined && row.epoch !== undefined && row.epoch !== expectedEpoch) continue
+      keys.push(allKeys[i]!)
+      blobs.push(row.bytes)
+      own.push(row.tab === this.tab)
+    }
+    return { keys, blobs, own, epoch }
   }
 
-  /** Adds one update and resolves with its key once it is on disk. */
-  async append(bytes: Uint8Array): Promise<IDBValidKey> {
-    const tx = this.db.transaction("log", "readwrite")
-    const added = request(tx.objectStore("log").add({ owner: this.owner, bytes: bytes.slice(), tab: this.tab }))
+  /**
+   * Adds one update and resolves with its key once it is on disk.
+   * When `expectedEpoch` is provided, checks `held.epoch === expectedEpoch`
+   * inside the same transaction and rejects with [`EpochMismatchError`] if the
+   * log was cleared or switched to another epoch by another tab.
+   */
+  async append(bytes: Uint8Array, expectedEpoch?: string): Promise<IDBValidKey> {
+    const tx = this.db.transaction(["log", "held"], "readwrite")
+    if (expectedEpoch !== undefined) {
+      const held = (await request(tx.objectStore("held").get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+      if (held?.epoch !== expectedEpoch) throw new EpochMismatchError()
+    }
+    const added = request(
+      tx.objectStore("log").add({
+        owner: this.owner,
+        bytes: bytes.slice(),
+        tab: this.tab,
+        ...(expectedEpoch !== undefined ? { epoch: expectedEpoch } : {}),
+      }),
+    )
     await done(tx)
     return added
   }
 
-  /** Replaces the rows in `keys` with one snapshot, in one transaction. */
-  async compact(keys: IDBValidKey[], snapshot: Uint8Array): Promise<IDBValidKey> {
-    const tx = this.db.transaction("log", "readwrite")
+  /**
+   * Replaces the rows in `keys` with one snapshot, in one transaction.
+   * When `expectedEpoch` is provided, checks `held.epoch === expectedEpoch`
+   * atomically before mutating `log`.
+   */
+  async compact(keys: IDBValidKey[], snapshot: Uint8Array, expectedEpoch?: string): Promise<IDBValidKey> {
+    const tx = this.db.transaction(["log", "held"], "readwrite")
+    if (expectedEpoch !== undefined) {
+      const held = (await request(tx.objectStore("held").get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+      if (held?.epoch !== expectedEpoch) throw new EpochMismatchError()
+    }
     const store = tx.objectStore("log")
     for (const key of keys) store.delete(key)
-    const added = request(store.add({ owner: this.owner, bytes: snapshot, tab: this.tab }))
+    const added = request(
+      store.add({
+        owner: this.owner,
+        bytes: snapshot,
+        tab: this.tab,
+        ...(expectedEpoch !== undefined ? { epoch: expectedEpoch } : {}),
+      }),
+    )
     await done(tx)
     return added
   }
 
-  /** Records that this account opened the project here, under its current name. */
-  noteOpened(name: string, role: Role, now = Date.now()): Promise<void> {
-    const tx = this.db.transaction("held", "readwrite")
-    const row: Held = { owner: this.owner, user: this.user, project: this.project, name, role, openedAt: now }
-    tx.objectStore("held").put(row)
+  /** Returns the project epoch recorded for this device log, if any. */
+  async getEpoch(): Promise<string | undefined> {
+    const row = (await request(this.db.transaction("held").objectStore("held").get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+    return row?.epoch
+  }
+
+  /**
+   * Binds this device log to `epoch` once the sync server has accepted that
+   * epoch in `Welcome`. Rejects with [`EpochMismatchError`] if another tab has
+   * already bound this project to a different epoch or if unbound legacy rows
+   * already exist in `log`.
+   */
+  async setEpoch(epoch: string): Promise<void> {
+    if (!epoch) return
+    const tx = this.db.transaction(["log", "held"], "readwrite")
+    const heldStore = tx.objectStore("held")
+    const logIndex = tx.objectStore("log").index("owner")
+    const [existing, existingCount] = await Promise.all([
+      request(heldStore.get(this.owner) as IDBRequest<Held | undefined>),
+      request(logIndex.count(this.owner)),
+    ])
+    if (existing?.epoch) {
+      if (existing.epoch !== epoch) throw new EpochMismatchError()
+      return done(tx)
+    }
+    if (existingCount > 0) throw new EpochMismatchError()
+    const row: Held = {
+      owner: this.owner,
+      user: this.user,
+      project: this.project,
+      name: existing?.name ?? "",
+      role: existing?.role ?? "viewer",
+      openedAt: existing?.openedAt ?? Date.now(),
+      epoch,
+    }
+    heldStore.put(row)
     return done(tx)
   }
 
-  /** Removes this project's copy from the device. */
+  /**
+   * Records that this account opened the project here, under its current name
+   * and role. Never sets or modifies the device log's `epoch`, which is owned
+   * strictly by the sync handshake (`setEpoch`).
+   */
+  async noteOpened(name: string, role: Role, now = Date.now()): Promise<void> {
+    const tx = this.db.transaction("held", "readwrite")
+    const store = tx.objectStore("held")
+    const existing = (await request(store.get(this.owner) as IDBRequest<Held | undefined>)) ?? undefined
+    const row: Held = {
+      owner: this.owner,
+      user: this.user,
+      project: this.project,
+      name,
+      role,
+      openedAt: now,
+      ...(existing?.epoch ? { epoch: existing.epoch } : {}),
+    }
+    store.put(row)
+    return done(tx)
+  }
+
+  /** Removes this project's copy from the device in one atomic transaction. */
   async forget(): Promise<void> {
-    const { keys } = await this.load()
     const tx = this.db.transaction(["log", "held"], "readwrite")
-    for (const key of keys) tx.objectStore("log").delete(key)
+    const logStore = tx.objectStore("log")
+    const keys = await request(logStore.index("owner").getAllKeys(this.owner))
+    for (const key of keys) logStore.delete(key)
     tx.objectStore("held").delete(this.owner)
     return done(tx)
   }

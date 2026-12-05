@@ -11,6 +11,7 @@ use crate::api::{
     CheckpointDetail, CheckpointKind, CheckpointRestoreResult, ErrorCode, NewCheckpoint,
 };
 use crate::project;
+use crate::store::CheckpointInsert;
 
 /// `GET /api/projects/{project}/checkpoints`.
 pub async fn list(
@@ -33,17 +34,27 @@ pub async fn create(
     let (caller, _) = member(&app, &headers, &project, Need::Editor)?;
     let name = valid::checkpoint_name(&body.name)?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
+    let epoch = room.epoch();
     let (frontiers, edits) = room.frontiers_and_edits();
-    let checkpoint = app
-        .store_ref()
-        .create_checkpoint(
-            &project,
-            Some(&name),
-            &frontiers,
-            Some(&caller.user.id),
-            CheckpointKind::Manual,
-        )?
-        .ok_or_else(|| Fail::not_found("project"))?;
+    let checkpoint = match app.store_ref().create_checkpoint(
+        &project,
+        epoch,
+        Some(&name),
+        &frontiers,
+        Some(&caller.user.id),
+        CheckpointKind::Manual,
+    )? {
+        CheckpointInsert::Created(cp) => cp,
+        CheckpointInsert::EpochMismatch => {
+            return Err(Fail::new(
+                ErrorCode::ProjectReplaced,
+                "this project was replaced by an archive import; reload and try again",
+            ));
+        }
+        CheckpointInsert::NotFound | CheckpointInsert::Unchanged(_) => {
+            return Err(Fail::not_found("project"));
+        }
+    };
     app.rooms().note_checkpointed(&project, &room, edits);
     tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint saved");
     Ok((StatusCode::CREATED, axum::Json(checkpoint)).into_response())
@@ -56,16 +67,16 @@ pub async fn get(
     Path((project, checkpoint_id)): Path<(String, String)>,
 ) -> Answer {
     member(&app, &headers, &project, Need::Member)?;
-    let (checkpoint, frontiers) = app
+    let stored = app
         .store_ref()
         .get_checkpoint(&project, &checkpoint_id)?
         .ok_or_else(|| Fail::not_found("checkpoint"))?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
     let (files, diffs) = room
-        .read(|doc| project::diff_checkpoint(doc, &frontiers))
+        .read(|doc| project::diff_checkpoint(doc, &stored.frontiers, stored.snapshot.as_deref()))
         .map_err(Fail::internal)?;
     Ok(axum::Json(CheckpointDetail {
-        checkpoint,
+        checkpoint: stored.checkpoint,
         files,
         diffs,
     })
@@ -97,10 +108,14 @@ pub async fn restore(
     let grant = store
         .grant(&caller.token, &project)?
         .map_err(|_| Fail::not_found("project"))?;
-    let (checkpoint, target_frontiers) = store
+    let stored = store
         .get_checkpoint(&project, &checkpoint_id)?
         .ok_or_else(|| Fail::not_found("checkpoint"))?;
+    let checkpoint = stored.checkpoint;
+    let target_frontiers = stored.frontiers;
+    let target_snapshot = stored.snapshot;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
+    let room_epoch = room.epoch().to_owned();
     let store_clone = store.clone();
     let project_id = project.clone();
     let caller_id = caller.user.id.clone();
@@ -111,32 +126,53 @@ pub async fn restore(
             let project_id = project_id;
             let caller_id = caller_id;
             let checkpoint_id_for_task = checkpoint_id_for_task;
+            let room_epoch = room_epoch;
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let update =
-                        project::build_restore_update(&snapshot, &target_frontiers, |hash| {
+                    let update = project::build_restore_update(
+                        &snapshot,
+                        &target_frontiers,
+                        target_snapshot.as_deref(),
+                        |hash| {
                             store
                                 .has_project_asset(&project_id, hash)
                                 .map_err(|e| e.to_string())
-                        })
-                        .map_err(|e| match e {
-                            project::RestoreError::MissingAsset(_) => Fail::new(
-                                ErrorCode::InvalidRequest,
-                                "an asset referenced by this checkpoint is no longer available",
-                            ),
-                            project::RestoreError::Internal(msg) => Fail::internal(msg),
-                        })?;
+                        },
+                    )
+                    .map_err(|e| match e {
+                        project::RestoreError::MissingAsset(_) => Fail::new(
+                            ErrorCode::InvalidRequest,
+                            "an asset referenced by this checkpoint is no longer available",
+                        ),
+                        project::RestoreError::Internal(msg) => Fail::internal(msg),
+                    })?;
                     let (safety_checkpoint, safety_checkpoint_id) =
-                        if current_frontiers == target_frontiers {
+                        if target_snapshot.is_none() && current_frontiers == target_frontiers {
                             (None, None)
                         } else {
-                            let (created, revert_id) = store.ensure_safety_checkpoint(
+                            let (created, revert_id) = match store.ensure_safety_checkpoint(
                                 &project_id,
+                                &room_epoch,
                                 Some("Before restore"),
                                 &current_frontiers,
                                 Some(&caller_id),
                                 CheckpointKind::Restore,
-                            )?;
+                            )? {
+                                CheckpointInsert::Created(cp) => {
+                                    let id = cp.id.clone();
+                                    (Some(cp), Some(id))
+                                }
+                                CheckpointInsert::Unchanged(id) => (None, Some(id)),
+                                CheckpointInsert::EpochMismatch => {
+                                    return Err(Fail::new(
+                                        ErrorCode::ProjectReplaced,
+                                        "this project was replaced by an archive import; reload and try again",
+                                    ));
+                                }
+                                CheckpointInsert::NotFound => {
+                                    return Err(Fail::not_found("project"));
+                                }
+                            };
                             (
                                 created,
                                 revert_id.filter(|id| id != &checkpoint_id_for_task),

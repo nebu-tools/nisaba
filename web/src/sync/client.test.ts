@@ -1,7 +1,7 @@
 import { LoroDoc } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
 import { browserHost, COMPACT_AFTER, SyncClient, VERIFY_TIMEOUT_MS, type ClientHost, type SyncStatus } from "./client"
-import type { DeviceLog } from "./device-log"
+import { EpochMismatchError, type DeviceLog } from "./device-log"
 import { Assembler, Close, PART, encode, split, type Frame } from "./frames"
 
 // The browser build of Loro loads its WASM with fetch; Node uses its own.
@@ -42,33 +42,75 @@ class FakeSocket {
 }
 
 class FakeLog {
-  rows = new Map<number, Uint8Array>()
+  rows = new Map<number, { bytes: Uint8Array; epoch?: string }>()
   next = 0
   compactions = 0
+  epoch: string | undefined
+  name = ""
+  role = "viewer"
   /** Keys of entries another tab wrote. */
   foreign = new Set<number>()
-  load(): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[] }> {
-    const keys = [...this.rows.keys()]
-    return Promise.resolve({ keys, blobs: [...this.rows.values()], own: keys.map((k) => !this.foreign.has(k)) })
+  getEpoch(): Promise<string | undefined> {
+    return Promise.resolve(this.epoch)
+  }
+  setEpoch(epoch: string): Promise<void> {
+    if (!epoch) return Promise.resolve()
+    if (this.epoch) {
+      if (this.epoch !== epoch) return Promise.reject(new EpochMismatchError())
+      return Promise.resolve()
+    }
+    if (this.rows.size > 0) return Promise.reject(new EpochMismatchError())
+    this.epoch = epoch
+    return Promise.resolve()
+  }
+  noteOpened(name: string, role: string): Promise<void> {
+    this.name = name
+    this.role = role
+    return Promise.resolve()
+  }
+  load(expectedEpoch?: string): Promise<{ keys: IDBValidKey[]; blobs: Uint8Array[]; own: boolean[]; epoch: string | undefined }> {
+    if (expectedEpoch !== undefined && this.epoch !== expectedEpoch) {
+      return Promise.reject(new EpochMismatchError())
+    }
+    const keys: number[] = []
+    const blobs: Uint8Array[] = []
+    for (const [k, row] of this.rows.entries()) {
+      if (expectedEpoch !== undefined && row.epoch !== undefined && row.epoch !== expectedEpoch) continue
+      keys.push(k)
+      blobs.push(row.bytes)
+    }
+    return Promise.resolve({ keys, blobs, own: keys.map((k) => !this.foreign.has(k)), epoch: this.epoch })
   }
   /** Set to make every write fail, as a full or broken IndexedDB does. */
   broken = false
-  append(b: Uint8Array): Promise<IDBValidKey> {
+  append(b: Uint8Array, expectedEpoch?: string): Promise<IDBValidKey> {
     if (this.broken) return Promise.reject(new Error("quota exceeded"))
-    this.rows.set(this.next, b.slice())
+    if (expectedEpoch !== undefined && this.epoch !== expectedEpoch) {
+      return Promise.reject(new EpochMismatchError())
+    }
+    this.rows.set(this.next, { bytes: b.slice(), ...(expectedEpoch !== undefined ? { epoch: expectedEpoch } : {}) })
     return Promise.resolve(this.next++)
   }
-  compact(keys: IDBValidKey[], snapshot: Uint8Array): Promise<IDBValidKey> {
+  compact(keys: IDBValidKey[], snapshot: Uint8Array, expectedEpoch?: string): Promise<IDBValidKey> {
+    if (expectedEpoch !== undefined && this.epoch !== expectedEpoch) {
+      return Promise.reject(new EpochMismatchError())
+    }
     for (const k of keys) this.rows.delete(k as number)
-    this.rows.set(this.next, snapshot)
+    this.rows.set(this.next, { bytes: snapshot, ...(expectedEpoch !== undefined ? { epoch: expectedEpoch } : {}) })
     this.compactions++
     return Promise.resolve(this.next++)
+  }
+  forget(): Promise<void> {
+    this.rows.clear()
+    this.epoch = undefined
+    return Promise.resolve()
   }
 }
 
 function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verifyAccount?: ClientHost["verifyAccount"] } = {}): {
   client: SyncClient
   sockets: FakeSocket[]
+  epochs: (string | undefined)[]
   log: FakeLog
   statuses: SyncStatus[]
   /** Runs the pending reconnect timer. */
@@ -79,6 +121,7 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verif
   clock: { now: number }
 } {
   const sockets: FakeSocket[] = []
+  const epochs: (string | undefined)[] = []
   const log = options.log ?? new FakeLog()
   const delays: number[] = []
   const clock = { now: 1_000_000 }
@@ -86,9 +129,10 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verif
   let nextTimer = 0
   const host: ClientHost = {
     openLog: () => (options.log === null ? Promise.reject(new Error("IndexedDB is off")) : Promise.resolve(log as unknown as DeviceLog)),
-    socket: () => {
+    socket: (epoch?: string) => {
       const s = new FakeSocket()
       sockets.push(s)
+      epochs.push(epoch)
       return s as unknown as WebSocket
     },
     setTimeout: (f, ms) => {
@@ -113,7 +157,7 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verif
       return
     }
   }
-  return { client, sockets, log, statuses, reconnect: () => run(false), beat: () => run(true), delays, clock }
+  return { client, sockets, epochs, log, statuses, reconnect: () => run(false), beat: () => run(true), delays, clock }
 }
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
@@ -255,7 +299,7 @@ describe("sync client", () => {
     expect(client.doc.getText("t").toString()).toContain("theirs")
     expect(client.doc.getText("t").toString()).toContain("refused")
     const fresh = new LoroDoc()
-    fresh.importBatch([...log.rows.values()])
+    fresh.importBatch([...log.rows.values()].map((r) => r.bytes))
     expect(fresh.getText("t").toString()).toContain("refused")
     client.setAccess("write")
     expect(updates(sockets[1]!)).toBe(1)
@@ -324,7 +368,7 @@ describe("sync client", () => {
     s.close(Close.tooLarge, "the project is at its size limit")
     expect(client.status()).toMatchObject({ link: { kind: "ended", why: "full" }, changes: "kept" })
     const fresh = new LoroDoc()
-    fresh.importBatch([...log.rows.values()])
+    fresh.importBatch([...log.rows.values()].map((r) => r.bytes))
     expect(fresh.getText("t").toString()).toBe("kept")
     reconnect()
     expect(sockets.length).toBe(1)
@@ -416,6 +460,7 @@ describe("sync client", () => {
 
   it("starts from the device log before the server answers", async () => {
     const first = setup()
+    first.log.epoch = "epoch-1"
     await first.client.start()
     type(first.client, "from the device")
     await flush()
@@ -441,7 +486,7 @@ describe("sync client", () => {
     expect(log.compactions).toBe(2)
     expect(log.rows.size).toBeLessThanOrEqual(COMPACT_AFTER)
     const fresh = new LoroDoc()
-    fresh.importBatch([...log.rows.values()])
+    fresh.importBatch([...log.rows.values()].map((r) => r.bytes))
     expect(fresh.getText("t").length).toBe(COMPACT_AFTER * 2 + 3)
   })
 
@@ -461,7 +506,7 @@ describe("sync client", () => {
     await flush()
     expect(log.compactions).toBe(1)
     const fresh = new LoroDoc()
-    fresh.importBatch([...log.rows.values()])
+    fresh.importBatch([...log.rows.values()].map((r) => r.bytes))
     expect(fresh.getText("t").toString()).toContain("from the other tab")
     expect(client.doc.getText("t").toString()).toContain("from the other tab")
   })
@@ -596,6 +641,164 @@ describe("sync client", () => {
       vi.useRealTimers()
       vi.unstubAllGlobals()
     }
+  })
+
+  it("stops reconnecting on 4409 (project replaced) and sends stored epoch on connect", async () => {
+    const log = new FakeLog()
+    log.epoch = "epoch-old-123"
+    const { client, sockets, epochs, delays } = setup({ log })
+    await client.start()
+    expect(epochs).toEqual(["epoch-old-123"])
+    sockets[0]!.open()
+    sockets[0]!.close(Close.replaced, "this project was replaced by an archive import")
+    expect(client.status().link).toEqual({
+      kind: "ended",
+      why: "replaced",
+      reason: "this project was replaced by an archive import",
+    })
+    expect(delays).toEqual([])
+    expect(sockets.length).toBe(1)
+  })
+
+  it("fresh client sends expectedEpoch and persists it only on Welcome, not on 4409", async () => {
+    // 1. Rejected with 4409 before Welcome -> epoch is NOT persisted.
+    const rejectedLog = new FakeLog()
+    const rejected = setup({ log: rejectedLog })
+    expect(await rejected.client.prepare()).toBeUndefined()
+    await rejected.client.start("epoch-e1")
+    expect(rejected.epochs).toEqual(["epoch-e1"])
+    expect(rejectedLog.epoch).toBeUndefined()
+    rejected.sockets[0]!.open()
+    rejected.sockets[0]!.close(Close.replaced, "replaced")
+    await flush()
+    expect(rejectedLog.epoch).toBeUndefined()
+    expect(rejected.client.status().link).toMatchObject({ kind: "ended", why: "replaced" })
+
+    // 2. Accepted with Welcome -> epoch IS persisted and noteOpened never overwrites it.
+    const acceptedLog = new FakeLog()
+    const accepted = setup({ log: acceptedLog })
+    expect(await accepted.client.prepare()).toBeUndefined()
+    await accepted.client.start("epoch-e2")
+    expect(accepted.epochs).toEqual(["epoch-e2"])
+    expect(acceptedLog.epoch).toBeUndefined()
+    welcome(accepted.sockets[0]!)
+    await flush()
+    expect(acceptedLog.epoch).toBe("epoch-e2")
+
+    // Metadata updates via noteOpened never alter the stored epoch.
+    await acceptedLog.noteOpened("Renamed Project", "owner")
+    expect(acceptedLog.epoch).toBe("epoch-e2")
+
+    // Returning client with stored epoch ignores a newer expectedEpoch passed to start().
+    const returning = setup({ log: acceptedLog })
+    expect(await returning.client.prepare()).toBe("epoch-e2")
+    await returning.client.start("epoch-e3")
+    expect(returning.epochs).toEqual(["epoch-e2"])
+    expect(acceptedLog.epoch).toBe("epoch-e2")
+  })
+
+  it("requires explicit recovery for a nonempty legacy cache without a stored epoch", async () => {
+    const legacyLog = new FakeLog()
+    const oldDoc = new LoroDoc()
+    oldDoc.getText("t").insert(0, "legacy offline draft")
+    oldDoc.commit()
+    await legacyLog.append(oldDoc.export({ mode: "update" }))
+    expect(legacyLog.epoch).toBeUndefined()
+
+    const { client, sockets } = setup({ log: legacyLog })
+    expect(await client.prepare()).toBeUndefined()
+    await client.start("epoch-new-after-replace")
+    await client.loaded
+
+    // Local text stays readable for download, but no socket opens and the new epoch is never adopted.
+    expect(client.doc.getText("t").toString()).toBe("legacy offline draft")
+    expect(sockets.length).toBe(0)
+    expect(legacyLog.epoch).toBeUndefined()
+    expect(client.status()).toMatchObject({
+      link: { kind: "ended", why: "replaced" },
+      changes: "kept",
+    })
+  })
+
+  it("prevents a stale tab from appending or compacting old-epoch updates after another tab reloads", async () => {
+    const sharedLog = new FakeLog()
+    sharedLog.epoch = "epoch-e1"
+
+    // Tab B is open on epoch-e1 and goes offline.
+    const tabB = setup({ log: sharedLog })
+    await tabB.client.start()
+    welcome(tabB.sockets[0]!)
+    tabB.sockets[0]!.close(Close.lost)
+
+    // Tab A clears the shared log and reloads with the replacement epoch-e2.
+    await sharedLog.forget()
+    const tabA = setup({ log: sharedLog })
+    await tabA.client.start("epoch-e2")
+    const replacedDoc = new LoroDoc()
+    replacedDoc.getText("t").insert(0, "replaced document")
+    replacedDoc.commit()
+    tabA.sockets[0]!.open()
+    tabA.sockets[0]!.frame({
+      type: "welcome",
+      catchUp: replacedDoc.export({ mode: "snapshot" }),
+      version: replacedDoc.oplogVersion().encode(),
+    })
+    await flush()
+    expect(sharedLog.epoch).toBe("epoch-e2")
+    const rowsAfterTabA = sharedLog.rows.size
+
+    // Tab B wakes up on epoch-e1 and attempts to edit: append rejects and Tab B enters replaced state
+    // with unsafe/unprotected status so closing or reloading warns about the in-memory edit.
+    type(tabB.client, "stale edit from tab B")
+    await flush()
+    expect(tabB.client.status()).toMatchObject({
+      link: { kind: "ended", why: "replaced" },
+      changes: "unsafe",
+    })
+    expect(tabB.client.unprotected).toBe(true)
+    expect(sharedLog.rows.size).toBe(rowsAfterTabA)
+    expect(sharedLog.epoch).toBe("epoch-e2")
+
+    // Reopening the shared log yields only the replacement document, with zero stale edits from Tab B.
+    const check = new LoroDoc()
+    check.importBatch([...sharedLog.rows.values()].map((r) => r.bytes))
+    expect(check.getText("t").toString()).toBe("replaced document")
+
+    // Also verify a deferred idle compaction from a stale tab cannot overwrite the new epoch's log.
+    const sharedLog2 = new FakeLog()
+    sharedLog2.epoch = "epoch-e1"
+    const idleCallbacks: (() => void)[] = []
+    const hostStale: ClientHost = {
+      openLog: () => Promise.resolve(sharedLog2 as unknown as DeviceLog),
+      socket: () => new FakeSocket() as unknown as WebSocket,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      now: () => 1_000_000,
+      idle: (f) => idleCallbacks.push(f),
+    }
+    const staleTab = new SyncClient(hostStale, "write")
+    await staleTab.start()
+    for (let i = 0; i < COMPACT_AFTER; i++) {
+      type(staleTab, "x")
+      await flush()
+    }
+    expect(idleCallbacks.length).toBe(1)
+
+    // Another tab forgets and binds epoch-e2 BEFORE staleTab's idle compaction runs.
+    await sharedLog2.forget()
+    await sharedLog2.setEpoch("epoch-e2")
+    await sharedLog2.append(replacedDoc.export({ mode: "snapshot" }), "epoch-e2")
+    const compactionsBefore = sharedLog2.compactions
+
+    // Now staleTab's queued idle compaction runs: it must abort without touching epoch-e2's log.
+    idleCallbacks[0]!()
+    await flush()
+    expect(sharedLog2.compactions).toBe(compactionsBefore)
+    expect(sharedLog2.epoch).toBe("epoch-e2")
+    expect(staleTab.status().link).toMatchObject({ kind: "ended", why: "replaced" })
+    const check2 = new LoroDoc()
+    check2.importBatch([...sharedLog2.rows.values()].map((r) => r.bytes))
+    expect(check2.getText("t").toString()).toBe("replaced document")
   })
 
   it("encodes nothing unexpected for a heartbeat", () => {

@@ -26,7 +26,7 @@ use tokio::time::Instant;
 
 use crate::access::{End as Ended, Grant};
 use crate::api::CheckpointKind;
-use crate::store::Store;
+use crate::store::{CheckpointInsert, Store};
 
 /// A client that sends nothing for this long is gone. Clients send a
 /// Heartbeat every 20 seconds.
@@ -110,35 +110,60 @@ impl Rooms {
 
     /// The room for `project`, loaded from the store if it is not open.
     /// Rooms of different projects open at the same time; two requests for
-    /// one project share one load.
+    /// one project share one load. Verifies that a cached room's epoch still
+    /// matches the database epoch, evicting and reloading if stale.
     pub async fn get(&self, project: &str) -> Result<Arc<ProjectRoom>, SyncError> {
-        let stopping = *self.stopping.borrow();
-        if stopping {
-            return Err(SyncError::Closed);
-        }
-        let slot = Arc::clone(&self.lock().entry(project.to_owned()).or_default().slot);
-        let room = slot
-            .get_or_try_init(|| async {
-                Room::open(project, Arc::clone(&self.store), crate::limits::room())
-                    .await
-                    .map(Arc::new)
-            })
-            .await;
-        match room {
-            Ok(room) => Ok(Arc::clone(room)),
-            Err(e) => {
-                // A load that failed leaves no slot behind, so the next
-                // request tries again.
+        for _ in 0..4 {
+            let stopping = *self.stopping.borrow();
+            if stopping {
+                return Err(SyncError::Closed);
+            }
+            let slot = Arc::clone(&self.lock().entry(project.to_owned()).or_default().slot);
+            let room = slot
+                .get_or_try_init(|| async {
+                    Room::open(project, Arc::clone(&self.store), crate::limits::room())
+                        .await
+                        .map(Arc::new)
+                })
+                .await;
+            let room = match room {
+                Ok(room) => Arc::clone(room),
+                Err(e) => {
+                    // A load that failed leaves no slot behind, so the next
+                    // request tries again.
+                    let mut open = self.lock();
+                    if open
+                        .get(project)
+                        .is_some_and(|e| Arc::ptr_eq(&e.slot, &slot) && e.slot.get().is_none())
+                    {
+                        open.remove(project);
+                    }
+                    return Err(e);
+                }
+            };
+            let current_epoch = self
+                .store
+                .project_epoch(project)
+                .map_err(|e| SyncError::Storage(e.to_string()))?;
+            let stale = room.is_closed()
+                || current_epoch
+                    .as_deref()
+                    .is_some_and(|epoch| epoch != room.epoch());
+            if !stale {
+                return Ok(room);
+            }
+            {
                 let mut open = self.lock();
                 if open
                     .get(project)
-                    .is_some_and(|e| Arc::ptr_eq(&e.slot, &slot) && e.slot.get().is_none())
+                    .is_some_and(|e| Arc::ptr_eq(&e.slot, &slot))
                 {
                     open.remove(project);
                 }
-                Err(e)
             }
+            room.close().await;
         }
+        Err(SyncError::Closed)
     }
 
     /// Closes and forgets the room of a deleted project. Waits for the
@@ -217,6 +242,7 @@ impl Rooms {
     /// Saves an automatic checkpoint for `project` when uncheckpointed edits
     /// occurred in `room` (for example, when the last client leaves).
     pub async fn checkpoint_if_dirty(&self, project: &str, room: &ProjectRoom) {
+        let epoch = room.epoch().to_owned();
         let (frontiers, edits) = room.frontiers_and_edits();
         let dirty = {
             let open = self.lock();
@@ -236,6 +262,7 @@ impl Rooms {
         match tokio::task::spawn_blocking(move || {
             store.create_checkpoint_if_changed(
                 &project_id,
+                &epoch,
                 None,
                 &frontiers,
                 None,
@@ -244,11 +271,15 @@ impl Rooms {
         })
         .await
         {
-            Ok(Ok(Some(_))) => {
+            Ok(Ok(CheckpointInsert::Created(_))) => {
                 self.note_checkpointed(project, room, edits);
                 tracing::debug!(project, "saved automatic checkpoint");
             }
-            Ok(Ok(None)) => {
+            Ok(Ok(
+                CheckpointInsert::Unchanged(_)
+                | CheckpointInsert::EpochMismatch
+                | CheckpointInsert::NotFound,
+            )) => {
                 self.note_checkpointed(project, room, edits);
             }
             Ok(Err(e)) => {
@@ -1053,5 +1084,35 @@ mod tests {
         let list = s.store.list_checkpoints("p").unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].kind, CheckpointKind::Auto);
+    }
+
+    #[tokio::test]
+    async fn rooms_get_evicts_and_reloads_stale_epoch_room() {
+        let s = setup(BUDGET);
+        let old_room = s.rooms.get("p").await.unwrap();
+        let old_epoch = old_room.epoch().to_owned();
+
+        let imported = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&imported);
+        imported.get_text("main").insert(0, "replaced").unwrap();
+        imported.commit();
+        let imported_snap = imported.export(ExportMode::Snapshot).unwrap();
+
+        // Replace in the store WITHOUT calling rooms.evict first, simulating
+        // a client arriving in the window between DB commit and evict.
+        let new_epoch = s
+            .store
+            .replace_project_document("p", "u", &imported_snap, &[])
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_epoch, old_epoch);
+
+        let fresh_room = s.rooms.get("p").await.unwrap();
+        assert_eq!(fresh_room.epoch(), new_epoch);
+        assert!(old_room.is_closed());
+        assert_eq!(
+            fresh_room.read(|d| d.get_text("main").to_string()),
+            "replaced"
+        );
     }
 }

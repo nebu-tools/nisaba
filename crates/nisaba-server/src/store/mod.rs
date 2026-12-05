@@ -39,6 +39,7 @@ use crate::access::Grants;
 
 pub use accounts::{SessionInfo, Setup, new_id};
 pub use assets::is_hash;
+pub use checkpoints::{CheckpointInsert, StoredCheckpoint};
 pub use invitations::{InvitationRefusal, ResetRefusal};
 pub use oidc::OidcConfig;
 pub use projects::Refusal;
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  epoch TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS members (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -112,6 +114,12 @@ CREATE TABLE IF NOT EXISTS doc_snapshots (
   project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   bytes BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS checkpoint_snapshots (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  snapshot BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS checkpoint_snapshots_project ON checkpoint_snapshots(project_id);
 CREATE TABLE IF NOT EXISTS checkpoints (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -119,7 +127,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   frontiers BLOB NOT NULL,
   author_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at INTEGER NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('manual','auto','restore','import'))
+  kind TEXT NOT NULL CHECK (kind IN ('manual','auto','restore','import')),
+  snapshot_id TEXT REFERENCES checkpoint_snapshots(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS checkpoints_project ON checkpoints(project_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS assets (
@@ -273,6 +282,8 @@ impl Store {
         )?;
         writer.execute_batch(SCHEMA)?;
         migrate_users_nullable_password(&writer)?;
+        migrate_projects_epoch(&writer)?;
+        migrate_checkpoints_snapshot_id(&writer)?;
         let reader = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -391,6 +402,65 @@ fn migrate_users_nullable_password(conn: &Connection) -> StoreResult<()> {
     result?;
     fk_on?;
     Ok(())
+}
+
+/// Migrates an older `projects` table that lacks `epoch`, adding the column
+/// and backfilling random hex tokens for existing projects.
+fn migrate_projects_epoch(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
+    let has_epoch = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|r| r.is_ok_and(|name| name == "epoch"));
+    drop(stmt);
+    if has_epoch {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE projects ADD COLUMN epoch TEXT NOT NULL DEFAULT '';")?;
+    let mut stmt = conn.prepare("SELECT id FROM projects WHERE epoch = ''")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    if !ids.is_empty() {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> rusqlite::Result<()> {
+            for id in ids {
+                let epoch = new_epoch();
+                conn.execute(
+                    "UPDATE projects SET epoch = ?2 WHERE id = ?1",
+                    rusqlite::params![id, epoch],
+                )?;
+            }
+            conn.execute_batch("COMMIT;")
+        })();
+        if let Err(e) = res {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+/// Migrates an older `checkpoints` table that lacks `snapshot_id`.
+fn migrate_checkpoints_snapshot_id(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(checkpoints)")?;
+    let has_col = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|r| r.is_ok_and(|name| name == "snapshot_id"));
+    drop(stmt);
+    if has_col {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "ALTER TABLE checkpoints ADD COLUMN snapshot_id TEXT REFERENCES checkpoint_snapshots(id) ON DELETE SET NULL;",
+    )?;
+    Ok(())
+}
+
+/// A fresh random project epoch token (128 bits in lower-case hex).
+#[must_use]
+pub fn new_epoch() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 /// Takes the data directory's lock, or says which process holds it.

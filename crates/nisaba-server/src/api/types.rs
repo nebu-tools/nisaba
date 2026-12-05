@@ -252,6 +252,9 @@ pub struct Project {
     /// The last change to its document or name, to the minute, in seconds
     /// since 1970. The list is sorted by it, newest first.
     pub updated_at: i64,
+    /// Random token that changes only when an archive import replaces the
+    /// project's document.
+    pub epoch: String,
 }
 
 /// `POST /api/projects`.
@@ -631,6 +634,35 @@ pub struct ExportQuery {
     pub standard: Option<Standard>,
 }
 
+/// The query of `GET /api/projects/{project}/archive.zip`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveQuery {
+    /// Include `history.loro` with full edit history. Default `true`.
+    #[serde(default)]
+    pub history: Option<bool>,
+}
+
+/// The query of `POST /api/projects/import`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportProjectQuery {
+    /// Optional project name override (1 to 200 characters). Defaults to the
+    /// name stored in `nisaba.json`.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The query of `GET /sync/{project}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncQuery {
+    /// The project epoch held in the client's device log. When present and
+    /// different from the server's current epoch, the socket closes with 4409.
+    #[serde(default)]
+    pub epoch: Option<String>,
+}
+
 /// The text of a document with tracked changes (DESIGN.md section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -708,6 +740,7 @@ pub enum ErrorCode {
     LastOwner,
     SoleOwner,
     LastAdmin,
+    ProjectReplaced,
     InvitationExpired,
     InvitationUsed,
     ResetExpired,
@@ -747,6 +780,7 @@ impl ErrorCode {
         Self::LastOwner,
         Self::SoleOwner,
         Self::LastAdmin,
+        Self::ProjectReplaced,
         Self::InvitationExpired,
         Self::InvitationUsed,
         Self::ResetExpired,
@@ -788,6 +822,7 @@ impl ErrorCode {
             Self::LastOwner => "last_owner",
             Self::SoleOwner => "sole_owner",
             Self::LastAdmin => "last_admin",
+            Self::ProjectReplaced => "project_replaced",
             Self::InvitationExpired => "invitation_expired",
             Self::InvitationUsed => "invitation_used",
             Self::ResetExpired => "reset_expired",
@@ -825,7 +860,8 @@ impl ErrorCode {
             | Self::AlreadyMember
             | Self::LastOwner
             | Self::SoleOwner
-            | Self::LastAdmin => 409,
+            | Self::LastAdmin
+            | Self::ProjectReplaced => 409,
             Self::InvitationExpired
             | Self::InvitationUsed
             | Self::ResetExpired
@@ -879,6 +915,9 @@ impl ErrorCode {
                  another owner first."
             }
             Self::LastAdmin => "The server would have no administrator left.",
+            Self::ProjectReplaced => {
+                "The project was replaced by an archive import; reload and try again."
+            }
             Self::InvitationExpired => "This invitation has expired.",
             Self::InvitationUsed => "This invitation has already been used.",
             Self::ResetExpired => "This password-reset link has expired.",
