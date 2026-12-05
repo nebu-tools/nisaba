@@ -205,6 +205,7 @@ export function ReferencesPanel(props: {
         {(rec) => (
           <EditReferenceDialog
             record={rec()}
+            references={props.references()}
             onSave={(json) => {
               props.onUpdate(rec().id, json)
               setEditing(undefined)
@@ -494,6 +495,7 @@ function ImportDialog(props: {
 
 function EditReferenceDialog(props: {
   record: ReferenceRecord
+  references: ReferenceRecord[]
   onSave: (cslJson: string) => void
   onClose: () => void
 }): JSX.Element {
@@ -520,6 +522,10 @@ function EditReferenceDialog(props: {
     const key = citationKey().trim()
     if (!key) {
       setError("Citation key is required.")
+      return
+    }
+    if (props.references.some((r) => r.id !== props.record.id && r.citationKey === key)) {
+      setError(`Citation key "@${key}" is already used by another reference.`)
       return
     }
     if (year().trim() && !/^-?\d{1,4}$/.test(year().trim())) {

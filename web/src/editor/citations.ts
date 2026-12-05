@@ -19,8 +19,8 @@ export interface CitationOption {
 
 /** Allowed characters immediately before `@` for a Typst citation. */
 const BEFORE_AT = /^[\s([{]$/
-/** Characters allowed inside a Typst citation key while typing. */
-const KEY_RE = /@[A-Za-z0-9_.:-]*$/
+/** Characters allowed inside a Typst citation key while typing (Unicode letters/marks/digits plus `_`, `.`, `:`, `-`). */
+const KEY_RE = /@[\p{L}\p{M}\p{N}_.:-]*$/u
 
 /** Formats the secondary detail line shown next to the citation key. */
 export function citationDetail(item: CitationOption): string {
@@ -67,7 +67,7 @@ export function makeCitationCompletion(
     return {
       from: match.from,
       options,
-      validFor: /^@[A-Za-z0-9_.:-]*$/,
+      validFor: /^@[\p{L}\p{M}\p{N}_.:-]*$/u,
     }
   }
 }

@@ -235,13 +235,61 @@ export function parseReferenceRecord(id: string, raw: string): ReferenceRecord |
   }
 }
 
-/** Lists all valid references in the document, sorted by citation key then id. */
+/** `a`, `b`, …, `z`, `aa`, `ab`, … matching `pinakes::key::suffix`. */
+function keySuffix(n: number): string {
+  let k = n
+  const chars: string[] = []
+  for (;;) {
+    chars.push(String.fromCharCode(97 + (k % 26)))
+    if (k < 26) break
+    k = Math.floor(k / 26) - 1
+  }
+  chars.reverse()
+  return chars.join("")
+}
+
+function cmpStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * Lists all valid references in the document in deterministic order.
+ * If two concurrent edits ever stored the same citation key, collisions are
+ * resolved with the exact same `a`, `b`, … suffixing that `pinakes` applies
+ * when generating `references.yml`, so the panel, `@` completion, and compiled
+ * bibliography always agree on every key.
+ */
 export function listReferences(doc: LoroDoc): ReferenceRecord[] {
   const out: ReferenceRecord[] = []
   for (const [id, raw] of rawReferences(doc)) {
     const rec = parseReferenceRecord(id, raw)
     if (rec) out.push(rec)
   }
+  // Match `hayagriva_from_csl` ordering `(rawKey, mapId)` so suffix assignment
+  // matches `pinakes::assign_keys` identically.
+  out.sort((a, b) => cmpStr(a.citationKey, b.citationKey) || cmpStr(a.id, b.id))
+
+  const taken = new Set<string>()
+  const assigned: Array<string | undefined> = out.map((rec) => {
+    if (rec.citationKey && !taken.has(rec.citationKey)) {
+      taken.add(rec.citationKey)
+      return rec.citationKey
+    }
+    return undefined
+  })
+  for (let i = 0; i < out.length; i++) {
+    if (assigned[i] !== undefined) continue
+    const base = out[i]!.citationKey || out[i]!.id
+    let n = 0
+    let candidate = base
+    while (taken.has(candidate)) {
+      candidate = `${base}${keySuffix(n++)}`
+    }
+    taken.add(candidate)
+    assigned[i] = candidate
+    out[i] = { ...out[i]!, citationKey: candidate }
+  }
+
   return out.sort((a, b) => a.citationKey.localeCompare(b.citationKey) || a.id.localeCompare(b.id))
 }
 
@@ -257,7 +305,9 @@ export function applyReferenceEdit(base: CslItem, edit: ReferenceEdit): CslItem 
     else delete next[key]
   }
   setOrDelete("citation-key", edit.citationKey)
-  if (!next.id) next.id = edit.citationKey.trim() || randomId()
+  const trimmedKey = edit.citationKey.trim()
+  if (trimmedKey) next.id = trimmedKey
+  else if (!next.id) next.id = randomId()
   next.type = edit.type.trim() || "article-journal"
   setOrDelete("title", edit.title)
   setOrDelete("container-title", edit.containerTitle)
@@ -350,7 +400,24 @@ export function applyImportDecisions(
       continue
     }
     if (decision.action === "replace") {
-      map.set(decision.existingId, item.csl_json)
+      // Retain the replaced record's citation key so existing `@key` citations stay valid.
+      const prevRaw = map.get(decision.existingId)
+      const prevRec =
+        typeof prevRaw === "string" ? parseReferenceRecord(decision.existingId, prevRaw) : undefined
+      let nextJson = item.csl_json
+      if (prevRec?.citationKey) {
+        try {
+          const parsed = JSON.parse(item.csl_json) as CslItem
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsed["citation-key"] = prevRec.citationKey
+            parsed.id = prevRec.citationKey
+            nextJson = JSON.stringify(parsed)
+          }
+        } catch {
+          // Keep incoming JSON unchanged if parsing unexpectedly fails.
+        }
+      }
+      map.set(decision.existingId, nextJson)
       replaced++
     } else {
       map.set(randomId(), item.csl_json)

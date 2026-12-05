@@ -85,9 +85,9 @@ describe("references Loro sync helper", () => {
           index: 0,
           citation_key: "adeyemi2019mothsa",
           csl_json: JSON.stringify({
-            id: "i0",
+            id: "adeyemi2019mothsa",
             type: "article-journal",
-            "citation-key": "adeyemi2019moths",
+            "citation-key": "adeyemi2019mothsa",
             title: "Updated title",
           }),
           kind: "article-journal",
@@ -135,8 +135,32 @@ describe("references Loro sync helper", () => {
 
     const finalList = listReferences(doc)
     expect(finalList).toHaveLength(2)
-    expect(finalList.find((r) => r.id === existingId)?.title).toBe("Updated title")
+    const replacedRec = finalList.find((r) => r.id === existingId)
+    expect(replacedRec?.title).toBe("Updated title")
+    // Replacing a duplicate retains the existing citation key so `@adeyemi2019moths` stays valid.
+    expect(replacedRec?.citationKey).toBe("adeyemi2019moths")
+    expect(replacedRec?.item["citation-key"]).toBe("adeyemi2019moths")
     expect(finalList.some((r) => r.citationKey === "lind2021tides")).toBe(true)
+  })
+
+  it("disambiguates concurrent duplicate citation keys deterministically like pinakes", () => {
+    const doc = new LoroDoc()
+    const map = doc.getMap("references")
+    map.set(
+      "id_a",
+      JSON.stringify({ id: "dup2020", "citation-key": "dup2020", type: "article-journal", title: "First" }),
+    )
+    map.set(
+      "id_b",
+      JSON.stringify({ id: "dup2020", "citation-key": "dup2020", type: "article-journal", title: "Second" }),
+    )
+    doc.commit()
+
+    const list = listReferences(doc)
+    expect(list.map((r) => [r.id, r.citationKey])).toEqual([
+      ["id_a", "dup2020"],
+      ["id_b", "dup2020a"],
+    ])
   })
 
   it("extracts keys and metadata from .bib text", () => {

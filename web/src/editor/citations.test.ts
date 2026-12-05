@@ -45,4 +45,24 @@ describe("@ citation completion", () => {
     expect(result?.options).toHaveLength(1)
     expect(result?.options[0]!.detail).toContain("From Library")
   })
+
+  it("completes Unicode citation keys while still excluding email addresses", () => {
+    const unicodeCitations: CitationOption[] = [
+      { key: "müller2020", title: "Alpenflora", authors: "Müller, A.", year: 2020, source: "library" },
+    ]
+    const source = makeCitationCompletion(() => unicodeCitations)
+
+    for (const sample of ["@m", "See @mü", "(@müller"]) {
+      const state = EditorState.create({ doc: sample })
+      const ctx = new CompletionContext(state, sample.length, false)
+      const result = source(ctx)
+      expect(result, sample).not.toBeNull()
+      expect(result!.options.map((o) => o.label)).toEqual(["@müller2020"])
+      expect(result!.validFor).toBeInstanceOf(RegExp)
+      expect((result!.validFor as RegExp).test("@müller2020")).toBe(true)
+    }
+
+    const emailState = EditorState.create({ doc: "müller@example" })
+    expect(source(new CompletionContext(emailState, emailState.doc.length, false))).toBeNull()
+  })
 })
