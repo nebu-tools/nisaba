@@ -407,4 +407,28 @@ mod tests {
         // "hunts" in original is UTF-16 [11, 16) -> original UTF-16 [16, 21)
         assert_eq!(original.to_original_range(11, 16), (16, 21));
     }
+
+    #[test]
+    fn projected_overlapping_ins_and_del_with_astral_emoji() {
+        let doc = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&doc);
+        let text = doc.get_text("t");
+        text.insert(0, "Start 🦀hello world! End").unwrap();
+        let ins_val = serde_json::json!({"id": "i1", "author": "u1", "time": 10}).to_string();
+        let del_val = serde_json::json!({"id": "d1", "author": "u2", "time": 20}).to_string();
+        // Unicode offsets: "Start " (6), "🦀hello world!" (13 -> 6..19), "world" (13..18)
+        text.mark(6..19, INSERTED, ins_val).unwrap();
+        text.mark(13..18, DELETED, del_val).unwrap();
+        doc.commit();
+
+        let applied = project_text_in_view(&text, View::Applied);
+        assert_eq!(applied.text, "Start 🦀hello ! End");
+        // "End" in applied is UTF-16 [16, 19) -> original UTF-16 [21, 24)
+        assert_eq!(applied.to_original_range(16, 19), (21, 24));
+
+        let original = project_text_in_view(&text, View::Original);
+        assert_eq!(original.text, "Start  End");
+        // "End" in original is UTF-16 [7, 10) -> original UTF-16 [21, 24)
+        assert_eq!(original.to_original_range(7, 10), (21, 24));
+    }
 }

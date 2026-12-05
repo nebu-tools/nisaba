@@ -85,6 +85,7 @@ interface TextRun {
   insAuthor: string | undefined
   insRaw: string | undefined
   delAuthor: string | undefined
+  delRaw: string | undefined
 }
 
 function textRuns(text: LoroText): TextRun[] {
@@ -102,6 +103,7 @@ function textRuns(text: LoroText): TextRun[] {
         insAuthor: parseMark(insRaw)?.author,
         insRaw,
         delAuthor: parseMark(delRaw)?.author,
+        delRaw,
       })
     }
     pos += len
@@ -112,9 +114,9 @@ function textRuns(text: LoroText): TextRun[] {
 /**
  * Applies a CodeMirror ChangeSet to `text` in suggesting mode (DESIGN.md §5):
  * - Deleting text inside one's own `ins` mark removes it.
- * - Deleting any other text marks it `del` (without overwriting another author's `del`).
+ * - Deleting any other text marks it `del` (without overwriting an existing `del`).
  * - Inserting text inserts it with an `ins` mark authored by `author` (extending
- *   an adjacent own `ins` mark naturally).
+ *   an adjacent own `ins` mark naturally, and never inheriting a surrounding `del` mark).
  * - Replacing text marks the old text `del` and inserts the new text after it as `ins`.
  *
  * Returns the desired cursor offset in Loro UTF-16 coordinates if the editor text
@@ -143,7 +145,7 @@ export function applySuggestedChangesToLoro(
       const delVal = encodeMark({ id: newReviewId(), author, time: now })
       // Walk overlapping runs from right to left so deleting own `ins` doesn't shift earlier offsets.
       let keptAfterFrom = 0
-      const overlaps: { start: number; end: number; ownIns: boolean; hasOtherDel: boolean }[] = []
+      const overlaps: { start: number; end: number; ownIns: boolean; hasDel: boolean }[] = []
       for (const r of runs) {
         const s = Math.max(loroFrom, r.start)
         const e = Math.min(loroTo, r.end)
@@ -152,7 +154,7 @@ export function applySuggestedChangesToLoro(
             start: s,
             end: e,
             ownIns: r.insAuthor === author,
-            hasOtherDel: r.delAuthor !== undefined && r.delAuthor !== author,
+            hasDel: r.delRaw !== undefined,
           })
         }
       }
@@ -162,7 +164,7 @@ export function applySuggestedChangesToLoro(
           text.delete(seg.start, seg.end - seg.start)
           shift -= seg.end - seg.start
         } else {
-          if (!seg.hasOtherDel) {
+          if (!seg.hasDel) {
             text.mark({ start: seg.start, end: seg.end }, DELETED, delVal)
           }
           keptAfterFrom += seg.end - seg.start
@@ -176,14 +178,23 @@ export function applySuggestedChangesToLoro(
     }
 
     if (insert.length > 0) {
-      // Check if we can extend an immediately preceding own `ins` mark.
+      // Check if we can extend an immediately preceding own `ins` mark, and whether
+      // `insertAt` sits inside a `del` mark (where Loro's rich-text insert would inherit `del`
+      // despite `expand: "none"`, because `expand` only governs mark boundaries).
       const beforeRuns = textRuns(text)
       const prevRun = insertAt > 0 ? beforeRuns.find((r) => r.end === insertAt) : undefined
+      const nextRun = beforeRuns.find((r) => r.start === insertAt)
+      const insideDel =
+        beforeRuns.some((r) => r.delRaw !== undefined && r.start < insertAt && insertAt < r.end) ||
+        (prevRun?.delRaw !== undefined && nextRun?.delRaw !== undefined)
       const markVal =
-        prevRun?.insAuthor === author && prevRun.insRaw
+        prevRun?.insAuthor === author && prevRun.insRaw && prevRun.delRaw === undefined
           ? prevRun.insRaw
           : encodeMark({ id: newReviewId(), author, time: now })
       text.insert(insertAt, insert)
+      if (insideDel) {
+        text.unmark({ start: insertAt, end: insertAt + insert.length }, DELETED)
+      }
       text.mark({ start: insertAt, end: insertAt + insert.length }, INSERTED, markVal)
       shift += insert.length
       if (desiredCursor !== undefined) desiredCursor = insertAt + insert.length

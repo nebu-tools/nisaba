@@ -255,6 +255,13 @@ fn is_valid_message(msg: &LoroMap, expected_author: &str) -> bool {
     ok && has_id && has_author && has_time && has_body
 }
 
+fn message_author(msg: &LoroMap) -> Option<String> {
+    match msg.get("author") {
+        Some(ValueOrContainer::Value(LoroValue::String(author))) => Some(author.to_string()),
+        _ => None,
+    }
+}
+
 fn thread_starter(thread: &LoroMap) -> Option<String> {
     let Some(ValueOrContainer::Container(Container::List(messages))) = thread.get("messages")
     else {
@@ -263,10 +270,194 @@ fn thread_starter(thread: &LoroMap) -> Option<String> {
     let Some(ValueOrContainer::Container(Container::Map(first))) = messages.get(0) else {
         return None;
     };
-    match first.get("author") {
-        Some(ValueOrContainer::Value(LoroValue::String(author))) => Some(author.to_string()),
-        _ => None,
+    message_author(&first)
+}
+
+fn find_message_by_id(thread: &LoroMap, target: &ContainerID) -> Option<LoroMap> {
+    let ValueOrContainer::Container(Container::List(messages)) = thread.get("messages")? else {
+        return None;
+    };
+    for i in 0..messages.len() {
+        if let Some(ValueOrContainer::Container(Container::Map(m))) = messages.get(i)
+            && &m.id() == target
+        {
+            return Some(m);
+        }
     }
+    None
+}
+
+fn map_primitive_values(map: &LoroMap) -> Option<HashMap<String, LoroValue>> {
+    let mut out = HashMap::new();
+    let mut ok = true;
+    map.for_each(|k, v| {
+        if !ok {
+            return;
+        }
+        match v {
+            ValueOrContainer::Value(val) => {
+                out.insert(k.to_owned(), val);
+            }
+            ValueOrContainer::Container(_) => {
+                ok = false;
+            }
+        }
+    });
+    ok.then_some(out)
+}
+
+fn own_message_edit_valid(before_msg: &LoroMap, after_msg: &LoroMap) -> bool {
+    let (Some(before_kv), Some(after_kv)) = (
+        map_primitive_values(before_msg),
+        map_primitive_values(after_msg),
+    ) else {
+        return false;
+    };
+    for immutable in ["id", "author", "time"] {
+        let Some(bv) = before_kv.get(immutable) else {
+            return false;
+        };
+        if after_kv.get(immutable) != Some(bv) {
+            return false;
+        }
+    }
+    if !matches!(after_kv.get("body"), Some(LoroValue::String(_))) {
+        return false;
+    }
+    for (k, v) in &after_kv {
+        match k.as_str() {
+            "id" | "author" | "time" | "body" => {}
+            "edited" => {
+                if !matches!(v, LoroValue::Bool(_)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    before_kv.keys().all(|k| after_kv.contains_key(k))
+}
+
+fn existing_thread_fields_valid(before_t: &LoroMap, after_t: &LoroMap, user_id: &str) -> bool {
+    let is_starter = thread_starter(before_t).as_deref() == Some(user_id);
+
+    // Check thread-level keys: only `resolved` may change, and only by the thread starter.
+    let mut before_keys = HashSet::new();
+    let mut keys_ok = true;
+    before_t.for_each(|k, _| {
+        before_keys.insert(k.to_owned());
+    });
+    after_t.for_each(|k, after_v| {
+        if !keys_ok {
+            return;
+        }
+        match k {
+            "file" | "start" | "end" | "quote" => {
+                let Some(ValueOrContainer::Value(bv)) = before_t.get(k) else {
+                    keys_ok = false;
+                    return;
+                };
+                let ValueOrContainer::Value(av) = after_v else {
+                    keys_ok = false;
+                    return;
+                };
+                if bv != av {
+                    keys_ok = false;
+                }
+            }
+            "resolved" => {
+                let ValueOrContainer::Value(av @ LoroValue::Bool(_)) = after_v else {
+                    keys_ok = false;
+                    return;
+                };
+                let changed = match before_t.get("resolved") {
+                    Some(ValueOrContainer::Value(bv)) => bv != av,
+                    _ => true,
+                };
+                if changed && !is_starter {
+                    keys_ok = false;
+                }
+            }
+            "messages" => {
+                let Some(ValueOrContainer::Container(Container::List(bl))) = before_t.get(k) else {
+                    keys_ok = false;
+                    return;
+                };
+                let ValueOrContainer::Container(Container::List(al)) = after_v else {
+                    keys_ok = false;
+                    return;
+                };
+                if bl.id() != al.id() {
+                    keys_ok = false;
+                }
+            }
+            _ => {
+                if !before_keys.contains(k) {
+                    keys_ok = false;
+                }
+            }
+        }
+    });
+    keys_ok && before_keys.iter().all(|k| after_t.get(k).is_some())
+}
+
+fn existing_thread_messages_valid(before_t: &LoroMap, after_t: &LoroMap, user_id: &str) -> bool {
+    let mut before_msgs: Vec<(ContainerID, LoroMap)> = Vec::new();
+    let mut before_by_id: HashMap<ContainerID, LoroMap> = HashMap::new();
+    if let Some(ValueOrContainer::Container(Container::List(l))) = before_t.get("messages") {
+        for i in 0..l.len() {
+            if let Some(ValueOrContainer::Container(Container::Map(m))) = l.get(i) {
+                let id = m.id();
+                before_by_id.insert(id.clone(), m.clone());
+                before_msgs.push((id, m));
+            }
+        }
+    }
+
+    let Some(ValueOrContainer::Container(Container::List(after_list))) = after_t.get("messages")
+    else {
+        return before_msgs.is_empty();
+    };
+
+    let mut after_msgs: Vec<(ContainerID, LoroMap)> = Vec::with_capacity(after_list.len());
+    for i in 0..after_list.len() {
+        let Some(ValueOrContainer::Container(Container::Map(m))) = after_list.get(i) else {
+            return false;
+        };
+        after_msgs.push((m.id(), m));
+    }
+
+    // Existing thread starter message at index 0 cannot be displaced.
+    if let Some((first_before_id, _)) = before_msgs.first()
+        && after_msgs.first().map(|(id, _)| id) != Some(first_before_id)
+    {
+        return false;
+    }
+
+    // All existing messages must remain present in the exact same relative order.
+    let mut bi = 0usize;
+    for (after_id, after_m) in &after_msgs {
+        if bi < before_msgs.len() && &before_msgs[bi].0 == after_id {
+            bi += 1;
+        }
+        if let Some(before_m) = before_by_id.get(after_id) {
+            if message_author(before_m).as_deref() == Some(user_id) {
+                if !own_message_edit_valid(before_m, after_m) {
+                    return false;
+                }
+            } else if map_primitive_values(before_m) != map_primitive_values(after_m) {
+                return false;
+            }
+        } else if !is_valid_message(after_m, user_id) {
+            return false;
+        }
+    }
+    bi == before_msgs.len()
+}
+
+fn existing_thread_post_state_valid(before_t: &LoroMap, after_t: &LoroMap, user_id: &str) -> bool {
+    existing_thread_fields_valid(before_t, after_t, user_id)
+        && existing_thread_messages_valid(before_t, after_t, user_id)
 }
 
 fn is_valid_new_thread(thread: &LoroMap, user_id: &str) -> bool {
@@ -428,15 +619,13 @@ pub fn check_commenter_update(
                 ] if name.as_str() == "threads" => {
                     if created_threads.contains(thread_id.as_str()) {
                         true
-                    } else if let Some(before_thread) =
-                        existing_thread_map(&before_snap, thread_id)
+                    } else if let Some(before_thread) = existing_thread_map(&before_snap, thread_id)
                     {
                         let Diff::Map(map_delta) = &diff.diff else {
                             *ok = false;
                             return;
                         };
-                        let is_starter =
-                            thread_starter(&before_thread).as_deref() == Some(user_id);
+                        let is_starter = thread_starter(&before_thread).as_deref() == Some(user_id);
                         is_starter
                             && map_delta.updated.iter().all(|(k, v)| {
                                 *k == "resolved"
@@ -449,7 +638,7 @@ pub fn check_commenter_update(
                         false
                     }
                 }
-                // `threads/<thread_id>/messages`: may only append/insert own messages.
+                // `threads/<thread_id>/messages`: may only insert own messages after the starter.
                 [
                     (ContainerID::Root { name, .. }, Index::Key(_)),
                     (_, Index::Key(thread_id)),
@@ -457,22 +646,47 @@ pub fn check_commenter_update(
                 ] if name.as_str() == "threads" && field.as_str() == "messages" => {
                     if created_threads.contains(thread_id.as_str()) {
                         true
-                    } else if existing_thread_map(&before_snap, thread_id).is_some() {
+                    } else if let Some(before_thread) = existing_thread_map(&before_snap, thread_id)
+                    {
                         let Diff::List(items) = &diff.diff else {
                             *ok = false;
                             return;
                         };
-                        items.iter().all(|item| match item {
-                            ListDiffItem::Retain { .. } => true,
-                            ListDiffItem::Insert { insert, .. } => insert.iter().all(|v| {
-                                matches!(
-                                    v,
-                                    ValueOrContainer::Container(Container::Map(m))
-                                        if is_valid_message(m, user_id)
-                                )
-                            }),
-                            ListDiffItem::Delete { .. } => false,
-                        })
+                        let before_len = match before_thread.get("messages") {
+                            Some(ValueOrContainer::Container(Container::List(l))) => l.len(),
+                            _ => 0,
+                        };
+                        let mut pos = 0usize;
+                        let mut list_ok = true;
+                        for item in items {
+                            match item {
+                                ListDiffItem::Retain { retain } => {
+                                    pos += *retain;
+                                }
+                                ListDiffItem::Insert { insert, .. } => {
+                                    if before_len > 0 && pos == 0 {
+                                        list_ok = false;
+                                        break;
+                                    }
+                                    if !insert.iter().all(|v| {
+                                        matches!(
+                                            v,
+                                            ValueOrContainer::Container(Container::Map(m))
+                                                if is_valid_message(m, user_id)
+                                        )
+                                    }) {
+                                        list_ok = false;
+                                        break;
+                                    }
+                                    pos += insert.len();
+                                }
+                                ListDiffItem::Delete { .. } => {
+                                    list_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        list_ok
                     } else {
                         false
                     }
@@ -482,44 +696,41 @@ pub fn check_commenter_update(
                     (ContainerID::Root { name, .. }, Index::Key(_)),
                     (_, Index::Key(thread_id)),
                     (_, Index::Key(field)),
-                    (_, Index::Seq(idx)),
+                    (_, Index::Seq(_)),
                 ] if name.as_str() == "threads" && field.as_str() == "messages" => {
                     if created_threads.contains(thread_id.as_str()) {
                         true
-                    } else if let Some(before_thread) =
-                        existing_thread_map(&before_snap, thread_id)
+                    } else if let Some(before_thread) = existing_thread_map(&before_snap, thread_id)
                     {
                         let Diff::Map(map_delta) = &diff.diff else {
                             *ok = false;
                             return;
                         };
-                        let Some(ValueOrContainer::Container(Container::List(msgs))) =
-                            before_thread.get("messages")
-                        else {
-                            *ok = false;
-                            return;
-                        };
-                        // If the message did not exist in `before`, it was inserted in this same
-                        // update and is validated by the post-state check below.
-                        let Some(ValueOrContainer::Container(Container::Map(before_msg))) =
-                            msgs.get(*idx)
-                        else {
-                            return;
-                        };
-                        let is_author = matches!(
-                            before_msg.get("author"),
-                            Some(ValueOrContainer::Value(LoroValue::String(a))) if a.as_str() == user_id
-                        );
-                        is_author
-                            && map_delta.updated.iter().all(|(k, v)| match k.as_ref() {
-                                "body" => {
-                                    matches!(v, Some(ValueOrContainer::Value(LoroValue::String(_))))
-                                }
-                                "edited" => {
-                                    matches!(v, Some(ValueOrContainer::Value(LoroValue::Bool(_))))
-                                }
-                                _ => false,
-                            })
+                        // Match by immutable ContainerID rather than positional index so
+                        // inserting earlier in the list can never misattribute ownership.
+                        if let Some(before_msg) = find_message_by_id(&before_thread, diff.target) {
+                            let is_author = message_author(&before_msg).as_deref() == Some(user_id);
+                            is_author
+                                && map_delta.updated.iter().all(|(k, v)| match k.as_ref() {
+                                    "body" => {
+                                        matches!(
+                                            v,
+                                            Some(ValueOrContainer::Value(LoroValue::String(_)))
+                                        )
+                                    }
+                                    "edited" => {
+                                        matches!(
+                                            v,
+                                            Some(ValueOrContainer::Value(LoroValue::Bool(_)))
+                                        )
+                                    }
+                                    _ => false,
+                                })
+                        } else {
+                            // Newly inserted message container in this update; its full contents
+                            // are verified by the post-state invariant check below.
+                            true
+                        }
                     } else {
                         false
                     }
@@ -534,7 +745,12 @@ pub fn check_commenter_update(
         }
     }));
 
-    after.import(update)?;
+    let status = after.import(update)?;
+    // Reject any update with causally-incomplete/pending ops so unvalidated
+    // operations can never sit in the room's pending queue and materialize later.
+    if status.pending.as_ref().is_some_and(|p| !p.is_empty()) {
+        return Err(SyncError::Forbidden);
+    }
 
     // Also verify post-state of any newly created threads and all messages in existing threads
     // that were modified, ensuring no newly-inserted message slipped through without valid author.
@@ -545,11 +761,23 @@ pub fn check_commenter_update(
         return Err(SyncError::Forbidden);
     }
 
-    // Final invariant check on any thread created or touched: every message added in `after`
-    // that wasn't in `before` must be authored by `user_id`.
+    // Final invariant check on all threads:
+    // - No existing thread may be deleted.
+    // - Every newly created thread must satisfy `is_valid_new_thread`.
+    // - Every existing thread must preserve all immutable fields, keep the starter at index 0,
+    //   preserve existing message order without deletions, leave others' messages untouched,
+    //   only edit `body`/`edited` on own messages, and only add valid own messages.
     let before_threads = before.get_map("threads");
     let after_threads = after.get_map("threads");
     let mut post_ok = true;
+    before_threads.for_each(|tid, _| {
+        if !post_ok {
+            return;
+        }
+        if after_threads.get(tid).is_none() {
+            post_ok = false;
+        }
+    });
     after_threads.for_each(|tid, val| {
         if !post_ok {
             return;
@@ -567,34 +795,8 @@ pub fn check_commenter_update(
             }
             return;
         };
-        let mut before_ids = HashSet::new();
-        if let Some(ValueOrContainer::Container(Container::List(l))) = before_t.get("messages") {
-            for i in 0..l.len() {
-                if let Some(ValueOrContainer::Container(Container::Map(m))) = l.get(i) {
-                    before_ids.insert(m.id());
-                }
-            }
-        }
-        if let Some(ValueOrContainer::Container(Container::List(after_list))) =
-            after_t.get("messages")
-        {
-            let mut after_ids = HashSet::new();
-            for i in 0..after_list.len() {
-                if let Some(ValueOrContainer::Container(Container::Map(m))) = after_list.get(i) {
-                    after_ids.insert(m.id());
-                    if !before_ids.contains(&m.id()) && !is_valid_message(&m, user_id) {
-                        post_ok = false;
-                        return;
-                    }
-                } else {
-                    post_ok = false;
-                    return;
-                }
-            }
-            // No existing message may be deleted.
-            if !before_ids.is_subset(&after_ids) {
-                post_ok = false;
-            }
+        if !existing_thread_post_state_valid(&before_t, &after_t, user_id) {
+            post_ok = false;
         }
     });
     if !post_ok {
@@ -914,5 +1116,249 @@ mod tests {
             check_commenter_update(&doc, &export_diff(&c5, &doc), "u_comm"),
             Err(SyncError::Forbidden)
         ));
+    }
+
+    #[test]
+    fn commenter_dependency_delayed_update_rejected_and_room_unchanged() {
+        let (doc, fid) = base_doc();
+        let before_vv = doc.oplog_vv();
+        let before_text = file_text(&doc, &fid).to_string();
+
+        // Commenter makes two sequential commits on peer 2:
+        // commit 1: benign suggestion (NOT sent to room)
+        // commit 2: forbidden plain-text deletion depending on commit 1 (sent alone)
+        let c = fork_for_peer(&doc, 2);
+        let t = file_text(&c, &fid);
+        t.insert(0, "ok ").unwrap();
+        t.mark(0..3, INSERTED, mark_val("s1", "u_comm", 100))
+            .unwrap();
+        c.commit();
+        let after_commit1_vv = c.oplog_vv();
+
+        // Second commit deletes plain text ("Hello") — forbidden, and causally depends on commit 1.
+        t.delete(3, 5).unwrap();
+        c.commit();
+        let delayed_only = c.export(ExportMode::updates(&after_commit1_vv)).unwrap();
+
+        // Must be rejected because it has pending (causally incomplete) ops.
+        assert!(matches!(
+            check_commenter_update(&doc, &delayed_only, "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+        // Room doc must remain completely untouched.
+        assert_eq!(doc.oplog_vv(), before_vv);
+        assert_eq!(file_text(&doc, &fid).to_string(), before_text);
+    }
+
+    #[test]
+    fn commenter_legitimate_concurrent_edit_from_older_frontier_accepted() {
+        let (doc, fid) = base_doc();
+        // Commenter forks at the older frontier ("Hello world!").
+        let commenter = fork_for_peer(&doc, 2);
+
+        // Meanwhile, an editor concurrently edits the room doc.
+        {
+            let t = file_text(&doc, &fid);
+            t.insert(0, "Prefix: ").unwrap();
+            doc.commit();
+        }
+        assert_eq!(file_text(&doc, &fid).to_string(), "Prefix: Hello world!");
+
+        // Commenter suggests an insertion and a deletion based on the older frontier.
+        let ct = file_text(&commenter, &fid);
+        ct.insert(5, " brave").unwrap();
+        ct.mark(5..11, INSERTED, mark_val("s1", "u_comm", 100))
+            .unwrap();
+        ct.mark(12..17, DELETED, mark_val("d1", "u_comm", 100))
+            .unwrap();
+        commenter.commit();
+        // Export relative to commenter's own base frontier (before commenter's peer 2 ops):
+        let base_only = {
+            let mut vv = commenter.oplog_vv();
+            vv.remove(&2);
+            commenter.export(ExportMode::updates(&vv)).unwrap()
+        };
+
+        assert!(check_commenter_update(&doc, &base_only, "u_comm").is_ok());
+        doc.import(&base_only).unwrap();
+        assert_eq!(
+            file_text(&doc, &fid).to_string(),
+            "Prefix: Hello brave world!"
+        );
+    }
+
+    fn seed_thread(doc: &LoroDoc, fid: &str, tid: &str, starter: &str) {
+        let t = doc
+            .get_map("threads")
+            .insert_container(tid, LoroMap::new())
+            .unwrap();
+        t.insert("file", fid).unwrap();
+        t.insert("start", vec![1u8, 2]).unwrap();
+        t.insert("end", vec![3u8, 4]).unwrap();
+        t.insert("quote", "Hello").unwrap();
+        t.insert("resolved", false).unwrap();
+        let msgs = t.insert_container("messages", LoroList::new()).unwrap();
+        let m0 = msgs.insert_container(0, LoroMap::new()).unwrap();
+        m0.insert("id", "m0").unwrap();
+        m0.insert("author", starter).unwrap();
+        m0.insert("time", 100i64).unwrap();
+        m0.insert("body", "Original starter message").unwrap();
+        m0.insert("edited", false).unwrap();
+        doc.commit();
+    }
+
+    fn append_msg(doc: &LoroDoc, tid: &str, idx: usize, id: &str, author: &str, body: &str) {
+        let ValueOrContainer::Container(Container::Map(t)) =
+            doc.get_map("threads").get(tid).unwrap()
+        else {
+            panic!("missing thread");
+        };
+        let ValueOrContainer::Container(Container::List(ms)) = t.get("messages").unwrap() else {
+            panic!("missing messages");
+        };
+        let m = ms.insert_container(idx, LoroMap::new()).unwrap();
+        m.insert("id", id).unwrap();
+        m.insert("author", author).unwrap();
+        m.insert("time", 200i64).unwrap();
+        m.insert("body", body).unwrap();
+        m.insert("edited", false).unwrap();
+    }
+
+    #[test]
+    fn commenter_cannot_insert_at_index_zero_or_shift_indices_to_edit_others_message() {
+        let (doc, fid) = base_doc();
+        seed_thread(&doc, &fid, "t1", "u_other");
+
+        // 1. Inserting a message at index 0 alone must be rejected (would hijack thread starter).
+        let c1 = fork_for_peer(&doc, 2);
+        append_msg(&c1, "t1", 0, "m_hijack", "u_comm", "I am starter now");
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c1, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+
+        // 2. Inserting at index 0 AND editing u_other's shifted message at index 1 must be rejected.
+        let c2 = fork_for_peer(&doc, 3);
+        append_msg(&c2, "t1", 0, "m_shift", "u_comm", "Shift");
+        {
+            let ValueOrContainer::Container(Container::Map(t)) =
+                c2.get_map("threads").get("t1").unwrap()
+            else {
+                panic!();
+            };
+            let ValueOrContainer::Container(Container::List(ms)) = t.get("messages").unwrap()
+            else {
+                panic!();
+            };
+            // After inserting at 0, u_other's message is now at index 1.
+            let ValueOrContainer::Container(Container::Map(victim)) = ms.get(1).unwrap() else {
+                panic!();
+            };
+            victim.insert("body", "Hacked!").unwrap();
+        }
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c2, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+
+        // 3. Even when u_comm already owns index 1, inserting at index 0 so victim shifts to
+        //    index 1 (where u_comm used to sit in `before`) and editing victim must be rejected.
+        append_msg(&doc, "t1", 1, "m1", "u_comm", "Legit reply");
+        doc.commit();
+        let c3 = fork_for_peer(&doc, 4);
+        append_msg(&c3, "t1", 0, "m_shift2", "u_comm", "Shift again");
+        {
+            let ValueOrContainer::Container(Container::Map(t)) =
+                c3.get_map("threads").get("t1").unwrap()
+            else {
+                panic!();
+            };
+            let ValueOrContainer::Container(Container::List(ms)) = t.get("messages").unwrap()
+            else {
+                panic!();
+            };
+            let ValueOrContainer::Container(Container::Map(victim)) = ms.get(1).unwrap() else {
+                panic!();
+            };
+            victim.insert("body", "Shifted onto own index!").unwrap();
+        }
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c3, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+
+        // 4. Appending a valid message AND smuggling a forbidden settings edit in the same update
+        //    must be rejected (no early-return bypass in subscribe_root).
+        let c4 = fork_for_peer(&doc, 5);
+        append_msg(&c4, "t1", 2, "m_legit", "u_comm", "Innocent reply");
+        c4.get_map("settings")
+            .insert("entrypoint", "evil.typ")
+            .unwrap();
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c4, &doc), "u_comm"),
+            Err(SyncError::Forbidden)
+        ));
+    }
+
+    #[test]
+    fn commenter_concurrent_replies_from_two_commenters_accepted() {
+        let (doc, fid) = base_doc();
+        seed_thread(&doc, &fid, "t1", "u_owner");
+
+        // Two commenters fork from the same base state with different peer IDs (2 and 100)
+        // so one concurrent reply lands before the other in Loro's list CRDT.
+        let ca = fork_for_peer(&doc, 100);
+        let cb = fork_for_peer(&doc, 2);
+
+        append_msg(&ca, "t1", 1, "m_a", "u_alice", "Reply from Alice");
+        let ua = export_diff(&ca, &doc);
+
+        append_msg(&cb, "t1", 1, "m_b", "u_bob", "Reply from Bob");
+        let ub = export_diff(&cb, &doc);
+
+        // Apply Alice first, then Bob (whose reply merges between m0 and m_a or after m_a).
+        assert!(check_commenter_update(&doc, &ua, "u_alice").is_ok());
+        doc.import(&ua).unwrap();
+        assert!(check_commenter_update(&doc, &ub, "u_bob").is_ok());
+        doc.import(&ub).unwrap();
+
+        // Also test the reverse arrival order on a fresh doc.
+        let (doc2, fid2) = base_doc();
+        seed_thread(&doc2, &fid2, "t1", "u_owner");
+        let ca2 = fork_for_peer(&doc2, 100);
+        let cb2 = fork_for_peer(&doc2, 2);
+        append_msg(&ca2, "t1", 1, "m_a", "u_alice", "Reply from Alice");
+        let ua2 = export_diff(&ca2, &doc2);
+        append_msg(&cb2, "t1", 1, "m_b", "u_bob", "Reply from Bob");
+        let ub2 = export_diff(&cb2, &doc2);
+
+        assert!(check_commenter_update(&doc2, &ub2, "u_bob").is_ok());
+        doc2.import(&ub2).unwrap();
+        assert!(check_commenter_update(&doc2, &ua2, "u_alice").is_ok());
+        doc2.import(&ua2).unwrap();
+    }
+
+    #[test]
+    fn commenter_typing_inside_others_del_mark_and_around_astral_emoji() {
+        let (doc, fid) = base_doc();
+        {
+            let t = file_text(&doc, &fid);
+            t.insert(0, "🦀 ").unwrap();
+            // "🦀 Hello world!" -> mark "world" (unicode 8..13) as del by u_other
+            t.mark(8..13, DELETED, mark_val("d_other", "u_other", 100))
+                .unwrap();
+            doc.commit();
+        }
+
+        // Commenter types "NEW" strictly inside u_other's `del` mark (at unicode 10: "wo|rld"),
+        // unmarking `del` on ONLY the newly inserted text and marking it `ins`.
+        let c = fork_for_peer(&doc, 2);
+        let ct = file_text(&c, &fid);
+        ct.insert(10, "NEW").unwrap();
+        ct.unmark(10..13, DELETED).unwrap();
+        ct.mark(10..13, INSERTED, mark_val("s1", "u_comm", 200))
+            .unwrap();
+        let u = export_diff(&c, &doc);
+        assert!(check_commenter_update(&doc, &u, "u_comm").is_ok());
     }
 }

@@ -152,6 +152,50 @@ describe("tracked change suggestions", () => {
     expect(text.toString()).toBe("Fresh Keep")
     expect(listSuggestions(text, fileId, "main.typ")).toHaveLength(0)
   })
+
+  it("coalesces overlapping ins + del spans and handles acceptAll / rejectAll cleanly", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const fileId = createTextFile(doc, "main.typ", "Start 🦀hello world! End")
+    const text = (doc.getMap("files").get(fileId) as LoroMap).get("text") as LoroText
+    // "🦀hello world!" is UTF-16 6..20 (🦀 is 2 units). Mark it `ins` by u1, and mark "world" (14..19) `del` by u2.
+    text.mark({ start: 6, end: 20 }, INSERTED, encodeMark({ id: "i1", author: "u1", time: 10 }))
+    text.mark({ start: 14, end: 19 }, DELETED, encodeMark({ id: "d1", author: "u2", time: 20 }))
+    doc.commit()
+
+    // `listSuggestions` must coalesce the split `ins` run into ONE span.
+    const spans = listSuggestions(text, fileId, "main.typ")
+    expect(spans).toHaveLength(2)
+    expect(spans.find((s) => s.kind === "ins")).toMatchObject({ id: "i1", from: 6, to: 20, text: "🦀hello world!" })
+    expect(spans.find((s) => s.kind === "del")).toMatchObject({ id: "d1", from: 14, to: 19, text: "world" })
+
+    // Projections with overlapping ins + del:
+    const applied = projectTextInView(text, "applied")
+    expect(applied.text).toBe("Start 🦀hello ! End")
+    // "End" in applied is [16, 19) -> original UTF-16 [21, 24)
+    expect(toOriginalRange(applied, 16, 19)).toEqual({ start: 21, end: 24 })
+
+    const original = projectTextInView(text, "original")
+    expect(original.text).toBe("Start  End")
+    // "End" in original is [7, 10) -> original UTF-16 [21, 24)
+    expect(toOriginalRange(original, 7, 10)).toEqual({ start: 21, end: 24 })
+
+    // Test acceptAll on a fork: removes `ins` mark and deletes `del` ("world") -> "Start 🦀hello ! End"
+    const docAccept = doc.fork()
+    configureTextStyles(docAccept)
+    expect(acceptAllSuggestions(docAccept, projectFiles(docAccept))).toBe(2)
+    const tAccept = (docAccept.getMap("files").get(fileId) as LoroMap).get("text") as LoroText
+    expect(tAccept.toString()).toBe("Start 🦀hello ! End")
+    expect(listSuggestions(tAccept, fileId, "main.typ")).toHaveLength(0)
+
+    // Test rejectAll on a fork: unmarks `del` and deletes `ins` ("🦀hello world!") -> "Start  End"
+    const docReject = doc.fork()
+    configureTextStyles(docReject)
+    expect(rejectAllSuggestions(docReject, projectFiles(docReject))).toBe(2)
+    const tReject = (docReject.getMap("files").get(fileId) as LoroMap).get("text") as LoroText
+    expect(tReject.toString()).toBe("Start  End")
+    expect(listSuggestions(tReject, fileId, "main.typ")).toHaveLength(0)
+  })
 })
 
 describe("comment threads", () => {

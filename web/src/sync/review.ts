@@ -145,6 +145,7 @@ export interface SuggestionSpan {
 /** Lists all `ins` and `del` spans in `text`, coalescing contiguous runs with the same kind and id. */
 export function listSuggestions(text: LoroText, fileId: string, filePath: string): SuggestionSpan[] {
   const out: SuggestionSpan[] = []
+  const lastByKind: Partial<Record<"ins" | "del", SuggestionSpan>> = {}
   let pos = 0
   for (const delta of text.toDelta()) {
     if (typeof delta.insert !== "string") continue
@@ -157,12 +158,12 @@ export function listSuggestions(text: LoroText, fileId: string, filePath: string
     for (const kind of [INSERTED, DELETED] as const) {
       const meta = parseMark(delta.attributes[kind])
       if (!meta) continue
-      const prev = out[out.length - 1]
-      if (prev && prev.kind === kind && prev.id === meta.id && prev.to === from) {
+      const prev = lastByKind[kind]
+      if (prev && prev.id === meta.id && prev.to === from) {
         prev.to = to
         prev.text += delta.insert
       } else {
-        out.push({
+        const span: SuggestionSpan = {
           id: meta.id,
           kind,
           author: meta.author,
@@ -172,7 +173,9 @@ export function listSuggestions(text: LoroText, fileId: string, filePath: string
           from,
           to,
           text: delta.insert,
-        })
+        }
+        out.push(span)
+        lastByKind[kind] = span
       }
     }
   }
