@@ -35,7 +35,9 @@
  * background fetch of a skipped asset that arrives calls `changed`.
  */
 import type { LoroDoc } from "loro-crdt"
+import type { View } from "../app/api.gen"
 import { projectFiles, type FileIndex } from "../sync/files"
+import { textInView } from "../sync/review"
 import type { FromWorker, ToWorker } from "./messages"
 
 /** One file as the document holds it now. */
@@ -46,9 +48,9 @@ export interface FileState {
 }
 
 /** The files of a document as the feed compares them. */
-export function fileStates(doc: LoroDoc): FileState[] {
+export function fileStates(doc: LoroDoc, view: View = "written"): FileState[] {
   return projectFiles(doc).map((f) =>
-    f.text ? { path: f.path, text: f.text.toString() } : { path: f.path, ...(f.hash ? { hash: f.hash } : {}) },
+    f.text ? { path: f.path, text: view === "written" ? f.text.toString() : textInView(f.text, view) } : { path: f.path, ...(f.hash ? { hash: f.hash } : {}) },
   )
 }
 
@@ -58,7 +60,7 @@ export function fileStates(doc: LoroDoc): FileState[] {
  * changed, so an unchanged file costs one comparison of two references.
  * Of two files with one path, the first is typeset.
  */
-export function indexStates(index: FileIndex): FileState[] {
+export function indexStates(index: FileIndex, view: View = "written"): FileState[] {
   const out: FileState[] = []
   let last: string | undefined
   for (const f of index.list()) {
@@ -69,7 +71,7 @@ export function indexStates(index: FileIndex): FileState[] {
       out.push({
         path: f.path,
         get text(): string {
-          return index.read(id) ?? ""
+          return view === "written" ? (index.read(id) ?? "") : (index.project(id, view)?.text ?? "")
         },
       })
     } else out.push({ path: f.path, ...(f.hash ? { hash: f.hash } : {}) })

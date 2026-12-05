@@ -13,20 +13,35 @@
  */
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Editor } from "../editor/editor"
+import { cmToLoroOffset } from "../editor/binding"
 import { Presence, type Person } from "../editor/presence"
 import type { Problem } from "../preview/messages"
 import { Preview } from "../preview/preview"
 import { SyncClient, browserHost, type SyncStatus } from "../sync/client"
 import { DeviceLog } from "../sync/device-log"
 import { FileIndex, type ProjectFile } from "../sync/files"
+import {
+  acceptAllSuggestions,
+  acceptSuggestion,
+  allSuggestions,
+  createThread,
+  editMessage,
+  listThreads,
+  rejectAllSuggestions,
+  rejectSuggestion,
+  replyThread,
+  setThreadResolved,
+  type SuggestionSpan,
+} from "../sync/review"
 import { describe, type BannerAction } from "../sync/status"
 import { ApiFailure, call, localDate } from "./api"
-import type { Project, Role, User } from "./api.gen"
+import type { Project, Role, User, View } from "./api.gen"
 import { keyLabel, matches, type Command } from "./commands"
 import { FileTree } from "./FileTree"
 import { Members, roleLabel } from "./Members"
 import { Palette, ShortcutSheet, type PaletteEntry } from "./Palette"
 import { NameDialog } from "./Projects"
+import { ReviewPanel, type DraftComment } from "./ReviewPanel"
 import { follow, navigate, noteFile } from "./router"
 import { headings } from "./search"
 import { refreshSession, serverUnreachable } from "./session"
@@ -34,11 +49,18 @@ import { OutlinePanel, SearchPanel } from "./SidePanels"
 import { shownTheme, toggleTheme } from "./theme"
 import { Confirm, Icon, Menu, download } from "./ui"
 
-type Side = "files" | "outline" | "search"
+type Side = "files" | "outline" | "search" | "review"
 type Pane = "side" | "source" | "preview"
 type Open = "palette" | "files" | "shortcuts" | "members" | "rename" | "delete" | "leave"
 
-const canWrite = (role: Role | undefined): boolean => role === "owner" || role === "editor"
+const canDirectEdit = (role: Role | undefined): boolean => role === "owner" || role === "editor"
+const canSyncWrite = (role: Role | undefined): boolean => role === "owner" || role === "editor" || role === "commenter"
+
+const VIEW_LABELS: Record<View, string> = {
+  written: "As written",
+  applied: "With suggestions applied",
+  original: "Original",
+}
 
 /** A problem with the file it points into, when that file is in the project. */
 interface Located extends Problem {
@@ -59,7 +81,13 @@ export function Workspace(props: { project: string; user: User; file: string | u
   const [loaded, setLoaded] = createSignal(false)
   const [files, setFiles] = createSignal<ProjectFile[]>([])
   const [textsChanged, setTextsChanged] = createSignal(0)
+  const [threadsChanged, setThreadsChanged] = createSignal(0)
   const [current, setCurrent] = createSignal<string>()
+  const [suggesting, setSuggesting] = createSignal(false)
+  const [reviewView, setReviewView] = createSignal<View>("written")
+  const [activeThread, setActiveThread] = createSignal<string>()
+  const [draftComment, setDraftComment] = createSignal<DraftComment>()
+  const [memberNames, setMemberNames] = createSignal<Record<string, string>>({ [props.user.id]: props.user.name })
   const [problems, setProblems] = createSignal<Problem[]>()
   const [previewError, setPreviewError] = createSignal<string>()
   const [loadingBytes, setLoadingBytes] = createSignal(0)
@@ -101,12 +129,25 @@ export function Workspace(props: { project: string; user: User; file: string | u
     const link = status().link
     return link.kind === "ended" ? link.why : undefined
   }
-  /** The person may type: their role allows it and the project can still take their text. */
-  // A memo: the status changes with every key press, inside the editor's own update, and what follows
-  // from `writable` must run only when the answer changes.
+  /** The person may type (directly or as suggestions): their role allows it and the project can still take their text. */
   const writable = createMemo((): boolean => status().access === "write" && ended() !== "removed" && ended() !== "full")
+  /** The person may directly edit text, manage files, and accept/reject suggestions. */
+  const canManage = createMemo((): boolean => writable() && canDirectEdit(role()))
+  /** True when keystrokes produce tracked changes (`ins`/`del`) instead of direct edits. */
+  const isSuggesting = createMemo((): boolean => writable() && (role() === "commenter" || suggesting()))
   const online = (): boolean => status().link.kind === "live"
   const currentFile = createMemo(() => files().find((f) => f.id === current()))
+  const authorName = (id: string): string => memberNames()[id] ?? (id === props.user.id ? props.user.name : id)
+  const suggestions = createMemo(() => {
+    textsChanged()
+    return allSuggestions(files())
+  })
+  const threads = createMemo(() => {
+    textsChanged()
+    threadsChanged()
+    return listThreads(sync.doc, files())
+  })
+  const openReviewCount = createMemo(() => suggestions().length + threads().filter((t) => !t.resolved).length)
   const say = (text: string, bad = false): void => {
     clearTimeout(noticeTimer)
     setNotice({ text, bad })
@@ -121,8 +162,15 @@ export function Workspace(props: { project: string; user: User; file: string | u
       const answer = await call("project_get", { params: { project: props.project } })
       setProject(answer)
       setMissing(undefined)
-      sync.setAccess(canWrite(answer.role) ? "write" : "read")
+      sync.setAccess(canSyncWrite(answer.role) ? "write" : "read")
       void sync.device?.noteOpened(answer.name, answer.role).catch(() => {})
+      void call("members_list", { params: { project: props.project } })
+        .then((list) => {
+          const map: Record<string, string> = { [props.user.id]: props.user.name }
+          for (const m of list) map[m.user_id] = m.name
+          setMemberNames(map)
+        })
+        .catch(() => {})
     } catch (error) {
       if (error instanceof ApiFailure && error.code === "not_found") setMissing(error.message)
       else if (!project()) {
@@ -130,7 +178,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
         const held = (await DeviceLog.held(props.user.id).catch(() => [])).find((h) => h.project === props.project)
         if (held && !project()) {
           setProject({ id: held.project, name: held.name, role: held.role, created_at: 0, updated_at: 0 })
-          sync.setAccess(canWrite(held.role) ? "write" : "read")
+          sync.setAccess(canSyncWrite(held.role) ? "write" : "read")
         }
       }
     }
@@ -151,6 +199,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
       else editor.focus()
       showProblemMarks()
       showRemoteCursors()
+      showCommentAnchors()
     } else editor?.close()
     publishCursor()
   }
@@ -173,12 +222,13 @@ export function Workspace(props: { project: string; user: User; file: string | u
   const located = createMemo<Located[]>(() => {
     textsChanged()
     return (problems() ?? []).map((p) => {
-      const file = p.path === undefined ? undefined : files().find((f) => f.path === p.path && f.text)
-      if (!file || p.start === undefined) return file ? { ...p, file } : p
+      const normalized = p.path === undefined ? undefined : p.path.replace(/^\/+/, "")
+      const file = normalized === undefined ? undefined : files().find((f) => f.path === normalized && f.text)
+      if (!file || p.start === undefined) return file ? { ...p, ...(normalized !== undefined ? { path: normalized } : {}), file } : p
       const text = index.read(file.id) ?? ""
       let line = 1
       for (let at = text.indexOf("\n"); at >= 0 && at < p.start; at = text.indexOf("\n", at + 1)) line++
-      return { ...p, file, line }
+      return { ...p, ...(normalized !== undefined ? { path: normalized } : {}), file, line }
     })
   })
   const errorCount = (): number => located().filter((p) => p.severity === "error").length
@@ -218,6 +268,70 @@ export function Workspace(props: { project: string; user: User; file: string | u
     if (!id || !presence) return
     editor?.setCursors(presence.cursors(id, index.get(id)?.text?.length ?? 0))
   }
+  function showCommentAnchors(): void {
+    const id = editor?.current
+    if (!id) return
+    const active = untrack(activeThread)
+    editor?.setCommentAnchors(
+      untrack(threads)
+        .filter((t) => t.fileId === id && !t.removed)
+        .map((t) => ({ id: t.id, from: t.start, to: t.end, resolved: t.resolved, active: t.id === active })),
+    )
+  }
+
+  // ---- Review actions --------------------------------------------------
+
+  const startComment = (): void => {
+    if (!writable()) return
+    const file = currentFile()
+    if (!file?.text) return say("Open a text file to add a comment.", true)
+    const raw = file.text.toString()
+    const main = editor?.view?.state.selection.main
+    const anchor = main ? cmToLoroOffset(raw, main.anchor) : selection.anchor
+    const head = main ? cmToLoroOffset(raw, main.head) : selection.head
+    const from = Math.min(anchor, head)
+    const to = Math.max(anchor, head)
+    setDraftComment({
+      fileId: file.id,
+      filePath: file.path,
+      from,
+      to,
+      quote: raw.slice(from, to),
+    })
+    showSide("review")
+  }
+  const submitNewThread = (body: string): void => {
+    const d = draftComment()
+    if (!d) return
+    const file = index.get(d.fileId)
+    if (!file?.text) return
+    const id = createThread(sync.doc, d.fileId, file.text, d.from, d.to, props.user.id, body)
+    setDraftComment(undefined)
+    setActiveThread(id)
+    setThreadsChanged((n) => n + 1)
+  }
+  const onAcceptSuggestion = (span: SuggestionSpan): void => {
+    if (!canManage()) return
+    const file = index.get(span.fileId)
+    if (!file?.text) return
+    acceptSuggestion(sync.doc, file.text, span)
+  }
+  const onRejectSuggestion = (span: SuggestionSpan): void => {
+    if (!canManage()) return
+    const file = index.get(span.fileId)
+    if (!file?.text) return
+    rejectSuggestion(sync.doc, file.text, span)
+  }
+  const onAcceptAll = (): void => {
+    if (!canManage()) return
+    const n = acceptAllSuggestions(sync.doc, files())
+    if (n > 0) say(`Accepted ${n} ${n === 1 ? "suggestion" : "suggestions"}.`)
+  }
+  const onRejectAll = (): void => {
+    if (!canManage()) return
+    const n = rejectAllSuggestions(sync.doc, files())
+    if (n > 0) say(`Rejected ${n} ${n === 1 ? "suggestion" : "suggestions"}.`)
+  }
 
   // ---- The PDF ---------------------------------------------------------
 
@@ -232,7 +346,11 @@ export function Workspace(props: { project: string; user: User; file: string | u
     try {
       if (st.link.kind === "live" && st.changes === "saved") {
         say("Making the PDF…")
-        download(name, await call("export", { params: { project: props.project }, query: { today: localDate() } }), "application/pdf")
+        download(
+          name,
+          await call("export", { params: { project: props.project }, query: { today: localDate(), view: reviewView() } }),
+          "application/pdf",
+        )
       } else {
         if (!preview) throw new Error("The preview is not ready yet.")
         say("Making the PDF in this browser…")
@@ -271,6 +389,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "files", title: "Show the files", group: "Go to", keys: "Mod+Shift+E", run: () => showSide("files", () => treeActions?.focus()) },
     { id: "outline", title: "Show the outline", group: "Go to", keys: "Mod+Shift+O", run: () => showSide("outline", () => document.querySelector<HTMLElement>(".outline button")?.focus()) },
     { id: "search", title: "Search in the project", group: "Go to", keys: "Mod+Shift+F", run: () => showSide("search", () => searchActions?.focus(editorSelection())) },
+    { id: "review", title: "Show review (suggestions and comments)", group: "Go to", keys: "Mod+Shift+R", run: () => showSide("review") },
     { id: "editor", title: "Go to the editor", group: "Go to", keys: "Alt+Shift+E", run: focusEditor },
     { id: "next-problem", title: "Go to the next problem", group: "Go to", keys: "F8", run: () => stepProblem(1) },
     { id: "previous-problem", title: "Go to the previous problem", group: "Go to", keys: "Shift+F8", run: () => stepProblem(-1) },
@@ -280,14 +399,28 @@ export function Workspace(props: { project: string; user: User; file: string | u
     { id: "toggle-side", title: "Show or hide the side panel", group: "View", keys: "Mod+B", run: () => setSide(side() ? undefined : "files") },
     { id: "toggle-preview", title: "Show or hide the preview", group: "View", keys: "Alt+Shift+P", run: () => (setShowPreview(!showPreview()), setPane(showPreview() ? "preview" : "source")) },
     { id: "toggle-problems", title: "Show or hide the problem list", group: "View", run: () => setShowProblems(!showProblems()) },
+    { id: "view-written", title: "Preview view: As written", group: "View", run: () => setReviewView("written") },
+    { id: "view-applied", title: "Preview view: With suggestions applied", group: "View", run: () => setReviewView("applied") },
+    { id: "view-original", title: "Preview view: Original", group: "View", run: () => setReviewView("original") },
     { id: "theme", title: "Switch between the light and the dark theme", group: "View", run: toggleTheme },
 
     { id: "find", title: "Find and replace in the file", group: "Edit", run: () => (setPane("source"), editor?.run("find")) },
     { id: "next-occurrence", title: "Add the next occurrence to the selection", group: "Edit", run: () => (setPane("source"), editor?.run("next-occurrence")) },
     { id: "undo", title: "Undo", group: "Edit", available: writable, run: () => editor?.run("undo") },
     { id: "redo", title: "Redo", group: "Edit", available: writable, run: () => editor?.run("redo") },
-    { id: "new-file", title: "New file", group: "Edit", keys: "Alt+N", available: writable, run: () => showSide("files", () => treeActions?.newFile()) },
-    { id: "upload", title: "Upload files", group: "Edit", available: () => writable() && online(), run: () => showSide("files", () => treeActions?.upload()) },
+    { id: "add-comment", title: "Add a comment", group: "Edit", keys: "Mod+Alt+M", available: writable, run: startComment },
+    {
+      id: "toggle-suggesting",
+      title: "Switch between editing and suggesting mode",
+      group: "Edit",
+      keys: "Mod+Shift+M",
+      available: canManage,
+      run: () => setSuggesting(!suggesting()),
+    },
+    { id: "accept-all", title: "Accept all suggestions", group: "Edit", available: () => canManage() && suggestions().length > 0, run: onAcceptAll },
+    { id: "reject-all", title: "Reject all suggestions", group: "Edit", available: () => canManage() && suggestions().length > 0, run: onRejectAll },
+    { id: "new-file", title: "New file", group: "Edit", keys: "Alt+N", available: canManage, run: () => showSide("files", () => treeActions?.newFile()) },
+    { id: "upload", title: "Upload files", group: "Edit", available: () => canManage() && online(), run: () => showSide("files", () => treeActions?.upload()) },
 
     { id: "pdf", title: "Download the PDF", group: "Project", keys: "Mod+Shift+D", run: () => void downloadPdf() },
     { id: "members", title: "Members and roles", group: "Project", available: () => !serverUnreachable(), run: () => setOpen("members") },
@@ -403,8 +536,10 @@ export function Workspace(props: { project: string; user: User; file: string | u
           selection = { anchor, head }
           publishCursor()
         },
+        authorName,
       })
       editor.setReadOnly(!writable())
+      editor.setSuggesting(isSuggesting() ? props.user.id : undefined)
       preview = new Preview(
         previewElement,
         index,
@@ -412,6 +547,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
         { problems: setProblems, failed: setPreviewError, loading: setLoadingBytes, pages: setPageCount },
         opened,
       )
+      preview.setView(reviewView())
       presence = new Presence(sync.doc, sync, props.user)
       const offPresence = presence.subscribe(() => {
         setPeople(presence!.people())
@@ -423,7 +559,8 @@ export function Workspace(props: { project: string; user: User; file: string | u
           settleCurrent()
         }
         if (change.texts.length > 0) setTextsChanged((n) => n + 1)
-        preview?.changed()
+        if (change.threads) setThreadsChanged((n) => n + 1)
+        if (change.tree || change.texts.length > 0) preview?.changed()
       })
       cleanups.push(offPresence, offIndex)
       setFiles(index.list())
@@ -440,7 +577,16 @@ export function Workspace(props: { project: string; user: User; file: string | u
     const readOnly = !writable()
     editor?.setReadOnly(readOnly)
   })
+  createEffect(() => {
+    const author = isSuggesting() ? props.user.id : undefined
+    editor?.setSuggesting(author)
+  })
+  createEffect(() => {
+    const view = reviewView()
+    preview?.setView(view)
+  })
   createEffect(on(located, showProblemMarks))
+  createEffect(on([threads, activeThread], showCommentAnchors))
   createEffect(() => (document.title = project() ? `${project()!.name} · Nisaba` : "Nisaba"))
   onCleanup(() => (document.title = "Nisaba"))
 
@@ -453,21 +599,29 @@ export function Workspace(props: { project: string; user: User; file: string | u
       download: { label: "Download my copy of this file", run: downloadCopy },
     })[action]
 
-  const railButton = (which: Side, label: string, icon: "files" | "outline" | "search", keys: string): JSX.Element => (
-    <button
-      type="button"
-      class="rail-button"
-      aria-pressed={side() === which && (!narrow() || pane() === "side")}
-      aria-label={label}
-      title={`${label} (${keyLabel(keys)})`}
-      onClick={() => {
-        if (side() === which && pane() === "side" && !narrow()) setSide(undefined)
-        else showSide(which)
-      }}
-    >
-      <Icon name={icon} />
-    </button>
-  )
+  const railButton = (which: Side, label: string, icon: "files" | "outline" | "search" | "review", keys: string, badge?: () => number): JSX.Element => {
+    const count = (): number => badge?.() ?? 0
+    return (
+      <button
+        type="button"
+        class="rail-button"
+        aria-pressed={side() === which && (!narrow() || pane() === "side")}
+        aria-label={count() > 0 ? `${label} ${count() > 99 ? "99+" : count()}` : label}
+        title={`${label} (${keyLabel(keys)})`}
+        onClick={() => {
+          if (side() === which && pane() === "side" && !narrow()) setSide(undefined)
+          else showSide(which)
+        }}
+      >
+        <Icon name={icon} />
+        <Show when={count() > 0}>
+          <span class="rail-badge" aria-hidden="true">
+            {count() > 99 ? "99+" : count()}
+          </span>
+        </Show>
+      </button>
+    )
+  }
 
   return (
     <div class="shell" data-pane={pane()} classList={{ "no-side": !side(), "no-preview": !showPreview() }}>
@@ -518,6 +672,34 @@ export function Workspace(props: { project: string; user: User; file: string | u
             </For>
           </ul>
         </Show>
+        <Show when={writable()}>
+          <button
+            type="button"
+            class="quiet mode-switch"
+            aria-pressed={isSuggesting()}
+            disabled={!canManage()}
+            title={
+              canManage()
+                ? `Switch between Editing and Suggesting (${keyLabel("Mod+Shift+M")})`
+                : "Commenters always suggest changes"
+            }
+            onClick={() => setSuggesting(!suggesting())}
+          >
+            <Icon name="pencil" />
+            <span>{isSuggesting() ? "Suggesting" : "Editing"}</span>
+          </button>
+        </Show>
+        <select
+          class="view-select"
+          aria-label="Preview view"
+          title="Preview and export view"
+          value={reviewView()}
+          onChange={(e) => setReviewView(e.currentTarget.value as View)}
+        >
+          <option value="written">{VIEW_LABELS.written}</option>
+          <option value="applied">{VIEW_LABELS.applied}</option>
+          <option value="original">{VIEW_LABELS.original}</option>
+        </select>
         <button type="button" class="quiet share" disabled={serverUnreachable()} onClick={() => setOpen("members")}>
           <Icon name="people" /> <span class="wide-only">Share</span>
         </button>
@@ -548,6 +730,7 @@ export function Workspace(props: { project: string; user: User; file: string | u
         {railButton("files", "Files", "files", "Mod+Shift+E")}
         {railButton("outline", "Outline", "outline", "Mod+Shift+O")}
         {railButton("search", "Search in project", "search", "Mod+Shift+F")}
+        {railButton("review", "Review", "review", "Mod+Shift+R", openReviewCount)}
         <button type="button" class="rail-button narrow-only" aria-pressed={pane() === "source"} aria-label="Source" title="Source" onClick={() => setPane("source")}>
           <Icon name="source" />
         </button>
@@ -568,13 +751,37 @@ export function Workspace(props: { project: string; user: User; file: string | u
         <Show when={loaded()}>
           <Switch>
             <Match when={side() === "files"}>
-              <FileTree doc={sync.doc} project={props.project} files={files()} current={current()} canWrite={writable()} online={online()} open={(id) => openFile(id)} actions={(a) => (treeActions = a)} />
+              <FileTree doc={sync.doc} project={props.project} files={files()} current={current()} canWrite={canManage()} online={online()} open={(id) => openFile(id)} actions={(a) => (treeActions = a)} />
             </Match>
             <Match when={side() === "outline"}>
               <OutlinePanel text={() => (textsChanged(), currentFile()?.text ? index.read(currentFile()!.id) : undefined)} path={() => currentFile()?.path} go={(h) => current() && openFile(current()!, { from: h.from, to: h.from })} />
             </Match>
             <Match when={side() === "search"}>
-              <SearchPanel doc={sync.doc} index={index} textsChanged={textsChanged} canWrite={writable()} open={openFile} actions={(a) => (searchActions = a)} />
+              <SearchPanel doc={sync.doc} index={index} textsChanged={textsChanged} canWrite={canManage()} open={openFile} actions={(a) => (searchActions = a)} />
+            </Match>
+            <Match when={side() === "review"}>
+              <ReviewPanel
+                suggestions={suggestions}
+                threads={threads}
+                me={props.user.id}
+                canAccept={canManage()}
+                canComment={writable()}
+                activeThread={activeThread}
+                draft={draftComment}
+                authorName={authorName}
+                open={openFile}
+                onSelectThread={setActiveThread}
+                onStartComment={startComment}
+                onCancelDraft={() => setDraftComment(undefined)}
+                onCreateThread={submitNewThread}
+                onReply={(tid, body) => (replyThread(sync.doc, tid, props.user.id, body), setThreadsChanged((n) => n + 1))}
+                onEditMessage={(tid, mid, body) => (editMessage(sync.doc, tid, mid, body), setThreadsChanged((n) => n + 1))}
+                onSetResolved={(tid, resolved) => (setThreadResolved(sync.doc, tid, resolved), setThreadsChanged((n) => n + 1))}
+                onAccept={onAcceptSuggestion}
+                onReject={onRejectSuggestion}
+                onAcceptAll={onAcceptAll}
+                onRejectAll={onRejectAll}
+              />
             </Match>
           </Switch>
         </Show>

@@ -29,6 +29,7 @@ import {
 } from "@codemirror/view"
 import type { LoroDoc, LoroText } from "loro-crdt"
 import { metrics } from "../app/metrics"
+import { listSuggestions, type SuggestionSpan } from "../sync/review"
 import { bind, cmToLoroOffset, loroToCmOffset, stripCrlf, type Binding } from "./binding"
 import { remoteCursors, showCursors, type RemoteCursor } from "./presence"
 import { isTypst, typst } from "./typst"
@@ -41,14 +42,27 @@ export interface Mark {
   message: string
 }
 
+/** A comment anchor range in the open file (Loro UTF-16 offsets). */
+export interface CommentAnchor {
+  id: string
+  from: number
+  to: number
+  resolved: boolean
+  active: boolean
+}
+
 export interface EditorEvents {
   /** The selection moved: the head's line and column from 1, and how many characters are selected. */
   cursor(line: number, column: number, selected: number, anchor: number, head: number): void
+  /** Resolves an account ID to a display name for suggestion hover tooltips. */
+  authorName?: (id: string) => string
 }
 
 export type EditorCommand = "find" | "next-occurrence" | "goto-line" | "undo" | "redo"
 
 const setMarks = StateEffect.define<Mark[]>()
+const setSuggestions = StateEffect.define<SuggestionSpan[]>()
+const setCommentAnchors = StateEffect.define<CommentAnchor[]>()
 
 const marks = StateField.define<{ list: Mark[]; set: DecorationSet }>({
   create: () => ({ list: [], set: Decoration.none }),
@@ -78,6 +92,85 @@ const marks = StateField.define<{ list: Mark[]; set: DecorationSet }>({
   },
   provide: (f) => EditorView.decorations.from(f, (v) => v.set),
 })
+
+const suggestionsField = StateField.define<{ list: SuggestionSpan[]; set: DecorationSet }>({
+  create: () => ({ list: [], set: Decoration.none }),
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (!effect.is(setSuggestions)) continue
+      const length = tr.state.doc.length
+      const list = effect.value
+        .map((s) => ({
+          ...s,
+          from: Math.min(Math.max(0, s.from), length),
+          to: Math.min(Math.max(0, s.to), length),
+        }))
+        .filter((s) => s.to > s.from)
+      const ranges = list.map((s) =>
+        Decoration.mark({
+          class: s.kind === "ins" ? "cm-sug-ins" : "cm-sug-del",
+          attributes: { "data-suggestion-id": s.id, "data-suggestion-kind": s.kind },
+        }).range(s.from, s.to),
+      )
+      return { list, set: Decoration.set(ranges, true) }
+    }
+    if (!tr.docChanged) return value
+    return {
+      list: value.list.map((s) => ({ ...s, from: tr.changes.mapPos(s.from, 1), to: tr.changes.mapPos(s.to, -1) })),
+      set: value.set.map(tr.changes),
+    }
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.set),
+})
+
+const commentsField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (!effect.is(setCommentAnchors)) continue
+      const length = tr.state.doc.length
+      const ranges = effect.value
+        .filter((c) => !c.resolved)
+        .map((c) => {
+          const from = Math.min(Math.max(0, c.from), length)
+          const to = Math.min(Math.max(from, c.to), length)
+          return { ...c, from, to }
+        })
+        .filter((c) => c.to > c.from)
+        .map((c) =>
+          Decoration.mark({
+            class: c.active ? "cm-comment-anchor cm-comment-active" : "cm-comment-anchor",
+            attributes: { "data-thread-id": c.id },
+          }).range(c.from, c.to),
+        )
+      return Decoration.set(ranges, true)
+    }
+    return tr.docChanged ? value.map(tr.changes) : value
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
+
+function makeSuggestionTooltip(resolveAuthor: (id: string) => string) {
+  return hoverTooltip((view, pos) => {
+    const found = view.state.field(suggestionsField).list.filter((s) => s.from <= pos && pos <= s.to)
+    if (found.length === 0) return null
+    return {
+      pos: Math.min(...found.map((s) => s.from)),
+      end: Math.max(...found.map((s) => s.to)),
+      create() {
+        const dom = document.createElement("div")
+        dom.className = "cm-problem-tip"
+        for (const s of found) {
+          const line = document.createElement("p")
+          const verb = s.kind === "ins" ? "Suggested insertion" : "Suggested deletion"
+          line.textContent = `${verb} by ${resolveAuthor(s.author)}`
+          dom.append(line)
+        }
+        return { dom }
+      },
+    }
+  })
+}
 
 const problemTooltip = hoverTooltip((view, pos) => {
   const found = view.state.field(marks).list.filter((m) => m.from <= pos && pos <= m.to)
@@ -127,10 +220,13 @@ export class Editor {
   view: EditorView | undefined
   private binding: Binding | undefined
   private file: string | undefined
+  private filePath: string | undefined
   private text: LoroText | undefined
   private readOnly = false
+  private suggestingAuthor: string | undefined
   private problems: Mark[] = []
   private cursors: RemoteCursor[] = []
+  private commentAnchors: CommentAnchor[] = []
   private readonly writable = new Compartment()
   /** Where the person was in each file: the selection and the scroll position. */
   private readonly places = new Map<string, { anchor: number; head: number; top: number }>()
@@ -159,8 +255,12 @@ export class Editor {
     const selection = select
       ? EditorSelection.single(clamp(loroToCmOffset(raw, select.from)), clamp(loroToCmOffset(raw, select.to)))
       : EditorSelection.single(clamp(place?.anchor ?? 0), clamp(place?.head ?? 0))
-    this.binding = bind(this.doc, file.text)
+    this.binding = bind(this.doc, file.text, {
+      suggesting: () => this.suggestingAuthor,
+      onChange: () => this.refreshSuggestions(),
+    })
     this.file = file.id
+    this.filePath = file.path
     this.text = file.text
     this.problems = []
     const view = new EditorView({
@@ -187,7 +287,10 @@ export class Editor {
           EditorView.lineWrapping,
           isTypst(file.path) ? typst : [],
           marks,
+          suggestionsField,
+          commentsField,
           problemTooltip,
+          makeSuggestionTooltip((id) => this.events.authorName?.(id) ?? id),
           remoteCursors,
           look,
           placeholder("This file is empty. Start typing."),
@@ -208,6 +311,8 @@ export class Editor {
     if (select) view.dispatch({ effects: EditorView.scrollIntoView(selection.main, { y: "center" }) })
     else if (place) requestAnimationFrame(() => this.view === view && (view.scrollDOM.scrollTop = place.top))
     if (this.cursors.length > 0) this.setCursors(this.cursors)
+    this.refreshSuggestions()
+    if (this.commentAnchors.length > 0) this.setCommentAnchors(this.commentAnchors)
     if (hadFocus || select) this.focus()
     this.report(view.state)
   }
@@ -229,6 +334,35 @@ export class Editor {
   setReadOnly(readOnly: boolean): void {
     this.readOnly = readOnly
     this.view?.dispatch({ effects: this.writable.reconfigure(EditorState.readOnly.of(readOnly)) })
+  }
+
+  /** Enables or disables suggesting mode; pass the authenticated account ID when suggesting. */
+  setSuggesting(author: string | undefined): void {
+    this.suggestingAuthor = author
+  }
+
+  /** Refreshes inline `ins`/`del` decorations from the open file's Loro text. */
+  refreshSuggestions(): void {
+    if (!this.view || !this.text || !this.file || !this.filePath) return
+    const raw = this.text.toString()
+    const spans = listSuggestions(this.text, this.file, this.filePath).map((s) => ({
+      ...s,
+      from: loroToCmOffset(raw, s.from),
+      to: loroToCmOffset(raw, s.to),
+    }))
+    this.view.dispatch({ effects: setSuggestions.of(spans) })
+  }
+
+  /** Highlights comment thread anchors in the open file. */
+  setCommentAnchors(anchors: CommentAnchor[]): void {
+    this.commentAnchors = anchors
+    if (!this.view) return
+    const raw = this.text?.toString()
+    const mapped =
+      raw !== undefined
+        ? anchors.map((c) => ({ ...c, from: loroToCmOffset(raw, c.from), to: loroToCmOffset(raw, c.to) }))
+        : anchors
+    this.view.dispatch({ effects: setCommentAnchors.of(mapped) })
   }
 
   /** Underlines the problems of the open file. */
@@ -293,6 +427,7 @@ export class Editor {
     this.view?.destroy()
     this.view = undefined
     this.file = undefined
+    this.filePath = undefined
     this.text = undefined
     this.binding = undefined
   }

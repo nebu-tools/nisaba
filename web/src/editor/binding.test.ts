@@ -1,7 +1,15 @@
 import { EditorState } from "@codemirror/state"
 import { LoroDoc, LoroText } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
-import { applyChangesToLoro, cmToLoroOffset, loroToCmOffset, minimalDiff, stripCrlf } from "./binding"
+import {
+  applyChangesToLoro,
+  applySuggestedChangesToLoro,
+  cmToLoroOffset,
+  loroToCmOffset,
+  minimalDiff,
+  stripCrlf,
+} from "./binding"
+import { configureTextStyles, listSuggestions, textInView } from "../sync/review"
 
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
 
@@ -110,5 +118,69 @@ describe("CRLF offset mapping and editor binding", () => {
     const cursor = text.getCursor(loroPos)!
     expect(raw.slice(doc.getCursorPos(cursor)!.offset)).toBe("line3")
     expect(loroToCmOffset(raw, doc.getCursorPos(cursor)!.offset)).toBe(cmPos)
+  })
+})
+
+describe("suggesting mode edits", () => {
+  it("wraps inserts in ins, extends adjacent own ins, marks plain deletes as del, deletes own ins, and splits replacements", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "The crab hunts.")
+    doc.commit()
+
+    // 1. Insert "big " before "crab"
+    let state = EditorState.create({ doc: text.toString() })
+    let tr = state.update({ changes: { from: 4, insert: "big " } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 100)
+    doc.commit()
+    expect(text.toString()).toBe("The big crab hunts.")
+    let spans = listSuggestions(text, "f1", "main.typ")
+    expect(spans).toHaveLength(1)
+    expect(spans[0]).toMatchObject({ kind: "ins", author: "u1", text: "big " })
+
+    // 2. Extend adjacent own ins by typing "red " right after "big "
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, insert: "red " } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 200)
+    doc.commit()
+    spans = listSuggestions(text, "f1", "main.typ")
+    expect(spans).toHaveLength(1)
+    expect(spans[0]).toMatchObject({ kind: "ins", author: "u1", text: "big red " })
+
+    // 3. Delete inside own ins ("red ") -> actually removes text
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, to: 12 } })
+    const cursorAfterOwnDel = applySuggestedChangesToLoro(text, tr.changes, "u1", 300)
+    doc.commit()
+    expect(cursorAfterOwnDel).toBeUndefined()
+    expect(text.toString()).toBe("The big crab hunts.")
+
+    // 4. Replace plain "crab" with "whelk" -> marks "crab" del and inserts "whelk" ins after it
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, to: 12, insert: "whelk" } })
+    const cursorAfterReplace = applySuggestedChangesToLoro(text, tr.changes, "u1", 400)
+    doc.commit()
+    expect(text.toString()).toBe("The big crabwhelk hunts.")
+    expect(cursorAfterReplace).toBe(17)
+    expect(textInView(text, "applied")).toBe("The big whelk hunts.")
+    expect(textInView(text, "original")).toBe("The crab hunts.")
+  })
+
+  it("handles CRLF documents cleanly in suggesting mode", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "one\r\ntwo\r\nthree")
+    doc.commit()
+
+    const cm = stripCrlf(text.toString())
+    const state = EditorState.create({ doc: cm, extensions: [EditorState.lineSeparator.of("\n")] })
+    const tr = state.update({ changes: { from: 4, to: 7, insert: "TWO" } })
+    applySuggestedChangesToLoro(text, tr.changes, "u1", 100)
+    doc.commit()
+    expect(text.toString()).toBe("one\r\ntwoTWO\r\nthree")
+    expect(textInView(text, "applied")).toBe("one\r\nTWO\r\nthree")
+    expect(textInView(text, "original")).toBe("one\r\ntwo\r\nthree")
   })
 })

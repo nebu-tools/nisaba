@@ -189,11 +189,15 @@ test.describe("the editor", () => {
     await page.keyboard.press("ControlOrMeta+Shift+F")
     await expect(page.getByLabel("Search in every file")).toBeFocused()
     await expect(page.getByLabel("Replace with")).toHaveCount(0)
-    // A commenter cannot change the document yet either.
+    // A commenter is locked to Suggesting mode and cannot manage files or replace-all.
     await world.api(ada, "PATCH", `/api/projects/${project.id}/members/${cy.id}`, { role: "commenter" })
     await page.reload()
-    await expect(saveState(page)).toHaveText("Read-only")
+    await expect(saveState(page)).toHaveText("Saved")
     await expect(page.locator(".statusbar")).toContainText("Commenter")
+    await expect(page.locator(".mode-switch")).toContainText("Suggesting")
+    await expect(page.locator(".mode-switch")).toBeDisabled()
+    await expect(page.getByRole("button", { name: "New file" })).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Upload files" })).toHaveCount(0)
   })
 
   test("the PDF downloads from the server when everything is saved", async ({ world }) => {
@@ -338,7 +342,7 @@ test.describe("the editor", () => {
     // Go to file lists files only.
     await page.keyboard.press("ControlOrMeta+p")
     await expect(page.getByRole("combobox", { name: "File name" })).toBeFocused()
-    await expect(page.getByRole("option")).toHaveCount(3)
+    await expect(page.getByRole("dialog").getByRole("option")).toHaveCount(3)
     await page.keyboard.press("Escape")
 
     await page.keyboard.press("F1")

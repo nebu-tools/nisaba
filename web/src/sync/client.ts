@@ -20,6 +20,7 @@
 import { LoroDoc, VersionVector } from "loro-crdt"
 import { DeviceLog } from "./device-log"
 import { Assembler, Close, PROTOCOL, split, type Frame } from "./frames"
+import { configureTextStyles } from "./review"
 
 export type Link =
   /** The first connection of this visit has not been welcomed yet. */
@@ -152,6 +153,7 @@ export class SyncClient {
     private readonly host: ClientHost,
     access: "write" | "read" = "write",
   ) {
+    configureTextStyles(this.doc)
     this.access = access
     this.loaded = new Promise((resolve) => (this.ready = resolve))
   }

@@ -11,7 +11,8 @@
  * others. The preview, the search and the outline all read through it.
  */
 import { LoroMap, LoroText, type ContainerID, type LoroDoc, type LoroEventBatch } from "loro-crdt"
-import { LIMITS } from "../app/api.gen"
+import { LIMITS, type View } from "../app/api.gen"
+import { projectTextInView, type ProjectedText } from "./review"
 
 export interface ProjectFile {
   id: string
@@ -153,12 +154,12 @@ export function buildTree(files: ProjectFile[]): TreeNode[] {
  */
 export class FileIndex {
   private files: ProjectFile[] | undefined
-  private readonly texts = new Map<string, { rev: number; string: string | undefined }>()
+  private readonly texts = new Map<string, { rev: number; string: string | undefined; views: Partial<Record<View, ProjectedText>> }>()
   private readonly byContainer = new Map<ContainerID, string>()
   private readonly unsubscribe: () => void
-  private readonly listeners = new Set<(change: { tree: boolean; texts: string[] }) => void>()
+  private readonly listeners = new Set<(change: { tree: boolean; texts: string[]; threads?: boolean }) => void>()
   /** Changes not yet told to the listeners. */
-  private pending: { tree: boolean; texts: Set<string> } | undefined
+  private pending: { tree: boolean; texts: Set<string>; threads: boolean } | undefined
 
   constructor(private readonly doc: LoroDoc) {
     this.unsubscribe = doc.subscribe((batch) => this.follow(batch))
@@ -170,46 +171,52 @@ export class FileIndex {
   }
 
   /**
-   * Calls `listener` after changes: whether the tree changed, and the ids of
-   * the texts that did. Loro reports a change inside the call that made it,
-   * which for typing is the editor's own update. The listeners run one
-   * microtask later, when that update has ended, and get the changes of all
-   * calls in between as one.
+   * Calls `listener` after changes: whether the tree changed, the ids of
+   * the texts that did, and whether comment threads changed.
    */
-  subscribe(listener: (change: { tree: boolean; texts: string[] }) => void): () => void {
+  subscribe(listener: (change: { tree: boolean; texts: string[]; threads?: boolean }) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
 
   private follow(batch: LoroEventBatch): void {
     let tree = false
+    let threads = false
     const texts: string[] = []
     for (const event of batch.events) {
       const id = event.diff.type === "text" ? this.byContainer.get(event.target) : undefined
-      if (id === undefined) {
-        tree = true
+      if (id !== undefined) {
+        const held = this.texts.get(id)
+        if (held) {
+          held.rev++
+          held.string = undefined
+          held.views = {}
+        }
+        texts.push(id)
         continue
       }
-      const held = this.texts.get(id)
-      if (held) {
-        held.rev++
-        held.string = undefined
+      if (event.path[0] === "threads" || event.target === "cid:root-threads:Map") {
+        threads = true
+        continue
       }
-      texts.push(id)
+      tree = true
     }
     if (tree) {
       this.files = undefined
       this.list()
     }
     if (!this.pending) {
-      this.pending = { tree: false, texts: new Set() }
+      this.pending = { tree: false, texts: new Set(), threads: false }
       queueMicrotask(() => {
         const change = this.pending!
         this.pending = undefined
-        for (const listener of this.listeners) listener({ tree: change.tree, texts: [...change.texts] })
+        for (const listener of this.listeners) {
+          listener({ tree: change.tree, texts: [...change.texts], ...(change.threads ? { threads: true } : {}) })
+        }
       })
     }
     this.pending.tree ||= tree
+    this.pending.threads ||= threads
     for (const id of texts) this.pending.texts.add(id)
   }
 
@@ -222,7 +229,7 @@ export class FileIndex {
       if (!file.text) continue
       present.add(file.id)
       this.byContainer.set(file.text.id, file.id)
-      if (!this.texts.has(file.id)) this.texts.set(file.id, { rev: 0, string: undefined })
+      if (!this.texts.has(file.id)) this.texts.set(file.id, { rev: 0, string: undefined, views: {} })
     }
     for (const id of this.texts.keys()) if (!present.has(id)) this.texts.delete(id)
     return this.files
@@ -244,6 +251,19 @@ export class FileIndex {
     if (!file?.text || !held) return undefined
     held.string ??= file.text.toString()
     return held.string
+  }
+
+  /** The text of file `id` projected into `view`, cached until the text changes. */
+  project(id: string, view: View): ProjectedText | undefined {
+    const file = this.get(id)
+    const held = this.texts.get(id)
+    if (!file?.text || !held) return undefined
+    let proj = held.views[view]
+    if (!proj) {
+      proj = projectTextInView(file.text, view)
+      held.views[view] = proj
+    }
+    return proj
   }
 
   rev(id: string): number {
