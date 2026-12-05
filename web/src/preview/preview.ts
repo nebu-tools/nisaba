@@ -127,15 +127,23 @@ export class Preview {
   }
 
   /**
-   * The PDF of the last version that compiled, made by the compiler in this
-   * browser. It holds every change on this device, also unsent ones.
+   * The PDF of the newest source revision, made by the compiler in this
+   * browser. Waits for any queued or in-flight compile to finish and rejects
+   * if that revision has errors rather than exporting a stale layout.
    */
-  pdf(): Promise<Uint8Array<ArrayBuffer>> {
-    const request = ++this.requests
-    return new Promise((resolve, reject) => {
-      this.waiting.set(request, { resolve, reject })
-      this.post({ type: "pdf", request })
-    })
+  async pdf(): Promise<Uint8Array<ArrayBuffer>> {
+    for (;;) {
+      const compileId = await this.feed.ensureCompiled()
+      if (this.compileFailed) {
+        throw new Error("The document has errors, so there is no PDF. The problems are listed under the preview.")
+      }
+      const request = ++this.requests
+      const bytes = await new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
+        this.waiting.set(request, { resolve, reject })
+        this.post({ type: "pdf", request, compileId })
+      })
+      if (this.feed.compileId === compileId && this.feed.state.kind === "idle") return bytes
+    }
   }
 
   /** Scrolls a page into view. */

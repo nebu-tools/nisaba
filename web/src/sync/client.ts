@@ -79,6 +79,8 @@ export interface ClientHost {
   now(): number
   /** Runs `f` when the main thread has time; compaction waits for that. */
   idle(f: () => void): void
+  /** Verifies that the active browser session still matches this client's account before opening a socket. */
+  verifyAccount?(): Promise<"match" | "mismatch" | "unreachable">
 }
 
 export function browserHost(user: string, project: string): ClientHost {
@@ -89,6 +91,16 @@ export function browserHost(user: string, project: string): ClientHost {
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     now: () => Date.now(),
     idle: (f) => (typeof requestIdleCallback === "function" ? requestIdleCallback(f, { timeout: 2_000 }) : setTimeout(f, 200)),
+    verifyAccount: async () => {
+      try {
+        const res = await fetch("/api/session", { cache: "no-store" })
+        if (!res.ok) return "unreachable"
+        const data = (await res.json()) as { user?: { id?: string } | null }
+        return data.user?.id === user ? "match" : "mismatch"
+      } catch {
+        return "unreachable"
+      }
+    },
   }
 }
 
@@ -123,6 +135,7 @@ export class SyncClient {
   private heartbeat: unknown
   private retryTimer: unknown
   private lastHeard = 0
+  private connectSeq = 0
   private stopped = false
   private readonly listeners = new Set<(status: SyncStatus) => void>()
   private readonly presenceListeners = new Set<(state: Uint8Array) => void>()
@@ -302,7 +315,12 @@ export class SyncClient {
       // Entries appended from here on count toward the next round.
       this.appended = 0
       const foreign = blobs.filter((_, i) => !own[i] && !this.read.has(keys[i]!))
-      if (foreign.length > 0) this.doc.importBatch(foreign)
+      if (foreign.length > 0) {
+        this.doc.importBatch(foreign)
+        if (this.pending() !== false) this.pendingSince ??= this.host.now()
+        this.flush()
+        this.emit()
+      }
       await device.compact(keys, this.doc.export({ mode: "snapshot" }))
       this.read.clear()
     } catch (error) {
@@ -322,6 +340,30 @@ export class SyncClient {
   }
 
   private connect(): void {
+    if (this.stopped) return
+    const seq = ++this.connectSeq
+    if (this.host.verifyAccount) {
+      void this.verifyAndConnect(seq)
+      return
+    }
+    this.openSocket()
+  }
+
+  private async verifyAndConnect(seq: number): Promise<void> {
+    const result = await this.host.verifyAccount!().catch(() => "unreachable" as const)
+    if (this.stopped || seq !== this.connectSeq) return
+    if (result === "mismatch") {
+      this.end("signed-out", "another account is signed in")
+      return
+    }
+    if (result === "unreachable") {
+      this.scheduleReconnect(Close.lost)
+      return
+    }
+    this.openSocket()
+  }
+
+  private openSocket(): void {
     if (this.stopped) return
     const ws = this.host.socket()
     const parts = new Assembler()
@@ -385,6 +427,10 @@ export class SyncClient {
         this.retry = 0
         break
     }
+    this.scheduleReconnect(code)
+  }
+
+  private scheduleReconnect(code: number): void {
     // A try that fails while the server restarts, or is busy, does not change why the client is away.
     const now = code === Close.restarting ? "restarting" : BUSY.includes(code) ? "busy" : "network"
     const cause = now === "network" && this.link.kind === "reconnecting" ? this.link.cause : now

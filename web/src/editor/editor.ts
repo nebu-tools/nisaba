@@ -29,7 +29,7 @@ import {
 } from "@codemirror/view"
 import type { LoroDoc, LoroText } from "loro-crdt"
 import { metrics } from "../app/metrics"
-import { bind, type Binding } from "./binding"
+import { bind, cmToLoroOffset, loroToCmOffset, stripCrlf, type Binding } from "./binding"
 import { remoteCursors, showCursors, type RemoteCursor } from "./presence"
 import { isTypst, typst } from "./typst"
 
@@ -127,6 +127,7 @@ export class Editor {
   view: EditorView | undefined
   private binding: Binding | undefined
   private file: string | undefined
+  private text: LoroText | undefined
   private readOnly = false
   private problems: Mark[] = []
   private cursors: RemoteCursor[] = []
@@ -151,14 +152,16 @@ export class Editor {
     const hadFocus = this.view?.hasFocus ?? false
     this.remember()
     this.view?.destroy()
-    const content = file.text.toString()
+    const raw = file.text.toString()
+    const content = stripCrlf(raw)
     const place = this.places.get(file.id)
     const clamp = (n: number): number => Math.min(Math.max(0, n), content.length)
     const selection = select
-      ? EditorSelection.single(clamp(select.from), clamp(select.to))
+      ? EditorSelection.single(clamp(loroToCmOffset(raw, select.from)), clamp(loroToCmOffset(raw, select.to)))
       : EditorSelection.single(clamp(place?.anchor ?? 0), clamp(place?.head ?? 0))
     this.binding = bind(this.doc, file.text)
     this.file = file.id
+    this.text = file.text
     this.problems = []
     const view = new EditorView({
       parent: this.parent,
@@ -166,6 +169,7 @@ export class Editor {
         doc: content,
         selection,
         extensions: [
+          EditorState.lineSeparator.of("\n"),
           this.binding.extension,
           lineNumbers(),
           highlightActiveLine(),
@@ -203,7 +207,7 @@ export class Editor {
     metrics.insert = (text) => view.dispatch(view.state.replaceSelection(text))
     if (select) view.dispatch({ effects: EditorView.scrollIntoView(selection.main, { y: "center" }) })
     else if (place) requestAnimationFrame(() => this.view === view && (view.scrollDOM.scrollTop = place.top))
-    if (this.cursors.length > 0) showCursors(view, this.cursors)
+    if (this.cursors.length > 0) this.setCursors(this.cursors)
     if (hadFocus || select) this.focus()
     this.report(view.state)
   }
@@ -211,7 +215,10 @@ export class Editor {
   private report(state: EditorState): void {
     const main = state.selection.main
     const line = state.doc.lineAt(main.head)
-    this.events.cursor(line.number, main.head - line.from + 1, Math.abs(main.head - main.anchor), main.anchor, main.head)
+    const raw = this.text?.toString()
+    const anchor = raw !== undefined ? cmToLoroOffset(raw, main.anchor) : main.anchor
+    const head = raw !== undefined ? cmToLoroOffset(raw, main.head) : main.head
+    this.events.cursor(line.number, main.head - line.from + 1, Math.abs(main.head - main.anchor), anchor, head)
   }
 
   /** The id of the file on screen. */
@@ -227,20 +234,35 @@ export class Editor {
   /** Underlines the problems of the open file. */
   setProblems(list: Mark[]): void {
     this.problems = list
-    this.view?.dispatch({ effects: setMarks.of(list) })
+    if (!this.view) return
+    const raw = this.text?.toString()
+    const mapped =
+      raw !== undefined
+        ? list.map((m) => ({ ...m, from: loroToCmOffset(raw, m.from), to: loroToCmOffset(raw, m.to) }))
+        : list
+    this.view.dispatch({ effects: setMarks.of(mapped) })
   }
 
   setCursors(cursors: RemoteCursor[]): void {
     this.cursors = cursors
-    if (this.view) showCursors(this.view, cursors)
+    if (!this.view) return
+    const raw = this.text?.toString()
+    const mapped =
+      raw !== undefined
+        ? cursors.map((c) => ({ ...c, anchor: loroToCmOffset(raw, c.anchor), head: loroToCmOffset(raw, c.head) }))
+        : cursors
+    showCursors(this.view, mapped)
   }
 
   /** Selects a range of the open file and scrolls it into view. */
   reveal(from: number, to: number): void {
     const view = this.view
     if (!view) return
+    const raw = this.text?.toString()
+    const cmFrom = raw !== undefined ? loroToCmOffset(raw, from) : from
+    const cmTo = raw !== undefined ? loroToCmOffset(raw, to) : to
     const length = view.state.doc.length
-    const range = EditorSelection.single(Math.min(from, length), Math.min(to, length))
+    const range = EditorSelection.single(Math.min(cmFrom, length), Math.min(cmTo, length))
     view.dispatch({ selection: range, effects: EditorView.scrollIntoView(range.main, { y: "center" }) })
     this.focus()
   }
@@ -271,6 +293,7 @@ export class Editor {
     this.view?.destroy()
     this.view = undefined
     this.file = undefined
+    this.text = undefined
     this.binding = undefined
   }
 

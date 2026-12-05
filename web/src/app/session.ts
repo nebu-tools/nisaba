@@ -22,6 +22,7 @@ export type SessionState =
   | { kind: "ready"; session: Session; offline: boolean }
 
 const REMEMBERED = "nisaba.user"
+const CHANNEL = "nisaba.session"
 const RETRY_MS = 5_000
 const RENEW_MS = 12 * 3600 * 1000
 
@@ -30,6 +31,30 @@ export const session = state
 
 let askedAt = 0
 let retry: ReturnType<typeof setTimeout> | undefined
+let channel: BroadcastChannel | undefined
+
+function broadcastUser(user: User | null): void {
+  try {
+    channel?.postMessage({ userId: user?.id ?? null })
+  } catch {
+    // Channel unavailable; the localStorage storage event still notifies other tabs.
+  }
+}
+
+function handleCrossTabUser(otherUserId: string | null): void {
+  const currentId = currentUser()?.id ?? null
+  if (otherUserId === currentId) return
+  if (otherUserId === null) {
+    setState({
+      kind: "ready",
+      session: { user: null, expires_at: null, setup_needed: false, setup_code_needed: false },
+      offline: false,
+    })
+  } else {
+    setState({ kind: "loading" })
+  }
+  void refreshSession()
+}
 
 function remembered(): User | undefined {
   try {
@@ -53,11 +78,13 @@ function remember(user: User | null): void {
 export async function refreshSession(): Promise<void> {
   clearTimeout(retry)
   try {
+    const prevId = currentUser()?.id ?? null
     const answer = await call("session")
     askedAt = Date.now()
     // An answer without a person forgets them; a failed request does not.
     remember(answer.user)
     setState({ kind: "ready", session: answer, offline: false })
+    if ((answer.user?.id ?? null) !== prevId) broadcastUser(answer.user)
   } catch (error) {
     const message = error instanceof ApiFailure ? error.message : String(error)
     const user = remembered()
@@ -74,6 +101,25 @@ export async function refreshSession(): Promise<void> {
 /** Starts the session: the first request, the renewal and the sign-out hook. */
 export function startSession(): void {
   whenSignedOut(() => void refreshSession())
+  if (typeof BroadcastChannel !== "undefined") {
+    channel?.close()
+    channel = new BroadcastChannel(CHANNEL)
+    channel.onmessage = (event: MessageEvent<{ userId?: string | null }>) => {
+      if (event.data && "userId" in event.data) handleCrossTabUser(event.data.userId ?? null)
+    }
+  }
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (event.key !== REMEMBERED && event.key !== null) return
+    let otherId: string | null = null
+    if (event.newValue) {
+      try {
+        otherId = (JSON.parse(event.newValue) as User).id ?? null
+      } catch {
+        otherId = null
+      }
+    }
+    handleCrossTabUser(otherId)
+  })
   void refreshSession()
   const renew = (): void => {
     if (Date.now() - askedAt > RENEW_MS) void refreshSession()
@@ -97,5 +143,6 @@ export const serverUnreachable = (): boolean => {
 export async function signOut(everywhere = false): Promise<void> {
   await call(everywhere ? "logout_everywhere" : "logout")
   remember(null)
+  broadcastUser(null)
   await refreshSession()
 }

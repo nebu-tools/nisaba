@@ -56,6 +56,9 @@ const ready: Promise<JsLiveCompiler> = (async () => {
 let shown: string[] = []
 /** The compile whose layout `shown` is. */
 let shownId = 0
+let lastCompileId = 0
+let lastCompileOk = false
+let lastCompileError = ""
 let queue: ToWorker[] = []
 let running = false
 let broken = false
@@ -77,13 +80,15 @@ async function drain(): Promise<void> {
       const batch = queue
       queue = []
       let compile: Extract<ToWorker, { type: "compile" }> | undefined
+      const pdfRequests: Extract<ToWorker, { type: "pdf" }>[] = []
       for (const msg of batch) {
         if (msg.type === "compile") compile = msg
         else if (msg.type === "render") await render(compiler, shownId, msg.index, msg.scale)
-        else if (msg.type === "pdf") pdf(compiler, msg.request)
+        else if (msg.type === "pdf") pdfRequests.push(msg)
         else applyFile(compiler, msg)
       }
       if (compile) await run(compiler, compile)
+      for (const req of pdfRequests) pdf(compiler, req.request, req.compileId)
     }
   } catch (error) {
     broken = true
@@ -126,7 +131,15 @@ function reportFetched(): void {
   post({ type: "fetched", paths: entries.map((e) => new URL(e.name).pathname).filter((p) => p.startsWith("/assets/") || p.startsWith("/fonts/")) })
 }
 
-function pdf(compiler: JsLiveCompiler, request: number): void {
+function pdf(compiler: JsLiveCompiler, request: number, compileId?: number): void {
+  if (compileId !== undefined && lastCompileId < compileId) {
+    post({ type: "pdf", request, error: "The document is still compiling; try again." })
+    return
+  }
+  if (!lastCompileOk) {
+    post({ type: "pdf", request, error: lastCompileError || "The document has errors, so there is no PDF." })
+    return
+  }
   try {
     const bytes = compiler.pdf(false)
     post({ type: "pdf", request, bytes }, [bytes.buffer])
@@ -139,6 +152,9 @@ async function run(compiler: JsLiveCompiler, msg: Extract<ToWorker, { type: "com
   const t0 = performance.now()
   const result = await compileWithFonts(compiler)
   const compileMs = performance.now() - t0
+  lastCompileId = msg.id
+  lastCompileOk = result.ok
+  lastCompileError = result.problems.find((p) => p.severity === "error")?.message ?? ""
   const changed = result.pages.flatMap((fp, i) => (fp === shown[i] ? [] : [i]))
   shown = result.pages
   shownId = msg.id

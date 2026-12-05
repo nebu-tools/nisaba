@@ -55,6 +55,79 @@ export function pattern(query: string, options: SearchOptions): RegExp | string 
   }
 }
 
+/**
+ * Advances `re.lastIndex` past a zero-width match by one full Unicode code
+ * point so `u`-mode regexes never land inside a UTF-16 surrogate pair.
+ * Returns false at the end of `text`.
+ */
+function advanceEmpty(text: string, re: RegExp): boolean {
+  if (re.lastIndex >= text.length) return false
+  const cp = text.codePointAt(re.lastIndex)
+  re.lastIndex += cp !== undefined && cp > 0xffff ? 2 : 1
+  return true
+}
+
+/**
+ * Expands a regex replacement template (`$$`, `$&`, `` $` ``, `$'`, `$1`..`$99`,
+ * `$<name>`) directly from an existing match `m` in `text`, preserving
+ * lookarounds and boundary assertions without re-matching `m[0]`.
+ */
+function expandReplacement(text: string, m: RegExpExecArray, replacement: string): string {
+  const numCaptures = m.length - 1
+  let out = ""
+  let i = 0
+  while (i < replacement.length) {
+    const dollar = replacement.indexOf("$", i)
+    if (dollar < 0 || dollar === replacement.length - 1) {
+      out += replacement.slice(i)
+      break
+    }
+    out += replacement.slice(i, dollar)
+    const next = replacement[dollar + 1]!
+    if (next === "$") {
+      out += "$"
+      i = dollar + 2
+    } else if (next === "&") {
+      out += m[0]
+      i = dollar + 2
+    } else if (next === "`") {
+      out += text.slice(0, m.index)
+      i = dollar + 2
+    } else if (next === "'") {
+      out += text.slice(m.index + m[0].length)
+      i = dollar + 2
+    } else if (next === "<" && m.groups !== undefined) {
+      const close = replacement.indexOf(">", dollar + 2)
+      if (close < 0) {
+        out += "$<"
+        i = dollar + 2
+      } else {
+        const name = replacement.slice(dollar + 2, close)
+        out += m.groups[name] ?? ""
+        i = close + 1
+      }
+    } else if (next >= "0" && next <= "9") {
+      const d2 = replacement[dollar + 2]
+      const two = d2 !== undefined && d2 >= "0" && d2 <= "9" ? Number(next + d2) : 0
+      const one = Number(next)
+      if (two >= 1 && two <= numCaptures) {
+        out += m[two] ?? ""
+        i = dollar + 3
+      } else if (one >= 1 && one <= numCaptures) {
+        out += m[one] ?? ""
+        i = dollar + 2
+      } else {
+        out += "$"
+        i = dollar + 1
+      }
+    } else {
+      out += "$"
+      i = dollar + 1
+    }
+  }
+  return out
+}
+
 /** Every match of `re` in `text`, up to `limit`. Empty matches are skipped. */
 export function matchesIn(text: string, re: RegExp, limit: number): Match[] {
   const out: Match[] = []
@@ -63,7 +136,7 @@ export function matchesIn(text: string, re: RegExp, limit: number): Match[] {
   let counted = 0
   for (let m = re.exec(text); m && out.length < limit; m = re.exec(text)) {
     if (m[0].length === 0) {
-      re.lastIndex++
+      if (!advanceEmpty(text, re)) break
       continue
     }
     const from = m.index
@@ -116,10 +189,10 @@ export function replaceAll(doc: LoroDoc, texts: LoroText[], query: string, repla
     re.lastIndex = 0
     for (let m = re.exec(content); m; m = re.exec(content)) {
       if (m[0].length === 0) {
-        re.lastIndex++
+        if (!advanceEmpty(content, re)) break
         continue
       }
-      const insert = options.regex ? m[0].replace(new RegExp(re.source, re.flags.replace("g", "")), replacement) : replacement
+      const insert = options.regex ? expandReplacement(content, m, replacement) : replacement
       found.push({ from: m.index, to: m.index + m[0].length, insert })
     }
     // From the end, so earlier offsets stay valid.

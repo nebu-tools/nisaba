@@ -28,8 +28,28 @@ async function keep(paths) {
 async function prune() {
   const response = await fetch("/shell.json", { cache: "no-cache" })
   if (!response.ok) return
-  const current = new Set((await response.json()).assets)
+  const manifest = await response.json()
+  if (!Array.isArray(manifest?.assets)) return
+  const assets = manifest.assets.filter((p) => typeof p === "string" && p.startsWith("/"))
+  if (assets.length === 0) return
+  const current = new Set(assets)
   const cache = await caches.open(CACHE)
+
+  // Fetch the new shell HTML and every missing asset of the new build before
+  // updating the cache or pruning older assets, so a failed or partial fetch
+  // leaves the previous offline shell intact.
+  const shellRes = await fetch("/", { cache: "no-cache" })
+  if (shellRes.status !== 200) return
+  const toPut = []
+  for (const path of current) {
+    if (await cache.match(path)) continue
+    const res = await fetch(path)
+    if (res.status !== 200) return
+    toPut.push([path, res])
+  }
+  await Promise.all(toPut.map(([path, res]) => cache.put(path, res)))
+  await cache.put("/", shellRes)
+
   for (const request of await cache.keys()) {
     const path = new URL(request.url).pathname
     if (path.startsWith("/assets/") && !current.has(path)) await cache.delete(request)

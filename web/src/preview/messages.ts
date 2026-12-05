@@ -23,8 +23,8 @@ export type ToWorker =
   | { type: "remove"; path: string }
   | { type: "compile"; id: number; visible: number[]; scale: number }
   | { type: "render"; index: number; scale: number }
-  /** Asks for the PDF of the last layout that compiled. */
-  | { type: "pdf"; request: number }
+  /** Asks for the PDF of the compiled revision `compileId`. */
+  | { type: "pdf"; request: number; compileId?: number }
 
 export type FromWorker =
   | ({ type: "layout"; id: number; changed: number[] } & Compiled)

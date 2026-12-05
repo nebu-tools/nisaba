@@ -66,7 +66,7 @@ class FakeLog {
   }
 }
 
-function setup(options: { access?: "write" | "read"; log?: FakeLog | null } = {}): {
+function setup(options: { access?: "write" | "read"; log?: FakeLog | null; verifyAccount?: ClientHost["verifyAccount"] } = {}): {
   client: SyncClient
   sockets: FakeSocket[]
   log: FakeLog
@@ -100,6 +100,7 @@ function setup(options: { access?: "write" | "read"; log?: FakeLog | null } = {}
     clearTimeout: (handle) => void timers.delete(handle as number),
     now: () => clock.now,
     idle: (f) => f(),
+    ...(options.verifyAccount ? { verifyAccount: options.verifyAccount } : {}),
   }
   const client = new SyncClient(host, options.access ?? "write")
   const statuses: SyncStatus[] = []
@@ -490,6 +491,82 @@ describe("sync client", () => {
     reconnect()
     expect(sockets.length).toBe(1)
     expect(statuses.length).toBe(before)
+  })
+
+  it("flushes foreign edits imported during compaction so subsequent local edits do not stall", async () => {
+    const { client, sockets, log } = setup()
+    await client.start()
+    const server = new LoroDoc()
+    const s = sockets[0]!
+    welcome(s)
+
+    // Another offline tab writes FOREIGN into the same device log.
+    const otherTab = new LoroDoc()
+    otherTab.getText("t").insert(0, "FOREIGN ")
+    otherTab.commit()
+    log.foreign.add((await log.append(otherTab.export({ mode: "update" }))) as number)
+
+    // 50 acked local commits trigger compaction.
+    let forwarded = 0
+    const applyClientUpdates = (): void => {
+      const frames = s.frames()
+      for (; forwarded < frames.length; forwarded++) {
+        const f = frames[forwarded]!
+        if (f.type === "update") server.import(f.update)
+      }
+    }
+    for (let i = 0; i < COMPACT_AFTER; i++) {
+      type(client, ".")
+      applyClientUpdates()
+      s.frame({ type: "ack", version: server.oplogVersion().encode() })
+      await flush()
+    }
+    await flush()
+    expect(log.compactions).toBe(1)
+
+    // Compaction immediately flushed FOREIGN; subsequent local edit NEW depends on it and applies cleanly.
+    applyClientUpdates()
+    expect(server.getText("t").toString()).toContain("FOREIGN ")
+    s.frame({ type: "ack", version: server.oplogVersion().encode() })
+
+    client.doc.getText("t").insert(client.doc.getText("t").length, "NEW")
+    client.doc.commit()
+    applyClientUpdates()
+    expect(server.getText("t").toString()).toContain("FOREIGN ")
+    expect(server.getText("t").toString()).toContain("NEW")
+  })
+
+  it("refuses to reconnect and flush offline drafts when another account is signed in", async () => {
+    let accountState: "match" | "mismatch" | "unreachable" = "match"
+    const { client, sockets, reconnect } = setup({
+      verifyAccount: () => Promise.resolve(accountState),
+    })
+    await client.start()
+    await flush()
+    expect(sockets.length).toBe(1)
+    welcome(sockets[0]!)
+    sockets[0]!.close(Close.lost)
+
+    // Offline edit by account A.
+    type(client, "account-a-secret")
+    expect(client.status().changes).toBe("kept")
+
+    // While server is unreachable, reconnect retries without opening a socket.
+    accountState = "unreachable"
+    reconnect()
+    await flush()
+    expect(sockets.length).toBe(1)
+    expect(client.status().link).toMatchObject({ kind: "reconnecting", cause: "network" })
+
+    // Another tab switched to account B: client stops with signed-out and never opens a socket.
+    accountState = "mismatch"
+    reconnect()
+    await flush()
+    expect(sockets.length).toBe(1)
+    expect(client.status()).toMatchObject({
+      link: { kind: "ended", why: "signed-out" },
+      changes: "kept",
+    })
   })
 
   it("encodes nothing unexpected for a heartbeat", () => {

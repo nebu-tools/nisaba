@@ -487,3 +487,52 @@ describe("what reaches the screen", () => {
     expect(feed.accepts({ type: "failed", message: "x" })).toBe(true)
   })
 })
+
+describe("ensureCompiled for PDF export", () => {
+  it("waits for an in-flight compile and any queued dirty edit before resolving", async () => {
+    const host = new FakeHost()
+    const feed = new Feed(host)
+    feed.changed()
+    // Queue a newer edit while compile 1 is in flight.
+    host.docFiles = [{ path: "main.typ", text: "rev2" }]
+    feed.changed()
+    let settled: number | undefined
+    const pending = feed.ensureCompiled().then((id) => (settled = id))
+    await settle()
+    expect(settled).toBeUndefined()
+
+    // Finishing compile 1 starts compile 2 for rev2; ensureCompiled must NOT resolve yet.
+    feed.done(1)
+    await settle()
+    expect(settled).toBeUndefined()
+    expect(host.take()).toContainEqual({ type: "text", path: "main.typ", text: "rev2" })
+
+    // Finishing compile 2 resolves with compile id 2.
+    feed.done(2)
+    expect(await pending).toBe(2)
+  })
+
+  it("compiles unsent changes when idle and rejects on worker failure or stop", async () => {
+    const host = new FakeHost()
+    const feed = new Feed(host)
+    feed.changed()
+    feed.done(1)
+    host.take()
+
+    // Already up-to-date: resolves immediately with id 1.
+    expect(await feed.ensureCompiled()).toBe(1)
+
+    // Unsent file edit while idle triggers compile 2.
+    host.docFiles = [{ path: "main.typ", text: "unsent" }]
+    const p2 = feed.ensureCompiled()
+    expect(host.take()).toContainEqual({ type: "text", path: "main.typ", text: "unsent" })
+    feed.done(2)
+    expect(await p2).toBe(2)
+
+    // Worker failure rejects waiting PDF requests.
+    host.docFiles = [{ path: "main.typ", text: "crash" }]
+    const p3 = feed.ensureCompiled()
+    feed.workerFailed("boom")
+    await expect(p3).rejects.toThrow("boom")
+  })
+})

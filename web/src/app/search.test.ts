@@ -72,6 +72,47 @@ describe("search across the project", () => {
     expect(replaceAll(doc, texts, "nothing here", "x", plain)).toBe(0)
     expect(commits).toBe(2)
   })
+
+  it("advances past zero-width matches on surrogate pairs without hanging", () => {
+    const emojiFiles = [{ id: "1", path: "emoji.typ", text: "😀x" }]
+    const result = searchFiles(emojiFiles, "^|x", { ...plain, regex: true })
+    expect(result.total).toBe(1)
+    expect(result.files[0]!.matches[0]).toMatchObject({ from: 2, to: 3 })
+
+    // Also verify end-of-string zero-width match on a surrogate pair and replaceAll.
+    expect(searchFiles([{ id: "1", path: "e.typ", text: "😀" }], "$", { ...plain, regex: true }).total).toBe(0)
+    const doc = new LoroDoc()
+    const text = doc.getMap("files").setContainer("1", new LoroText())
+    text.insert(0, "😀x")
+    doc.commit()
+    expect(replaceAll(doc, [text], "^|x", "Y", { ...plain, regex: true })).toBe(1)
+    expect(text.toString()).toBe("😀Y")
+  })
+
+  it("preserves lookarounds, word boundaries, and $ substitutions in regex replaceAll", () => {
+    const run = (input: string, query: string, replacement: string): { count: number; output: string } => {
+      const doc = new LoroDoc()
+      const text = doc.getMap("files").setContainer("1", new LoroText())
+      text.insert(0, input)
+      doc.commit()
+      const count = replaceAll(doc, [text], query, replacement, { ...plain, regex: true })
+      return { count, output: text.toString() }
+    }
+
+    // Lookbehind context
+    expect(run("ab", "(?<=a)b", "X")).toEqual({ count: 1, output: "aX" })
+    // Lookahead context
+    expect(run("ab", "a(?=b)", "X")).toEqual({ count: 1, output: "Xb" })
+    // Word boundaries
+    expect(run("cat scatter cat", "\\bcat\\b", "dog")).toEqual({ count: 2, output: "dog scatter dog" })
+    // Numbered and named captures
+    expect(run("foo-bar", "(?<first>\\w+)-(?<second>\\w+)", "$<second>_$<first> ($1/$2)")).toEqual({
+      count: 1,
+      output: "bar_foo (foo/bar)",
+    })
+    // $$, $&, $`, $'
+    expect(run("xay", "a", "$$|$&|$`|$'")).toEqual({ count: 1, output: "x$|a|x|yy" })
+  })
 })
 
 describe("the outline", () => {
