@@ -59,10 +59,16 @@ test.describe("first run, sign-in and the account", () => {
       await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled()
     }
     // The fourth failure in a row has to wait: the form counts the seconds and holds the button.
+    // On a slow runner >1 s may elapse before the fourth try, so wait for its HTTP answer and
+    // only send a fifth try (which hits the 2 s delay) if the fourth was not already 429.
+    const fourth = page.waitForResponse((r) => r.url().endsWith("/api/login") && r.request().method() === "POST")
     await page.getByLabel("Password").fill("wrong again")
     await page.keyboard.press("Enter")
-    await page.getByLabel("Password").fill("and again")
-    await page.keyboard.press("Enter")
+    if ((await fourth).status() !== 429) {
+      await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled()
+      await page.getByLabel("Password").fill("and again")
+      await page.keyboard.press("Enter")
+    }
     await expect(page.getByRole("alert")).toContainText(/You can try again in \d+ s\./)
     await expect(page.getByRole("button", { name: "Sign in" })).toBeDisabled()
     await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled({ timeout: 15_000 })
