@@ -14,7 +14,7 @@ import { arrange, change, clamp, initialLayout, loadLayout, saveLayout, toggle }
 import { decisionName, neighbour, notesOf, rangeOf, type EditNote, type Snapshot } from "./notes"
 import { headingAt, outlined, type Heading } from "./Outline"
 import { lineOf, problemSummary } from "./Problems"
-import { passages, pieces, sections, settle, type TextMark } from "./reading"
+import { passages, pieces, sections, settle, trimmed, type TextMark } from "./reading"
 import { saveOf } from "./SaveState"
 import { peopleOf, projectMenu } from "./TopBar"
 import { after, clashes, foldersOf, freeName, keyOf, navigate, planUpload, rowsOf, typeahead } from "./tree"
@@ -197,6 +197,22 @@ describe("text view", () => {
   it("joins list items and says where pages begin", () => {
     const item = (id: string, page: number) => block({ id, kind: "item", page })
     expect(sections([block({}), item("i1", 0), item("i2", 0), item("i3", 1)]).map((s) => s.type)).toEqual(["page", "block", "list", "page", "list"])
+  })
+})
+
+describe("a selection on the page", () => {
+  const source = "Use damped Halley steps with fourth-order \tterms.\n"
+  const cut = (from: number, to: number) => {
+    const r = trimmed(source, { fileId: "f", from, to })
+    return source.slice(r.from, r.to)
+  }
+  it("takes no spaces or tabs at its ends", () => {
+    expect(cut(3, source.indexOf("terms"))).toBe("damped Halley steps with fourth-order")
+    expect(cut(4, 10)).toBe("damped")
+  })
+  it("keeps a line break, and a range of only spaces", () => {
+    expect(cut(source.indexOf("terms"), source.length)).toBe("terms.\n")
+    expect(cut(3, 4)).toBe(" ")
   })
 })
 

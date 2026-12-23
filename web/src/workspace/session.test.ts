@@ -35,6 +35,12 @@ class FakePreview {
     this.finish()
     this.events.pages(1)
   }
+  /** Comment lines have no place on the pages. */
+  async pointsAt(path: string, offset: number) {
+    await this.ready
+    const before = this.index.read(this.index.at(path)!.id)!.slice(0, offset)
+    return before.slice(before.lastIndexOf("\n") + 1).startsWith("//") ? [] : [{ page: 0, x: 0, y: offset }]
+  }
   async query(q: Query) {
     await this.ready
     if (q.type !== "range-rects") return []
@@ -141,6 +147,64 @@ describe("a studio session", () => {
     })
     it("are forgotten with another view or manuscript", () => {
       studio.setView("applied")
+      expect(placed()).toEqual([])
+    })
+  })
+
+  describe("a new edit at the cursor", () => {
+    beforeEach(async () => {
+      vi.stubGlobal("requestAnimationFrame", (f: () => void) => (f(), 1))
+      studio.open(main)
+      type("// check\n")
+      await settled()
+      FakePreview.last.typeset()
+      await settled()
+    })
+    const select = async (from: number, to = from) => {
+      studio["cursor"](1, 1, to - from, from, to)
+      await settled()
+    }
+    const insert = async (from: number) => {
+      studio.suggest({ ...at("Four"), from, to: from }, "new ")
+      await settled()
+      return studio.snapshot().suggestions[0]!.id
+    }
+    it("stands there at once, and where the next layout puts it", async () => {
+      const { from } = at("Four")
+      await select(from)
+      const id = await insert(from)
+      expect(studio.snapshot().places.get(id)).toEqual({ page: 0, y: from })
+      type("More. ")
+      await settled()
+      expect(studio.snapshot().places.get(id)).toEqual({ page: 0, y: from })
+      FakePreview.last.typeset()
+      await settled()
+      expect(studio.snapshot().places.get(id)).toEqual({ page: 0, y: from + "More. ".length })
+    })
+    it("has a place for both marks of a replacement", async () => {
+      const four = at("Four")
+      await select(four.from, four.to)
+      studio.suggest(four, "Vier")
+      await settled()
+      expect(placed()).toEqual([...new Set(studio.snapshot().suggestions.map((s) => s.id))].sort())
+      expect(placed()).not.toEqual([])
+    })
+    it("has no place on a line without a result, or away from the cursor", async () => {
+      await select(5)
+      await insert(5)
+      expect(placed()).toEqual([])
+      FakePreview.last.typeset()
+      await settled()
+      await select(at("two").from)
+      const known = placed()
+      await insert(at("six").from)
+      expect(placed()).toEqual(known)
+    })
+    it("has no place in a view that leaves it out", async () => {
+      studio.setView("original")
+      const { from } = at("Four")
+      await select(from)
+      await insert(from)
       expect(placed()).toEqual([])
     })
   })

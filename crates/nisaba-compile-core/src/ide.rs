@@ -98,6 +98,27 @@ fn source_for<'a>(world: &'a ProjectWorld, path: &str) -> Option<&'a Source> {
     }
 }
 
+const MAX_COMPLETION_DETAIL_CHARS: usize = 80;
+
+fn normalize_completion_detail(raw: &str) -> Option<String> {
+    let normalized = normalize_title(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().count() <= MAX_COMPLETION_DETAIL_CHARS {
+        return Some(normalized);
+    }
+    let mut truncated: String = normalized
+        .chars()
+        .take(MAX_COMPLETION_DETAIL_CHARS - 1)
+        .collect();
+    while truncated.ends_with(' ') {
+        truncated.pop();
+    }
+    truncated.push('…');
+    Some(truncated)
+}
+
 /// Returns Typst autocompletion candidates at `utf16_offset` in `path`.
 pub(crate) fn complete(
     world: &ProjectWorld,
@@ -117,13 +138,17 @@ pub(crate) fn complete(
         .into_iter()
         .map(|item| {
             let kind = kind_name(&item.kind).to_owned();
-            let detail = item.detail.map(|d| d.to_string()).or_else(|| {
-                if let CompletionKind::Symbol(sym) = item.kind {
-                    Some(sym.to_string())
-                } else {
-                    None
-                }
-            });
+            let detail = item
+                .detail
+                .as_deref()
+                .and_then(normalize_completion_detail)
+                .or_else(|| {
+                    if let CompletionKind::Symbol(sym) = item.kind {
+                        Some(sym.to_string())
+                    } else {
+                        None
+                    }
+                });
             CompletionItem {
                 kind,
                 label: item.label.to_string(),
@@ -376,6 +401,58 @@ mod tests {
             "missing chapter.typ path in {:?}",
             path_res.items
         );
+    }
+
+    #[test]
+    fn complete_normalizes_and_truncates_long_label_details() {
+        assert_eq!(normalize_completion_detail("   \n\t  "), None);
+        let exact_80 = "α".repeat(80);
+        assert_eq!(normalize_completion_detail(&exact_80), Some(exact_80));
+        let long = format!("  {}\n\t{}\n", "word ".repeat(20), "tail ".repeat(20));
+        let truncated = normalize_completion_detail(&long).expect("truncated");
+        assert!(truncated.ends_with('…'), "got: {truncated:?}");
+        assert!(
+            truncated.chars().count() <= MAX_COMPLETION_DETAIL_CHARS,
+            "len {}: {truncated:?}",
+            truncated.chars().count()
+        );
+        assert!(!truncated.contains('\n') && !truncated.contains("  "));
+
+        let mut c = compiler();
+        let long_body = "Step description with substantial algorithmic detail. ".repeat(10);
+        let valid_main = format!(
+            "#figure(block[{long_body}], caption: [{long_body}]) <alg-long>\n\nSee @alg-long.\n"
+        );
+        c.write("main.typ", FileContents::Text(valid_main));
+        let compiled = c.compile();
+        assert!(compiled.ok, "{:?}", compiled.problems);
+
+        let src = format!(
+            "#figure(block[{long_body}], caption: [{long_body}]) <alg-long>\n\nSee @alg-\n"
+        );
+        c.write("main.typ", FileContents::Text(src.clone()));
+        let pos = src[..src.find("@alg-").unwrap() + "@alg-".len()]
+            .encode_utf16()
+            .count();
+        let res = c
+            .complete("main.typ", pos, true)
+            .expect("label completions");
+        let item = res
+            .items
+            .iter()
+            .find(|i| i.label == "alg-long")
+            .expect("alg-long label");
+        let detail = item
+            .detail
+            .as_deref()
+            .expect("expected long caption detail from typst-ide");
+        assert!(detail.ends_with('…'), "expected ellipsis in {detail:?}");
+        assert!(
+            detail.chars().count() <= MAX_COMPLETION_DETAIL_CHARS,
+            "detail too long ({}): {detail:?}",
+            detail.chars().count()
+        );
+        assert!(!detail.contains('\n') && !detail.contains('\t'));
     }
 
     #[test]

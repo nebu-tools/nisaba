@@ -23,7 +23,7 @@ export const shortcutSheet = <M>(h: Html.H<M>, onClose: M, access: CommandAccess
     onClose,
     body: [
       h.div
-        .class("scroll-p-2 gap-8 rounded-control p-1 pr-3 tablet:columns-2")
+        .class("scroll-p-2 gap-8 rounded-control p-1 pr-3 focus-visible:-outline-offset-2 tablet:columns-2")
         .attrs({ tabindex: "0", role: "region", "aria-label": "Shortcuts" })
         .children(
           groups.map((g) =>

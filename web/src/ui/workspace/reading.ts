@@ -138,6 +138,15 @@ export function settle(source: string, { range, verbatim }: Pick<Passage, "range
   return shift(from ?? to ?? 0, to ?? from ?? 0)
 }
 
+/** A range without the spaces and tabs at its ends. One of nothing else keeps them. */
+export function trimmed<R extends { readonly from: number; readonly to: number }>(source: string, range: R): R {
+  let { from, to } = range
+  const blank = (at: number) => source[at] === " " || source[at] === "\t"
+  while (from < to && blank(from)) from++
+  while (from < to && blank(to - 1)) to--
+  return from < to ? { ...range, from, to } : range
+}
+
 export type Section =
   | { readonly type: "list"; readonly id: string; readonly items: readonly ReadingBlock[] }
   | { readonly type: "block"; readonly id: string; readonly block: ReadingBlock }

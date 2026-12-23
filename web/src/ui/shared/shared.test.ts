@@ -4,7 +4,7 @@ import { looks } from "./appearance"
 import { diffLines, foldSame } from "./diff"
 import { returning } from "./dom"
 import { importedPaths, readFolder, toImport } from "./files"
-import { bytes, dayHeading, firstWords, initials, middle, needsReview, plural, shortDate, visibleText } from "./format"
+import { bytes, cleanQuote, dayHeading, firstWords, initials, middle, needsReview, plural, shortDate, visibleText } from "./format"
 import { manuscriptLabels, rankManuscripts, skipped, stripRoot } from "./manuscripts"
 import { search, type Entry } from "./picker"
 import { stepped } from "./PrefsForm"
@@ -35,6 +35,13 @@ describe("words and dates", () => {
     expect(short).toMatch(/^chapters.*…\/history\.typ$/)
     expect(short.length).toBeLessThanOrEqual(32)
     expect(middle("a/" + "x".repeat(80) + ".typ", 32)).toHaveLength(32)
+  })
+  it("shows a quote without its math markup", () => {
+    expect(cleanQuote('($op("ESS") < 45\\%$ or $khat > 0.55$ for $d <= 30$)')).toBe("(ESS < 45% or khat > 0.55 for d ≤ 30)")
+    expect(cleanQuote('$op("arg max", limits: #true) x\\_1 >= 2 != y$')).toBe("arg max x_1 ≥ 2 ≠ y")
+    // A quote may begin or end inside the math, and an escaped dollar is a real one.
+    expect(cleanQuote("x <= 3$, for US\\$5")).toBe("x ≤ 3, for US$5")
+    expect(cleanQuote("Plain words, shop(1).")).toBe("Plain words, shop(1).")
   })
   it("names a passage, also one that is only space", () => {
     expect(firstWords("one two\n three four five six seven")).toBe("one two three four five six…")

@@ -63,6 +63,14 @@ export function firstWords(text: string, count = 6) {
   const words = text.replace(/\s+/g, " ").trim().split(" ")
   return words.slice(0, count).join(" ") + (words.length > count ? "…" : "")
 }
+/** Typst source as a reader would see it, without its math markup. For showing a quote, never for storing or comparing one. */
+export const cleanQuote = (text: string) =>
+  text
+    .replace(/\bop\(\s*"([^"]*)"[^()]*\)/g, "$1")
+    .replace(/\\([%_$])|\$/g, (_, escaped?: string) => escaped ?? "")
+    .replace(/<=/g, "≤")
+    .replace(/>=/g, "≥")
+    .replace(/!=/g, "≠")
 /** Names an inserted or deleted text, also when it is only whitespace. */
 export function visibleText(text: string) {
   if (/^\s+$/.test(text)) return text.includes("\n") ? "line break" : "space"

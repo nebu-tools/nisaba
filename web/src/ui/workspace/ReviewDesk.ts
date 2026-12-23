@@ -11,7 +11,7 @@ import type { StudioEvent, StudioSession } from "../../workspace/session"
 import { act, followUp } from "../shared/act"
 import { button, iconButton, waiting } from "../shared/controls"
 import { focusOn, focusWhenThere, holdFocus, showPassage } from "../shared/dom"
-import { bytes } from "../shared/format"
+import { bytes, cleanQuote } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
 import { issue, onCommand } from "./commands"
@@ -21,7 +21,7 @@ import { deskWatch, type Paper, type WatchEvent } from "./deskWatch"
 import { clamp, limits } from "./layout"
 import { holds, neighbour, rangeOf, type Notes, type Snapshot } from "./notes"
 import { errorsOf, problemList } from "./Problems"
-import { blockName, passages, settle, type Passage, type TextMark } from "./reading"
+import { blockName, passages, settle, trimmed, type Passage, type TextMark } from "./reading"
 import { decideAll, Draft, NamesSchema, railHeader, ReviewRail, Shown, visible } from "./ReviewRail"
 import { Divider } from "./SplitPane"
 import { textView } from "./TextView"
@@ -98,7 +98,8 @@ function selectionOf(studio: StudioSession, event: Extract<StudioEvent, { type: 
   if (!scene || !paper || !box?.width) return null
   const x = Math.max(8, Math.min(box.left, paper.right - 372) - scene.left)
   const y = box.bottom + 8 - scene.top
-  const range = event.range && studio.original(event.range)
+  const found = event.range && studio.original(event.range)
+  const range = found && trimmed(studio.read(found.fileId) ?? "", found)
   return {
     x,
     y,
@@ -120,7 +121,7 @@ const composerFor = (kind: "comment" | "edit", studio: StudioSession, s: Selecti
   return {
     kind,
     text: kind === "edit" ? source : "",
-    quote: kind === "edit" ? source : s.quote || source,
+    quote: kind === "edit" ? source : s.quote || cleanQuote(source),
     held: s.held,
     at: { x: s.x, y: s.y },
     block: null,
@@ -285,7 +286,7 @@ export const ReviewDesk = Html.component({
             const block = snap.prefs.previewMode === "text" ? blocks.find((b) => b.id === row) : undefined
             if (block) return composerForBlock(studio, block)
             if (!sourceOpen || !selected || selected.from === selected.to) return null
-            const quote = studio.read(selected.fileId)?.slice(selected.from, selected.to) ?? ""
+            const quote = cleanQuote(studio.read(selected.fileId)?.slice(selected.from, selected.to) ?? "")
             return { kind: "comment", text: "", quote, held: studio.hold(selected), at: null, block: null, passages: [], passage: 0, open: true, error: null }
           },
           (composer) => Message.ComposeAt({ composer }),
@@ -455,7 +456,7 @@ export const ReviewDesk = Html.component({
     const { studio, snap, notes, names, me, side, bare } = h.props
     const text = snap.prefs.previewMode === "text"
     const missing = snap.files.length > 0 && !snap.files.some((f) => f.path === snap.entry)
-    const stale = snap.prefs.previewMode !== "text" && errorsOf(snap) > 0 && m.paper.count > 0
+    const stale = errorsOf(snap) > 0 && (text ? m.blocks.length > 0 : m.paper.count > 0)
     const lane = side === "lane"
     const c = m.composer
     const composer = () =>

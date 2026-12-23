@@ -35,6 +35,8 @@ export class StudioSession {
   private generation = 0
   private paint: MarkRect[] = []
   private linked: MarkRect[] = []
+  /** The selection in the source that `linked` shows. */
+  private linkedRange: Location | undefined
   private cursorFrame = 0
   private activeId: string | undefined
   private opening = false
@@ -74,8 +76,9 @@ export class StudioSession {
       }),
       s.index.subscribe((change) => {
         // Until the next layout answers, every note that is still open keeps its place.
-        const open = new Set(this.ranges().map((m) => m.id))
-        this.paint = this.paint.filter((r) => open.has(r.id))
+        const ranges = this.ranges()
+        const open = new Set(ranges.map((m) => m.id))
+        this.paint = [...this.paint.filter((r) => open.has(r.id)), ...this.provisional(ranges)]
         if (change.tree || change.texts.length) {
           this.locations.clear()
           this.linked = []
@@ -434,6 +437,19 @@ export class StudioSession {
       ...allSuggestions(files).map((t) => ({ id: t.id, kind: t.kind, range: this.locations.range(t.fileId, t.from, t.to) })),
     ]
   }
+  /** A new edit at the cursor stands where the cursor is on the pages, until the next layout knows better. */
+  private provisional(ranges: ReturnType<StudioSession["ranges"]>): MarkRect[] {
+    const [at] = this.linked,
+      cursor = this.linkedRange
+    if (!at || !cursor) return []
+    const known = new Set(this.paint.map((r) => r.id))
+    const hidden = { written: undefined, applied: "del", original: "ins" }[this.projection]
+    return ranges.flatMap(({ id, kind, range }) =>
+      kind !== "comment" && kind !== hidden && !known.has(id) && range.fileId === cursor.fileId && range.from <= cursor.to && range.to >= cursor.from
+        ? [{ ...at, id, kind }]
+        : [],
+    )
+  }
   private cursors() {
     const id = this.fileId
     if (id) this.editor?.setCursors(this.session.presence.cursors(id, this.session.index.get(id)?.text?.length ?? 0))
@@ -489,6 +505,7 @@ export class StudioSession {
           .then((rects) => {
             if (rects) {
               this.linked = rects.map((r) => ({ ...r, id: "cursor", kind: "linked" }))
+              this.linkedRange = range
               this.draw()
               const [at] = rects
               if (this.follow && at && !this.onScreen(at)) void this.locate(range)
