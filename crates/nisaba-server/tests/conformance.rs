@@ -166,6 +166,8 @@ struct Fixture {
     checkpoint: String,
     invitation_id: String,
     invitation_token: String,
+    share_link_id: String,
+    share_token: String,
     reset_token: String,
     hash: String,
     font: String,
@@ -197,6 +199,8 @@ async fn fixture(op: &str) -> Fixture {
             checkpoint: String::new(),
             invitation_id: String::new(),
             invitation_token: String::new(),
+            share_link_id: String::new(),
+            share_token: String::new(),
             reset_token: String::new(),
             hash: String::new(),
             font: String::new(),
@@ -260,6 +264,17 @@ async fn fixture(op: &str) -> Fixture {
         .next()
         .unwrap()
         .to_owned();
+    let share: Value = admin
+        .post(format!("{base}/api/projects/{project}/share-links"))
+        .json(&json!({"role": "commenter", "label": "Reviewers"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_link_id = share["id"].as_str().unwrap().to_owned();
+    let share_token = share["token"].as_str().unwrap().to_owned();
     let rst: Value = admin
         .post(format!(
             "{base}/api/admin/users/{}/reset-link",
@@ -316,6 +331,8 @@ async fn fixture(op: &str) -> Fixture {
         checkpoint,
         invitation_id,
         invitation_token,
+        share_link_id,
+        share_token,
         reset_token,
         hash,
         font,
@@ -352,11 +369,21 @@ fn fill(path: &str, f: &Fixture, missing: bool) -> String {
         },
     )
     .replace(
+        "{link}",
+        if missing {
+            "0000000000000000"
+        } else {
+            &f.share_link_id
+        },
+    )
+    .replace(
         "{token}",
         if missing {
             "missing-token-value"
         } else if path.contains("/password-resets/") {
             &f.reset_token
+        } else if path.contains("/share/") {
+            &f.share_token
         } else {
             &f.invitation_token
         },
@@ -525,16 +552,6 @@ async fn check(doc: &Value, op: &Op) {
         error_is_described(doc, op, res, "invalid_request", "without an upgrade").await;
         let res = call(&f, op, &f.admin, None, &path, None).await;
         error_is_described(doc, op, res, "cross_origin", "from another origin").await;
-        return;
-    }
-
-    if matches!(op.name.as_str(), "oidc_start" | "oidc_callback") {
-        let no_redirect = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let res = call(&f, op, &no_redirect, own, &path, None).await;
-        assert_eq!(res.status().as_u16(), 302, "{} expected 302", op.name);
         return;
     }
 

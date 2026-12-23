@@ -5,8 +5,6 @@
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable", "WebWorker"],
     "types": ["node"],
-    "jsx": "preserve",
-    "jsxImportSource": "solid-js",
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,

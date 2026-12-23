@@ -22,7 +22,11 @@ describe("project files", () => {
     moveFolder(doc, "chapters", "parts/first")
     expect(projectFiles(doc).map((f) => f.path)).toEqual(["book.typ", "parts/first/one.typ", "parts/first/two.typ"])
     // A move keeps the text and the id.
-    expect(projectFiles(doc).find((f) => f.id === ids["chapters/one.typ"])?.text?.toString()).toBe("text of chapters/one.typ")
+    expect(
+      projectFiles(doc)
+        .find((f) => f.id === ids["chapters/one.typ"])
+        ?.text?.toString(),
+    ).toBe("text of chapters/one.typ")
     deleteFiles(doc, [ids["chapters/two.typ"]!])
     expect(projectFiles(doc).map((f) => f.path)).toEqual(["book.typ", "parts/first/one.typ"])
   })
@@ -114,4 +118,13 @@ describe("the file index", () => {
     expect(states[0]!.text).toMatch(/main\.typ|the second one/)
     expect(spy).toHaveBeenCalledTimes(1)
   })
+})
+
+it("ranks manuscript entrypoints across a multi-paper repository", async () => {
+  const { entrypoints, validatePaths } = await import("./files")
+  expect(
+    entrypoints(["a.typ", "b/manuscript/main.typ", "c/main.typ", "a/manuscript/main.typ", "data.csv"].map((path) => ({ path }))),
+  ).toEqual(["a/manuscript/main.typ", "b/manuscript/main.typ", "c/main.typ", "a.typ"])
+  expect(() => validatePaths(["a/b", "a"])).toThrow()
+  expect(() => validatePaths(["a", "a"])).toThrow()
 })

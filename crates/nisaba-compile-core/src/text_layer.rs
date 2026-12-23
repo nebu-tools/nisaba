@@ -8,6 +8,32 @@ use typst_layout::PagedDocument;
 
 use crate::{Entry, ProjectWorld};
 
+/// A merged axis-aligned bounding rectangle on a rendered page, in Typst points from top-left.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PageRect {
+    /// 0-based page index.
+    pub page: usize,
+    /// Left coordinate in points from the page's left edge.
+    pub x: f32,
+    /// Top coordinate in points from the page's top edge.
+    pub y: f32,
+    /// Width in points.
+    pub width: f32,
+    /// Height in points.
+    pub height: f32,
+}
+
+/// A UTF-16 source range within a project-owned file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceRange {
+    /// Project-relative file path.
+    pub path: String,
+    /// Start offset in UTF-16 code units.
+    pub start: usize,
+    /// End offset in UTF-16 code units.
+    pub end: usize,
+}
+
 /// One typeset text run on a page, in Typst points from the page's top-left.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TextRun {
@@ -133,7 +159,7 @@ impl Hit {
 /// Resolves a Typst `Span` (with optional byte offset inside the span) to a
 /// project-relative path and UTF-16 offset, ignoring external packages and
 /// files not owned by the project.
-fn resolve_project_span(
+pub(crate) fn resolve_project_span(
     world: &ProjectWorld,
     span: Span,
     span_offset: usize,
@@ -499,6 +525,539 @@ fn search_preview_at(
     }
 }
 
+/// Transforms a local rectangle `[x0, x1] × [y0, y1]` into an axis-aligned page-space box.
+fn transformed_bbox(x0: f64, y0: f64, x1: f64, y1: f64, ts: Transform) -> (f64, f64, f64, f64) {
+    let corners = [
+        Point::new(Abs::pt(x0), Abs::pt(y0)).transform(ts),
+        Point::new(Abs::pt(x1), Abs::pt(y0)).transform(ts),
+        Point::new(Abs::pt(x0), Abs::pt(y1)).transform(ts),
+        Point::new(Abs::pt(x1), Abs::pt(y1)).transform(ts),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for pt in corners {
+        let px = pt.x.to_pt();
+        let py = pt.y.to_pt();
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// Maps a UTF-16 source range in `path` to merged line bounding boxes on rendered pages.
+pub(crate) fn range_rects(
+    world: &ProjectWorld,
+    document: Option<&PagedDocument>,
+    path: &str,
+    start_utf16: usize,
+    end_utf16: usize,
+) -> Vec<PageRect> {
+    let Ok(target_id) = crate::file_id(path) else {
+        return Vec::new();
+    };
+    let Some(Entry::Text(source, _)) = world.files.get(&target_id) else {
+        return Vec::new();
+    };
+    let Some(document) = document else {
+        return Vec::new();
+    };
+
+    let (u_start, u_end) = if start_utf16 <= end_utf16 {
+        (start_utf16, end_utf16)
+    } else {
+        (end_utf16, start_utf16)
+    };
+    let start_byte = utf16_to_byte(source.text(), u_start);
+    let end_byte = utf16_to_byte(source.text(), u_end);
+
+    let mut text_rects = Vec::new();
+    let mut fallback_rects = Vec::new();
+
+    if start_byte == end_byte {
+        let mut best: Option<(usize, usize, usize, PageRect)> = None;
+        for (page_index, page) in document.pages().iter().enumerate() {
+            search_caret_rect(
+                world,
+                target_id,
+                start_byte,
+                page_index,
+                &page.frame,
+                Transform::identity(),
+                &mut best,
+            );
+        }
+        return best.map(|(_, _, _, r)| vec![r]).unwrap_or_default();
+    }
+
+    for (page_index, page) in document.pages().iter().enumerate() {
+        collect_range_rects(
+            world,
+            target_id,
+            start_byte,
+            end_byte,
+            page_index,
+            &page.frame,
+            Transform::identity(),
+            &mut text_rects,
+            &mut fallback_rects,
+        );
+    }
+
+    let raw = if text_rects.is_empty() {
+        fallback_rects
+    } else {
+        text_rects
+    };
+    merge_line_rects(raw)
+}
+
+fn search_caret_rect(
+    world: &ProjectWorld,
+    target_id: FileId,
+    byte_offset: usize,
+    page_index: usize,
+    frame: &Frame,
+    ts: Transform,
+    best: &mut Option<(usize, usize, usize, PageRect)>,
+) {
+    for (pos, item) in frame.items() {
+        let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
+        match item {
+            FrameItem::Group(group) => {
+                search_caret_rect(
+                    world,
+                    target_id,
+                    byte_offset,
+                    page_index,
+                    &group.frame,
+                    item_ts.pre_concat(group.transform),
+                    best,
+                );
+            }
+            FrameItem::Text(text) => {
+                let metrics = text.font.metrics();
+                let ascender = metrics.ascender.at(text.size);
+                let descender = metrics.descender.at(text.size);
+                let raw_height = (ascender - descender).max(text.size);
+                let top = -ascender.to_pt();
+                let bottom = top + raw_height.to_pt();
+                let mut cursor_x = 0.0_f64;
+
+                for glyph in &text.glyphs {
+                    let adv = glyph.x_advance.at(text.size).to_pt();
+                    let span = glyph.span.0;
+                    if span.id() == Some(target_id)
+                        && let Some(range) = world.range(span)
+                    {
+                        let b_dist = span_distance(&range, byte_offset);
+                        let s_len = range.len();
+                        let glyph_byte = (range.start + usize::from(glyph.span.1)).min(range.end);
+                        let g_dist = byte_offset.abs_diff(glyph_byte);
+                        let key = (b_dist, s_len, g_dist);
+                        if best
+                            .as_ref()
+                            .is_none_or(|(bd, sl, gd, _)| key < (*bd, *sl, *gd))
+                        {
+                            let (x0, y0, x1, y1) = transformed_bbox(
+                                cursor_x,
+                                top,
+                                cursor_x + adv.max(1.5),
+                                bottom,
+                                item_ts,
+                            );
+                            *best = Some((
+                                b_dist,
+                                s_len,
+                                g_dist,
+                                PageRect {
+                                    page: page_index,
+                                    x: pt_f32(x0),
+                                    y: pt_f32(y0),
+                                    width: pt_f32((x1 - x0).max(1.5)),
+                                    height: pt_f32((y1 - y0).max(1.0)),
+                                },
+                            ));
+                        }
+                    }
+                    cursor_x += adv;
+                }
+            }
+            FrameItem::Shape(..)
+            | FrameItem::Image(..)
+            | FrameItem::Link(..)
+            | FrameItem::Tag(..) => {}
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive frame traversal carries query bounds"
+)]
+fn collect_range_rects(
+    world: &ProjectWorld,
+    target_id: FileId,
+    start_byte: usize,
+    end_byte: usize,
+    page_index: usize,
+    frame: &Frame,
+    ts: Transform,
+    text_out: &mut Vec<PageRect>,
+    fallback_out: &mut Vec<PageRect>,
+) {
+    for (pos, item) in frame.items() {
+        let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
+        match item {
+            FrameItem::Group(group) => {
+                collect_range_rects(
+                    world,
+                    target_id,
+                    start_byte,
+                    end_byte,
+                    page_index,
+                    &group.frame,
+                    item_ts.pre_concat(group.transform),
+                    text_out,
+                    fallback_out,
+                );
+            }
+            FrameItem::Text(text) => {
+                if text.glyphs.is_empty() {
+                    continue;
+                }
+                let metrics = text.font.metrics();
+                let ascender = metrics.ascender.at(text.size);
+                let descender = metrics.descender.at(text.size);
+                let raw_height = (ascender - descender).max(text.size);
+                let top = -ascender.to_pt();
+                let bottom = top + raw_height.to_pt();
+
+                let mut cursor_x = 0.0_f64;
+                let mut active: Option<(f64, f64)> = None;
+                for glyph in &text.glyphs {
+                    let adv = glyph.x_advance.at(text.size).to_pt();
+                    let span = glyph.span.0;
+                    let matches = span.id() == Some(target_id)
+                        && world.range(span).is_some_and(|range| {
+                            let glyph_byte =
+                                (range.start + usize::from(glyph.span.1)).min(range.end);
+                            glyph_byte >= start_byte && glyph_byte < end_byte
+                        });
+                    if matches {
+                        match &mut active {
+                            Some((_, gx1)) => *gx1 = cursor_x + adv,
+                            None => active = Some((cursor_x, cursor_x + adv)),
+                        }
+                    } else if let Some((gx0, gx1)) = active.take() {
+                        push_transformed_rect(page_index, gx0, top, gx1, bottom, item_ts, text_out);
+                    }
+                    cursor_x += adv;
+                }
+                if let Some((gx0, gx1)) = active {
+                    push_transformed_rect(page_index, gx0, top, gx1, bottom, item_ts, text_out);
+                }
+            }
+            FrameItem::Image(_, size, span) => {
+                if span.id() == Some(target_id)
+                    && world
+                        .range(*span)
+                        .is_some_and(|range| range.start < end_byte && range.end > start_byte)
+                {
+                    push_transformed_rect(
+                        page_index,
+                        0.0,
+                        0.0,
+                        size.x.to_pt().max(0.0),
+                        size.y.to_pt().max(0.0),
+                        item_ts,
+                        fallback_out,
+                    );
+                }
+            }
+            FrameItem::Shape(..) | FrameItem::Link(..) | FrameItem::Tag(..) => {}
+        }
+    }
+}
+
+fn push_transformed_rect(
+    page: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    ts: Transform,
+    out: &mut Vec<PageRect>,
+) {
+    let (min_x, min_y, max_x, max_y) = transformed_bbox(x0, y0, x1, y1, ts);
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if width > 0.0 && height > 0.0 {
+        out.push(PageRect {
+            page,
+            x: pt_f32(min_x),
+            y: pt_f32(min_y),
+            width: pt_f32(width),
+            height: pt_f32(height),
+        });
+    }
+}
+
+/// Merges adjacent/overlapping rects on the same page and visual line.
+fn merge_line_rects(mut rects: Vec<PageRect>) -> Vec<PageRect> {
+    if rects.is_empty() {
+        return rects;
+    }
+    rects.sort_by(|a, b| {
+        a.page
+            .cmp(&b.page)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.x.total_cmp(&b.x))
+    });
+
+    let mut merged: Vec<PageRect> = Vec::with_capacity(rects.len());
+    for rect in rects {
+        if let Some(prev) = merged.last_mut()
+            && prev.page == rect.page
+            && same_line(prev, &rect)
+            && horizontally_close(prev, &rect)
+        {
+            let x0 = prev.x.min(rect.x);
+            let y0 = prev.y.min(rect.y);
+            let x1 = (prev.x + prev.width).max(rect.x + rect.width);
+            let y1 = (prev.y + prev.height).max(rect.y + rect.height);
+            prev.x = x0;
+            prev.y = y0;
+            prev.width = x1 - x0;
+            prev.height = y1 - y0;
+            continue;
+        }
+        merged.push(rect);
+    }
+    merged
+}
+
+fn same_line(a: &PageRect, b: &PageRect) -> bool {
+    let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    let min_h = a.height.min(b.height).max(1.0);
+    overlap >= min_h * 0.45
+}
+
+fn horizontally_close(a: &PageRect, b: &PageRect) -> bool {
+    let line_h = a.height.max(b.height);
+    let gap = b.x - (a.x + a.width);
+    gap <= line_h * 0.75
+}
+
+struct GlyphBox {
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    path: String,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+/// Resolves a drag/text-selection range `(x1, y1)` → `(x2, y2)` on `page` back to
+/// a UTF-16 [`SourceRange`] in the underlying project source file.
+pub(crate) fn source_range_at(
+    world: &ProjectWorld,
+    document: Option<&PagedDocument>,
+    page: usize,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+) -> Option<SourceRange> {
+    let doc_page = document?.pages().get(page)?;
+    let mut glyphs = Vec::new();
+    collect_glyph_boxes(world, &doc_page.frame, Transform::identity(), &mut glyphs);
+    if glyphs.is_empty() {
+        return None;
+    }
+
+    let (px1, py1, px2, py2) = (f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2));
+    // Normalize into reading order (top-to-bottom, then left-to-right).
+    let (sx, sy, ex, ey) = if (py1 - py2).abs() <= 4.0 {
+        if px1 <= px2 {
+            (px1, py1, px2, py2)
+        } else {
+            (px2, py2, px1, py1)
+        }
+    } else if py1 < py2 {
+        (px1, py1, px2, py2)
+    } else {
+        (px2, py2, px1, py1)
+    };
+
+    let same_sel_line = {
+        let mid_line_h = glyphs
+            .iter()
+            .map(|g| g.y_max - g.y_min)
+            .fold(0.0_f64, f64::max)
+            .clamp(8.0, 24.0);
+        (ey - sy).abs() <= mid_line_h * 0.65
+    };
+
+    let selected: Vec<&GlyphBox> = glyphs
+        .iter()
+        .filter(|g| {
+            let cy = (g.y_min + g.y_max) * 0.5;
+            let gh = (g.y_max - g.y_min).max(1.0);
+            let pad = gh * 0.35;
+            if same_sel_line {
+                let target_y = (sy + ey) * 0.5;
+                cy >= g.y_min - pad
+                    && target_y >= g.y_min - pad
+                    && target_y <= g.y_max + pad
+                    && g.x_max >= sx
+                    && g.x_min <= ex
+            } else {
+                let on_first = sy >= g.y_min - pad && sy <= g.y_max + pad;
+                let on_last = ey >= g.y_min - pad && ey <= g.y_max + pad;
+                if on_first && on_last {
+                    g.x_max >= sx && g.x_min <= ex
+                } else if on_first {
+                    g.x_max >= sx
+                } else if on_last {
+                    g.x_min <= ex
+                } else {
+                    cy > sy && cy < ey
+                }
+            }
+        })
+        .collect();
+
+    if selected.is_empty() {
+        // Fall back to snapping the start/end points via `source_at`.
+        let (path, a) = source_at(world, document, page, x1, y1)?;
+        let (path2, b) = source_at(world, document, page, x2, y2).unwrap_or((path.clone(), a));
+        if path != path2 {
+            return Some(SourceRange {
+                path,
+                start: a,
+                end: a,
+            });
+        }
+        return Some(SourceRange {
+            path,
+            start: a.min(b),
+            end: a.max(b),
+        });
+    }
+
+    // Pick the file owning the most selected glyphs.
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for g in &selected {
+        *counts.entry(g.path.as_str()).or_insert(0) += 1;
+    }
+    let best_path = selected
+        .iter()
+        .map(|g| g.path.as_str())
+        .max_by_key(|p| counts[*p])?
+        .to_owned();
+
+    let mut min_byte = usize::MAX;
+    let mut max_byte = 0usize;
+    for g in selected.iter().filter(|g| g.path == best_path) {
+        min_byte = min_byte.min(g.byte_start);
+        max_byte = max_byte.max(g.byte_end);
+    }
+
+    let id = crate::file_id(&best_path).ok()?;
+    let Entry::Text(source, _) = world.files.get(&id)? else {
+        return None;
+    };
+    let text = source.text();
+    Some(SourceRange {
+        path: best_path,
+        start: byte_to_utf16(text, min_byte),
+        end: byte_to_utf16(text, max_byte.max(min_byte)),
+    })
+}
+
+pub(crate) fn next_char_end(text: &str, byte: usize, clamp_end: usize) -> usize {
+    let b = byte.min(text.len());
+    if !text.is_char_boundary(b) {
+        return b.min(clamp_end);
+    }
+    let ch_len = text[b..].chars().next().map_or(0, char::len_utf8);
+    (b + ch_len).min(clamp_end).max(b)
+}
+
+fn collect_glyph_boxes(
+    world: &ProjectWorld,
+    frame: &Frame,
+    ts: Transform,
+    out: &mut Vec<GlyphBox>,
+) {
+    for (pos, item) in frame.items() {
+        let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
+        match item {
+            FrameItem::Group(group) => {
+                collect_glyph_boxes(
+                    world,
+                    &group.frame,
+                    item_ts.pre_concat(group.transform),
+                    out,
+                );
+            }
+            FrameItem::Text(text) => {
+                let metrics = text.font.metrics();
+                let ascender = metrics.ascender.at(text.size);
+                let descender = metrics.descender.at(text.size);
+                let raw_height = (ascender - descender).max(text.size);
+                let top = -ascender.to_pt();
+                let bottom = top + raw_height.to_pt();
+                let mut cursor_x = 0.0_f64;
+
+                for (idx, glyph) in text.glyphs.iter().enumerate() {
+                    let adv = glyph.x_advance.at(text.size).to_pt();
+                    let span = glyph.span.0;
+                    if let Some(id) = span.id()
+                        && let rooted = id.get()
+                        && matches!(rooted.root(), VirtualRoot::Project)
+                        && let Some(Entry::Text(source, _)) = world.files.get(&id)
+                        && let Some(range) = world.range(span)
+                    {
+                        let byte_start = (range.start + usize::from(glyph.span.1)).min(range.end);
+                        let next_same_span_offset = text
+                            .glyphs
+                            .get(idx + 1)
+                            .filter(|n| n.span.0 == span)
+                            .map(|n| (range.start + usize::from(n.span.1)).min(range.end));
+                        let byte_end = match next_same_span_offset {
+                            Some(nb) if nb > byte_start => nb,
+                            Some(_) => range.end,
+                            None => next_char_end(source.text(), byte_start, range.end),
+                        };
+                        let (x_min, y_min, x_max, y_max) =
+                            transformed_bbox(cursor_x, top, cursor_x + adv, bottom, item_ts);
+                        out.push(GlyphBox {
+                            x_min,
+                            x_max,
+                            y_min,
+                            y_max,
+                            path: rooted.vpath().get_without_slash().to_owned(),
+                            byte_start,
+                            byte_end,
+                        });
+                    }
+                    cursor_x += adv;
+                }
+            }
+            FrameItem::Shape(..)
+            | FrameItem::Image(..)
+            | FrameItem::Link(..)
+            | FrameItem::Tag(..) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{FileContents, FontEntry, LiveCompiler};
@@ -670,5 +1229,90 @@ mod tests {
             hit.is_none(),
             "external package span should be ignored, got {hit:?}"
         );
+    }
+
+    #[test]
+    fn range_rects_and_source_range_at_roundtrip_single_and_multiline() {
+        let mut c = compiler();
+        let src = "#set page(width: 240pt, margin: 20pt)\n\n🦀 Alpha bravo charlie delta echo foxtrot golf hotel india juliett.\n\nSecond line phrase here.\n";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let compiled = c.compile();
+        assert!(compiled.ok, "{:?}", compiled.problems);
+
+        // Single-word range on line 1 (after astral emoji).
+        let word = "bravo";
+        let start_b = src.find(word).unwrap();
+        let start_u16 = src[..start_b].encode_utf16().count();
+        let end_u16 = src[..start_b + word.len()].encode_utf16().count();
+
+        let word_rects = c.range_rects("main.typ", start_u16, end_u16);
+        assert_eq!(
+            word_rects.len(),
+            1,
+            "expected 1 merged rect: {word_rects:?}"
+        );
+        let r = &word_rects[0];
+        assert_eq!(r.page, 0);
+        assert!(r.width > 10.0 && r.height > 5.0);
+
+        // Drag across the word (both forward and reversed order).
+        let forward = c
+            .source_range_at(
+                0,
+                r.x + 1.0,
+                r.y + r.height * 0.5,
+                r.x + r.width - 1.0,
+                r.y + r.height * 0.5,
+            )
+            .expect("expected forward source range");
+        assert_eq!(forward.path, "main.typ");
+        assert!(
+            forward.start <= start_u16 + 1 && forward.end >= end_u16 - 1,
+            "{forward:?} vs {start_u16}..{end_u16}"
+        );
+
+        let reverse = c
+            .source_range_at(
+                0,
+                r.x + r.width - 1.0,
+                r.y + r.height * 0.5,
+                r.x + 1.0,
+                r.y + r.height * 0.5,
+            )
+            .expect("expected reverse source range");
+        assert_eq!(reverse, forward);
+
+        // Multi-line range spanning wrapped paragraph.
+        let para_start_b = src.find("Alpha").unwrap();
+        let para_end_b = src.find("juliett").unwrap() + "juliett".len();
+        let para_u16_s = src[..para_start_b].encode_utf16().count();
+        let para_u16_e = src[..para_end_b].encode_utf16().count();
+        let para_rects = c.range_rects("main.typ", para_u16_s, para_u16_e);
+        assert!(
+            para_rects.len() >= 2,
+            "narrow page should wrap into >=2 line rects, got {para_rects:?}"
+        );
+        // Zero-width caret anchor still yields a slim box.
+        let caret = c.range_rects("main.typ", start_u16, start_u16);
+        assert_eq!(caret.len(), 1);
+        assert!(caret[0].width > 0.0);
+
+        // Multi-line selection from Alpha to Second line.
+        let last_start_b = src.find("phrase").unwrap();
+        let last_u16_s = src[..last_start_b].encode_utf16().count();
+        let last_u16_e = src[..last_start_b + "phrase".len()].encode_utf16().count();
+        let last_rect = &c.range_rects("main.typ", last_u16_s, last_u16_e)[0];
+        let span = c
+            .source_range_at(
+                0,
+                para_rects[0].x + 1.0,
+                para_rects[0].y + para_rects[0].height * 0.5,
+                last_rect.x + last_rect.width - 1.0,
+                last_rect.y + last_rect.height * 0.5,
+            )
+            .expect("expected multiline selection");
+        assert_eq!(span.path, "main.typ");
+        assert!(span.start <= para_u16_s + 1, "{span:?}");
+        assert!(span.end >= last_u16_e - 1, "{span:?}");
     }
 }

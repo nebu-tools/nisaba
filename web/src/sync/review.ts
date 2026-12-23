@@ -2,8 +2,8 @@
  * Tracked changes (`ins` / `del` rich-text marks), review views, and comment
  * threads (`threads` root map) over a project's Loro document (DESIGN.md §5).
  */
-import { Cursor, LoroList, LoroMap, type LoroDoc, type LoroText } from "loro-crdt"
-import type { View } from "../app/api.gen"
+import { UndoManager, Cursor, LoroList, LoroMap, type LoroDoc, type LoroText } from "loro-crdt"
+import type { View } from "../api/api.gen"
 import type { ProjectFile } from "./files"
 
 export const INSERTED = "ins"
@@ -18,6 +18,7 @@ export function configureTextStyles(doc: LoroDoc): void {
 }
 
 export interface MarkMeta {
+  opId?: string
   id: string
   author: string
   time: number
@@ -35,10 +36,21 @@ export function parseMark(value: unknown): MarkMeta | undefined {
   if (typeof value !== "string") return undefined
   try {
     const parsed = JSON.parse(value) as Partial<MarkMeta>
-    if (typeof parsed.id !== "string" || !parsed.id || typeof parsed.author !== "string" || !parsed.author || typeof parsed.time !== "number") {
+    if (
+      typeof parsed.id !== "string" ||
+      !parsed.id ||
+      typeof parsed.author !== "string" ||
+      !parsed.author ||
+      typeof parsed.time !== "number"
+    ) {
       return undefined
     }
-    return { id: parsed.id, author: parsed.author, time: parsed.time }
+    return {
+      ...(typeof parsed.opId === "string" && parsed.opId ? { opId: parsed.opId } : {}),
+      id: parsed.id,
+      author: parsed.author,
+      time: parsed.time,
+    }
   } catch {
     return undefined
   }
@@ -147,6 +159,7 @@ export function toProjectedOffset(proj: ProjectedText, originalOffset: number): 
 // ---- Tracked change spans & accept / reject -------------------------------
 
 export interface SuggestionSpan {
+  opId?: string
   id: string
   kind: "ins" | "del"
   author: string
@@ -182,6 +195,7 @@ export function listSuggestions(text: LoroText, fileId: string, filePath: string
       } else {
         const span: SuggestionSpan = {
           id: meta.id,
+          ...(meta.opId ? { opId: meta.opId } : {}),
           kind,
           author: meta.author,
           time: meta.time,
@@ -253,7 +267,7 @@ export function acceptAllSuggestions(doc: LoroDoc, files: ProjectFile[]): number
       count++
     }
   }
-  if (count > 0) doc.commit()
+  if (count > 0) doc.commit({ origin: "decision" })
   return count
 }
 
@@ -277,7 +291,7 @@ export function rejectAllSuggestions(doc: LoroDoc, files: ProjectFile[]): number
       count++
     }
   }
-  if (count > 0) doc.commit()
+  if (count > 0) doc.commit({ origin: "decision" })
   return count
 }
 
@@ -401,7 +415,7 @@ export function createThread(
   first.set("time", now)
   first.set("body", body)
   first.set("edited", false)
-  doc.commit()
+  doc.commit({ origin: "comment" })
   return id
 }
 
@@ -417,7 +431,7 @@ export function replyThread(doc: LoroDoc, threadId: string, author: string, body
   msg.set("time", now)
   msg.set("body", body)
   msg.set("edited", false)
-  doc.commit()
+  doc.commit({ origin: "comment" })
   return id
 }
 
@@ -431,7 +445,7 @@ export function editMessage(doc: LoroDoc, threadId: string, messageId: string, b
     if (m && typeof m.get === "function" && m.get("id") === messageId) {
       m.set("body", body)
       m.set("edited", true)
-      doc.commit()
+      doc.commit({ origin: "comment" })
       return true
     }
   }
@@ -442,6 +456,85 @@ export function setThreadResolved(doc: LoroDoc, threadId: string, resolved: bool
   const thread = doc.getMap("threads").get(threadId) as LoroMap | undefined
   if (!thread || typeof thread.set !== "function") return false
   thread.set("resolved", resolved)
-  doc.commit()
+  doc.commit({ origin: "comment" })
   return true
+}
+
+/** One step per decision, including split spans of a replacement. */
+export class Decisions {
+  private manager: UndoManager
+  private boundaries: { text: LoroText; cursor: Cursor; id: string; width: number }[] = []
+  constructor(private doc: LoroDoc) {
+    this.manager = new UndoManager(doc, {
+      mergeInterval: 0,
+      maxUndoSteps: 1,
+      excludeOriginPrefixes: ["cm:", "comment", "tree", "boundary"],
+    })
+  }
+  apply(files: ProjectFile[], action: "accept" | "reject", id?: string) {
+    const spans = allSuggestions(files)
+    const target = spans.find((s) => s.id === id)
+    const selected =
+      id === undefined
+        ? spans
+        : spans.filter(
+            (s) => s.id === id || (target?.opId && target.opId === s.opId && target.fileId === s.fileId && target.author === s.author),
+          )
+    if (!selected.length) return 0
+    // Loro's expand-after restores an insertion over later typing at its
+    // right edge. Remember its last character so undo can trim that tail.
+    this.boundaries = []
+    if (action === "accept")
+      for (const mark of selected) {
+        if (mark.kind !== "ins") continue
+        const text = files.find((f) => f.id === mark.fileId)?.text
+        const width = /[\uDC00-\uDFFF]$/.test(mark.text) ? 2 : 1
+        const cursor = text?.getCursor(mark.to - width, 0)
+        if (text && cursor) this.boundaries.push({ text, cursor, id: mark.id, width })
+      }
+    const erase = action === "accept" ? "del" : "ins"
+    for (const s of selected.filter((s) => s.kind !== erase)) {
+      files.find((f) => f.id === s.fileId)?.text?.unmark({ start: s.from, end: s.to }, s.kind)
+    }
+    for (const s of selected.filter((s) => s.kind === erase).sort((a, b) => b.from - a.from)) {
+      files.find((f) => f.id === s.fileId)?.text?.delete(s.from, s.to - s.from)
+    }
+    if (selected.length) this.doc.commit({ origin: "decision" })
+    return selected.length
+  }
+  get available() {
+    return this.manager.canUndo()
+  }
+  undo() {
+    if (!this.available || !this.manager.undo()) return false
+    for (const { text, cursor, id, width } of this.boundaries) {
+      const pos = this.doc.getCursorPos(cursor)
+      if (!pos) continue
+      const end = pos.offset + width
+      const mark = listSuggestions(text, "", "").find((s) => s.id === id && s.from < end && s.to > end)
+      if (mark) text.unmark({ start: end, end: mark.to }, INSERTED)
+    }
+    this.doc.commit({ origin: "boundary" })
+    this.boundaries = []
+    return true
+  }
+  destroy() {
+    this.manager.free()
+  }
+}
+
+/** Only an explicit operation shared by both kinds creates a replacement. */
+export function groupSuggestions(spans: SuggestionSpan[]) {
+  const byOperation = new Map<string, SuggestionSpan[]>()
+  for (const s of spans) {
+    const key = JSON.stringify([s.fileId, s.author, s.opId ?? null, s.opId ? null : s.id])
+    const group = byOperation.get(key) ?? []
+    group.push(s)
+    byOperation.set(key, group)
+  }
+  return Array.from(byOperation.values(), (parts) => {
+    const first = parts[0]!
+    const kind = first.opId && parts.some((p) => p.kind !== first.kind) ? ("replace" as const) : first.kind
+    return { id: first.id, kind, parts }
+  })
 }

@@ -9,9 +9,9 @@ import { readFileSync } from "node:fs"
 import { LoroDoc, LoroMap, LoroText } from "loro-crdt/nodejs"
 import { beforeAll, describe, expect, it, vi } from "vitest"
 import { JsLiveCompiler, initSync } from "../wasm-generated/nisaba_compile_wasm.js"
-import { applyFile, type FileMessage } from "./apply"
+import { applyFile, type FileMessage } from "../compiler/apply"
 import { Feed, type FileState, fileStates } from "./feed"
-import type { Compiled, ToWorker } from "./messages"
+import type { Compiled, ToWorker } from "../compiler/protocol"
 
 // The feed reads the document through sync/files.ts, which loads Loro; Node uses its own build.
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
@@ -29,8 +29,7 @@ function compile(compiler: JsLiveCompiler): Compiled {
   for (;;) {
     const result = JSON.parse(compiler.compile()) as Compiled
     if (result.missing_fonts.length === 0) return result
-    for (const i of result.missing_fonts)
-      compiler.add_font(i, readFileSync(here(`../../public/fonts/${catalogue[i]!.file}`)))
+    for (const i of result.missing_fonts) compiler.add_font(i, readFileSync(here(`../../public/fonts/${catalogue[i]!.file}`)))
   }
 }
 
@@ -107,26 +106,26 @@ describe("preview and export", () => {
     const part = addText(doc, "part.typ", "Part one.")
     const live = preview(doc)
 
-    const first = (await live.compile())
+    const first = await live.compile()
     expect(first.ok).toBe(true)
     expect(outcome(first)).toEqual(outcome(exported(fileStates(doc))))
 
     // Rename: the old path must be gone from the preview too.
     part.set("path", "renamed.typ")
     doc.commit()
-    const afterRename = outcome((await live.compile()))
+    const afterRename = outcome(await live.compile())
     expect(afterRename.ok).toBe(false)
     expect(afterRename.errors.join()).toMatch(/part\.typ/)
     expect(afterRename).toEqual(outcome(exported(fileStates(doc))))
 
     // Point main.typ at the new name: both compile again.
     addText(doc, "main.typ", '#include "renamed.typ"\n= Title')
-    expect(outcome((await live.compile()))).toEqual(outcome(exported(fileStates(doc))))
+    expect(outcome(await live.compile())).toEqual(outcome(exported(fileStates(doc))))
 
     // Delete the included file.
     doc.getMap("files").delete("id-part.typ")
     doc.commit()
-    const afterDelete = outcome((await live.compile()))
+    const afterDelete = outcome(await live.compile())
     expect(afterDelete.ok).toBe(false)
     expect(afterDelete).toEqual(outcome(exported(fileStates(doc))))
   })
@@ -211,4 +210,48 @@ describe("preview and export over generated sequences", () => {
       }
     }
   }, 120_000)
+})
+
+it("reads semantic blocks, source geometry and both review PDFs from the same real layout", async () => {
+  const { answer, readingBlocks } = await import("../compiler/wasm")
+  expect(readingBlocks({})).toEqual([])
+  const compiler = new JsLiveCompiler("paper/manuscript/main.typ", fontsJson)
+  try {
+    const path = compiler.entry()
+    compiler.write_text(path, "= A heading\n\nReview this paragraph.")
+    expect(compile(compiler).ok).toBe(true)
+    const blocks = readingBlocks(compiler)
+    expect(
+      blocks.some(
+        (b) =>
+          b.kind === "heading" &&
+          b.segments
+            .map((s) => s.text)
+            .join("")
+            .includes("heading"),
+      ),
+    ).toBe(true)
+    expect(answer(compiler, { type: "range-rects", path, start: 13, end: 19 })).toMatchObject([{ page: 0 }])
+    const comments = JSON.stringify([
+      {
+        id: "1",
+        path,
+        start_utf16: 13,
+        end_utf16: 19,
+        quote: "Review",
+        author: "Reviewer",
+        resolved: false,
+        messages: [{ author: "Reviewer", time_iso: "2026-01-02T00:00:00Z", body: "Comment" }],
+      },
+    ])
+    for (const bytes of [
+      answer(compiler, { type: "pdf-annotated", comments }),
+      answer(compiler, { type: "pdf-rendered-review", comments, suggestions: "[]", annotations: true }),
+    ]) {
+      expect(bytes).toBeInstanceOf(Uint8Array)
+      expect(new TextDecoder().decode((bytes as Uint8Array).slice(0, 4))).toBe("%PDF")
+    }
+  } finally {
+    compiler.free()
+  }
 })

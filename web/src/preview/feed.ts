@@ -35,10 +35,10 @@
  * background fetch of a skipped asset that arrives calls `changed`.
  */
 import type { LoroDoc } from "loro-crdt"
-import type { View } from "../app/api.gen"
+import type { View } from "../api/api.gen"
 import { projectFiles, type FileIndex } from "../sync/files"
 import { textInView } from "../sync/review"
-import type { FromWorker, ToWorker } from "./messages"
+import type { FromWorker, ToWorker } from "../compiler/protocol"
 
 /** One file as the document holds it now. */
 export interface FileState {
@@ -50,7 +50,9 @@ export interface FileState {
 /** The files of a document as the feed compares them. */
 export function fileStates(doc: LoroDoc, view: View = "written"): FileState[] {
   return projectFiles(doc).map((f) =>
-    f.text ? { path: f.path, text: view === "written" ? f.text.toString() : textInView(f.text, view) } : { path: f.path, ...(f.hash ? { hash: f.hash } : {}) },
+    f.text
+      ? { path: f.path, text: view === "written" ? f.text.toString() : textInView(f.text, view) }
+      : { path: f.path, ...(f.hash ? { hash: f.hash } : {}) },
   )
 }
 
@@ -82,8 +84,6 @@ export function indexStates(index: FileIndex, view: View = "written"): FileState
 export interface FeedHost {
   /** The project's files now. */
   files(): FileState[]
-  /** Optional `[id, csl_json]` pairs from the Loro `references` map. */
-  references?(): [string, string][]
   /** Sends a message to the current worker. */
   post(msg: ToWorker): void
   /** Terminates the worker and starts a fresh one. */
@@ -120,8 +120,6 @@ export class Feed {
   private dirty = false
   private id = 0
   private readonly sent = new Map<string, Sent>()
-  /** Last serialized `references` entries sent to the worker (`undefined` when none/unsent). */
-  private sentRefs: string | undefined
   private readonly assets = new Map<string, Uint8Array>()
   /** Assets whose last fetch failed; the next compile runs without them. */
   private readonly skipped = new Set<string>()
@@ -152,20 +150,29 @@ export class Feed {
    * layout or page of an older one, as from a worker that was replaced or a
    * compile the watchdog gave up on, must not reach the screen. */
   accepts(msg: FromWorker): boolean {
-    if (
-      msg.type === "loading" ||
-      msg.type === "pdf" ||
-      msg.type === "fetched" ||
-      msg.type === "import-refs" ||
-      msg.type === "extract-bib" ||
-      msg.type === "source-at" ||
-      msg.type === "preview-at"
-    )
+    if (msg.type === "loading" || msg.type === "answer" || msg.type === "pdf" || msg.type === "source-at" || msg.type === "preview-at")
       return true
     return msg.type === "failed" || msg.id === this.id
   }
 
-  /** Call after any change to the document. */
+  /** Seed a new IDE worker with the assets in the current layout. */
+  replayAssets(post: (msg: Extract<ToWorker, { type: "bytes" }>) => void): void {
+    for (const [path, file] of this.sent) {
+      if (file.kind !== "asset") continue
+      const bytes = this.assets.get(file.hash)
+      if (bytes) post({ type: "bytes", path, hash: file.hash, bytes })
+    }
+  }
+
+  replay() {
+    this.host.clearTimer(this.watchdog)
+    this.host.clearTimer(this.retryTimer)
+    for (const a of this.aborts) a.abort()
+    this.sent.clear()
+    this.host.restart()
+    this.current = { kind: "idle" }
+    this.changed()
+  }
   changed(): void {
     if (this.current.kind === "failed") this.retry()
     else this.compile()
@@ -228,10 +235,6 @@ export class Feed {
       } else if (file.hash !== undefined) {
         if (held.kind !== "asset" || held.hash !== file.hash) return true
       }
-    }
-    if (this.host.references && !files.some((f) => f.path === "references.yml")) {
-      const nextRefs = JSON.stringify(this.host.references())
-      if (nextRefs !== (this.sentRefs ?? "[]")) return true
     }
     return false
   }
@@ -301,17 +304,6 @@ export class Feed {
         } else missing.push(file.hash)
       }
     }
-    if (this.host.references) {
-      if (present.has("references.yml")) {
-        this.sentRefs = undefined
-      } else {
-        const nextRefs = JSON.stringify(this.host.references())
-        if (nextRefs !== (this.sentRefs ?? "[]")) {
-          this.sentRefs = nextRefs
-          this.host.post({ type: "references", entriesJson: nextRefs })
-        }
-      }
-    }
     if (missing.length > 0) {
       this.fetch(missing)
       return
@@ -352,7 +344,7 @@ export class Feed {
     // A fetch that ends after a failure and a retry is not the current one.
     const id = ++this.fetches
     this.current = { kind: "fetching", id }
-    const current = (): boolean => this.current.kind === "fetching" && this.current.id === id
+    const current = (): boolean => !this.stopped && this.current.kind === "fetching" && this.current.id === id
     const unique = [...new Set(hashes)]
     const failed: string[] = []
     Promise.all(unique.map((hash) => this.load(hash).catch((error: unknown) => (failed.push(hash), Promise.reject(error))))).then(
@@ -389,7 +381,6 @@ export class Feed {
     if (this.current.kind === "fetching") for (const abort of this.aborts) abort.abort()
     this.host.restart()
     this.sent.clear()
-    this.sentRefs = undefined
     this.dirty = false
     const attempt = this.attempt++
     this.current = { kind: "failed", message, attempt }

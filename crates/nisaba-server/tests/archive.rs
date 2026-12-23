@@ -27,7 +27,7 @@ fn read_zip_map(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
         let mut entry = archive.by_index(i).unwrap();
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
-        map.insert(entry.name().to_owned(), buf);
+        map.insert(entry.name().unwrap().into_owned(), buf);
     }
     map
 }
@@ -87,7 +87,11 @@ async fn populate_rich_project(
             "files": [
                 {
                     "path": "main.typ",
-                    "text": "= Tide Guide\n\nBarnacles live on coastal rocks @smith2020.\n\n#image(\"figures/dot.png\")\n\n#bibliography(\"references.yml\")\n"
+                    "text": "= Tide Guide\n\nBarnacles live on coastal rocks @smith2020.\n\n#image(\"figures/dot.png\")\n\n#bibliography(\"refs.bib\")\n"
+                },
+                {
+                    "path": "refs.bib",
+                    "text": "@article{smith2020,\n  author = {Smith, Alice},\n  title = {Coastal Barnacles},\n  year = {2020},\n}\n"
                 }
             ]
         }))
@@ -213,7 +217,6 @@ async fn export_with_and_without_history_and_standalone_compile() {
     assert!(entries.contains_key("nisaba.json"));
     assert!(entries.contains_key("files/main.typ"));
     assert!(entries.contains_key("files/figures/dot.png"));
-    assert!(entries.contains_key("files/references.yml"));
     assert!(entries.contains_key("references.json"));
     assert!(entries.contains_key("comments.json"));
     assert!(entries.contains_key("history.loro"));
@@ -246,9 +249,11 @@ async fn export_with_and_without_history_and_standalone_compile() {
         let Some(rel) = path.strip_prefix("files/") else {
             continue;
         };
-        let is_text = std::path::Path::new(rel)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("typ") || ext.eq_ignore_ascii_case("yml"));
+        let is_text = std::path::Path::new(rel).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("typ")
+                || ext.eq_ignore_ascii_case("yml")
+                || ext.eq_ignore_ascii_case("bib")
+        });
         if is_text {
             compiler.write(
                 rel,
@@ -282,7 +287,6 @@ async fn export_with_and_without_history_and_standalone_compile() {
     assert!(entries_no_hist.contains_key("nisaba.json"));
     assert!(entries_no_hist.contains_key("files/main.typ"));
     assert!(entries_no_hist.contains_key("files/figures/dot.png"));
-    assert!(entries_no_hist.contains_key("files/references.yml"));
     assert!(entries_no_hist.contains_key("references.json"));
     assert!(entries_no_hist.contains_key("comments.json"));
 }

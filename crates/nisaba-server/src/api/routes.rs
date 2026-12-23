@@ -1,33 +1,35 @@
 //! Every route of the HTTP API, as data.
 //!
-//! [`ROUTES`] is what the API description is made from, and the router
-//! registers its handlers by these entries ([`crate::http::router`]), so a
-//! route cannot exist without being described. The integration test
-//! `every_route_answers_as_described` walks this table against the real
-//! binary.
+//! [`ROUTES`] is what the `OpenAPI` 3.1 description is made from, and the
+//! router registers its handlers by these entries ([`crate::http::router`]),
+//! so a route cannot exist without being described.
 
-use schemars::{JsonSchema, Schema, SchemaGenerator};
+use utoipa::ToSchema;
+use utoipa::openapi::{RefOr, Schema};
 
 use super::types::{
-    AcceptInvitation, AcceptedInvitation, AccountChange, AdminFonts, AdminOidc, AdminPackages,
-    ApiError, ArchiveQuery, AssetAdded, AssetQuery, CachedPackage, Checkpoint, CheckpointDetail,
-    CheckpointRestoreResult, CompletePasswordReset, CreatedInvitation, Credentials, ErrorCode,
-    ExportQuery, FileEntry, Health, ImportProjectQuery, Invitation, InvitationInfo, Member,
-    NewAccount, NewCheckpoint, NewInvitation, NewMember, NewProject, OidcCallbackQuery,
-    OidcStartQuery, OidcUpdate, PackageAddRequest, PasswordChange, PasswordResetInfo,
-    PasswordResetLink, Project, ProjectChange, RoleChange, Session, SetupRequest, SyncQuery, User,
+    AcceptInvitation, AcceptedInvitation, AccountChange, AdminFonts, AdminPackages, ApiError,
+    ArchiveQuery, AssetAdded, AssetQuery, CachedPackage, Checkpoint, CheckpointDetail,
+    CheckpointRestoreResult, CompletePasswordReset, CreatedInvitation, Credentials,
+    DiskReconcileRequest, DiskReconcileResult, DiskStatus, ErrorCode, ExportQuery, FileEntry,
+    Health, ImportProjectQuery, Invitation, InvitationInfo, JoinShareRequest, JoinedShare, Member,
+    NewAccount, NewCheckpoint, NewInvitation, NewMember, NewProject, NewShareLink,
+    PackageAddRequest, PasswordChange, PasswordResetInfo, PasswordResetLink, Project,
+    ProjectChange, RoleChange, Session, SetupRequest, ShareLink, ShareLinkPublicInfo, SyncQuery,
+    User,
 };
+use crate::limits::{MAX_ASSET, MAX_BODY, MAX_IMPORT};
 
 /// Who may call a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
     /// Anyone.
     Anyone,
-    /// A signed-in person.
+    /// A signed-in person (or guest on allowed project routes).
     Session,
-    /// A member of the project in the path, in any role.
+    /// A member of the project in the path, or a guest granted that project.
     Member,
-    /// An owner or editor of the project in the path.
+    /// An owner or editor of the project in the path, or an editor guest.
     Editor,
     /// An owner of the project in the path.
     Owner,
@@ -49,11 +51,12 @@ impl Auth {
     }
 }
 
-/// A named JSON type of the API.
+/// A named JSON type of the API backed by `utoipa`.
 #[derive(Clone, Copy)]
 pub struct Type {
     pub name: &'static str,
-    pub schema: fn(&mut SchemaGenerator) -> Schema,
+    pub schema: fn() -> RefOr<Schema>,
+    pub register: fn(&mut Vec<(String, RefOr<Schema>)>),
 }
 
 impl std::fmt::Debug for Type {
@@ -62,8 +65,13 @@ impl std::fmt::Debug for Type {
     }
 }
 
-fn schema_of<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
-    generator.subschema_for::<T>()
+fn schema_of<T: ToSchema>() -> RefOr<Schema> {
+    T::schema()
+}
+
+fn register_of<T: ToSchema>(out: &mut Vec<(String, RefOr<Schema>)>) {
+    out.push((T::name().into_owned(), T::schema()));
+    T::schemas(out);
 }
 
 macro_rules! ty {
@@ -71,6 +79,7 @@ macro_rules! ty {
         Type {
             name: stringify!($t),
             schema: schema_of::<$t>,
+            register: register_of::<$t>,
         }
     };
 }
@@ -79,64 +88,42 @@ macro_rules! ty {
 #[derive(Debug, Clone, Copy)]
 pub enum Body {
     None,
-    /// JSON of this type, at most `max` bytes.
-    Json {
-        ty: Type,
-        max: usize,
-    },
-    /// Raw bytes, at most `max`.
-    Bytes {
-        max: usize,
-    },
+    Json { ty: Type, max: usize },
+    Bytes { max: usize },
 }
 
 /// What a successful answer carries.
 #[derive(Debug, Clone, Copy)]
 pub enum Reply {
-    /// No body.
     Empty,
     Json(Type),
-    /// A JSON array of this type.
     List(Type),
-    /// Bytes of this media type.
     Bytes(&'static str),
-    /// A WebSocket upgrade.
     Upgrade,
 }
 
 /// One route.
 #[derive(Debug, Clone, Copy)]
 pub struct Route {
-    /// A stable name, the `operationId` of the description.
     pub id: &'static str,
     pub method: &'static str,
-    /// The path with `{param}` segments, as axum writes it.
     pub path: &'static str,
     pub summary: &'static str,
     pub auth: Auth,
     pub query: Option<Type>,
     pub body: Body,
-    /// The success status and what it carries. Further successful answers
-    /// are in `also`.
     pub ok: (u16, Reply),
     pub also: &'static [(u16, Reply)],
-    /// The error codes this route sends beyond those its auth, body and
-    /// method imply ([`Route::error_codes`]).
     pub errors: &'static [ErrorCode],
-    /// A valid JSON body, for the description and the conformance test.
     pub example: Option<&'static str>,
 }
 
-use crate::limits::{MAX_ASSET, MAX_BODY, MAX_IMPORT};
-
 impl Route {
-    /// Whether this route changes state, so that it needs the Origin header.
     #[must_use]
     pub fn changes_state(&self) -> bool {
         !matches!(self.method, "GET" | "HEAD")
     }
 
-    /// Every error code this route may answer with.
     #[must_use]
     pub fn error_codes(&self) -> Vec<ErrorCode> {
         let mut codes = vec![ErrorCode::Internal];
@@ -177,8 +164,7 @@ pub const ROUTES: &[Route] = &[
         id: "health",
         method: "GET",
         path: "/api/health",
-        summary: "Whether the server can read its database. Answers 503 with the same body \
-                  while it cannot, and while it stops.",
+        summary: "Whether the server can read its database. Answers 503 with the same body while it cannot, and while it stops.",
         auth: Anyone,
         query: None,
         body: Body::None,
@@ -191,9 +177,7 @@ pub const ROUTES: &[Route] = &[
         id: "session",
         method: "GET",
         path: "/api/session",
-        summary: "The signed-in person and whether setup is needed. Moves the session's end \
-                  forward, at most once a day, and sends the cookie again when it does. The \
-                  client calls this when it starts and at least once a day while it stays open.",
+        summary: "The signed-in person, active guest session, and whether first-run setup is needed.",
         auth: Anyone,
         query: None,
         body: Body::None,
@@ -240,8 +224,7 @@ pub const ROUTES: &[Route] = &[
         id: "logout",
         method: "POST",
         path: "/api/logout",
-        summary: "Ends this session and closes its sync sockets with 4401. Works without a \
-                  session too.",
+        summary: "Ends this session and closes its sync sockets with 4401. Works without a session too.",
         auth: Anyone,
         query: None,
         body: Body::None,
@@ -254,8 +237,7 @@ pub const ROUTES: &[Route] = &[
         id: "logout_everywhere",
         method: "POST",
         path: "/api/logout-everywhere",
-        summary: "Ends every session of the account, this one too, and closes their sync \
-                  sockets with 4401.",
+        summary: "Ends every session of the account and closes their sync sockets with 4401.",
         auth: Auth::Session,
         query: None,
         body: Body::None,
@@ -284,9 +266,7 @@ pub const ROUTES: &[Route] = &[
         id: "password_change",
         method: "POST",
         path: "/api/account/password",
-        summary: "Changes the password. Every other session of the account ends and its sync \
-                  sockets close with 4401; this session stays. A wrong current password counts \
-                  as a failed sign-in.",
+        summary: "Changes the password. Every other session ends (4401); this session stays.",
         auth: Auth::Session,
         query: None,
         body: Body::Json {
@@ -338,9 +318,7 @@ pub const ROUTES: &[Route] = &[
         id: "user_delete",
         method: "DELETE",
         path: "/api/admin/users/{user}",
-        summary: "Deletes an account, its sessions and its memberships. Its sync sockets close \
-                  with 4401. Refused while it is the only owner of a project, or the last \
-                  administrator.",
+        summary: "Deletes an account, its sessions and its memberships. Its sync sockets close with 4401.",
         auth: Admin,
         query: None,
         body: Body::None,
@@ -379,8 +357,7 @@ pub const ROUTES: &[Route] = &[
         id: "password_reset_complete",
         method: "POST",
         path: "/api/password-resets/{token}",
-        summary: "Consumes a password-reset link, sets a new password, ends all existing sessions \
-                  and sync sockets (4401), and starts a fresh session.",
+        summary: "Consumes a password-reset link, sets a new password, ends all existing sessions (4401), and starts a fresh session.",
         auth: Anyone,
         query: None,
         body: Body::Json {
@@ -397,79 +374,6 @@ pub const ROUTES: &[Route] = &[
             E::Busy,
         ],
         example: Some(r#"{"password":"new barnacle tide"}"#),
-    },
-    Route {
-        id: "admin_oidc_get",
-        method: "GET",
-        path: "/api/admin/oidc",
-        summary: "Reads OIDC single sign-on settings without revealing the client secret.",
-        auth: Admin,
-        query: None,
-        body: Body::None,
-        ok: (200, Reply::Json(ty!(AdminOidc))),
-        also: &[],
-        errors: &[],
-        example: None,
-    },
-    Route {
-        id: "admin_oidc_put",
-        method: "PUT",
-        path: "/api/admin/oidc",
-        summary: "Configures or updates OIDC single sign-on. Omit client_secret to keep an \
-                  existing secret or configure a public PKCE client; pass an empty string to \
-                  clear a saved secret.",
-        auth: Admin,
-        query: None,
-        body: Body::Json {
-            ty: ty!(OidcUpdate),
-            max: MAX_BODY,
-        },
-        ok: (200, Reply::Json(ty!(AdminOidc))),
-        also: &[],
-        errors: &[E::InvalidField],
-        example: Some(
-            r#"{"issuer":"https://idp.example.org","client_id":"nisaba","client_secret":"secret-value","open_signup":false}"#,
-        ),
-    },
-    Route {
-        id: "admin_oidc_delete",
-        method: "DELETE",
-        path: "/api/admin/oidc",
-        summary: "Disables OIDC single sign-on and clears its stored settings.",
-        auth: Admin,
-        query: None,
-        body: Body::None,
-        ok: (204, Reply::Empty),
-        also: &[],
-        errors: &[],
-        example: None,
-    },
-    Route {
-        id: "oidc_start",
-        method: "GET",
-        path: "/api/oidc/start",
-        summary: "Starts OIDC authorization code + PKCE sign-in by redirecting to the identity \
-                  provider.",
-        auth: Anyone,
-        query: Some(ty!(OidcStartQuery)),
-        body: Body::None,
-        ok: (302, Reply::Empty),
-        also: &[],
-        errors: &[],
-        example: None,
-    },
-    Route {
-        id: "oidc_callback",
-        method: "GET",
-        path: "/api/oidc/callback",
-        summary: "Completes OIDC sign-in after redirect from the identity provider.",
-        auth: Anyone,
-        query: Some(ty!(OidcCallbackQuery)),
-        body: Body::None,
-        ok: (302, Reply::Empty),
-        also: &[],
-        errors: &[],
-        example: None,
     },
     Route {
         id: "admin_packages_list",
@@ -532,6 +436,35 @@ pub const ROUTES: &[Route] = &[
         example: None,
     },
     Route {
+        id: "share_link_get",
+        method: "GET",
+        path: "/api/share/{token}",
+        summary: "Public info for an active share link, or 404 if unknown or revoked.",
+        auth: Anyone,
+        query: None,
+        body: Body::None,
+        ok: (200, Reply::Json(ty!(ShareLinkPublicInfo))),
+        also: &[],
+        errors: &[E::NotFound],
+        example: None,
+    },
+    Route {
+        id: "share_link_join",
+        method: "POST",
+        path: "/api/share/{token}/join",
+        summary: "Joins a project via an active share link as a named guest session.",
+        auth: Anyone,
+        query: None,
+        body: Body::Json {
+            ty: ty!(JoinShareRequest),
+            max: MAX_BODY,
+        },
+        ok: (200, Reply::Json(ty!(JoinedShare))),
+        also: &[],
+        errors: &[E::NotFound, E::InvalidField],
+        example: Some(r#"{"name":"Reviewer"}"#),
+    },
+    Route {
         id: "projects_list",
         method: "GET",
         path: "/api/projects",
@@ -592,7 +525,7 @@ pub const ROUTES: &[Route] = &[
         id: "project_update",
         method: "PATCH",
         path: "/api/projects/{project}",
-        summary: "Renames a project.",
+        summary: "Updates a project's name, entrypoint, and/or linked disk path.",
         auth: Owner,
         query: None,
         body: Body::Json {
@@ -608,8 +541,7 @@ pub const ROUTES: &[Route] = &[
         id: "project_delete",
         method: "DELETE",
         path: "/api/projects/{project}",
-        summary: "Deletes a project: its document, history, memberships and the asset files no \
-                  other project holds. Its sync sockets close with 4004.",
+        summary: "Deletes a project and closes its sync sockets with 4004.",
         auth: Owner,
         query: None,
         body: Body::None,
@@ -622,8 +554,7 @@ pub const ROUTES: &[Route] = &[
         id: "project_archive",
         method: "GET",
         path: "/api/projects/{project}/archive.zip",
-        summary: "Downloads the project as a `.zip` archive containing `nisaba.json`, `files/`, \
-                  `references.json`, `comments.json`, and optionally `history.loro`.",
+        summary: "Downloads the project as a `.zip` archive.",
         auth: M,
         query: Some(ty!(ArchiveQuery)),
         body: Body::None,
@@ -636,9 +567,7 @@ pub const ROUTES: &[Route] = &[
         id: "project_replace_import",
         method: "POST",
         path: "/api/projects/{project}/import",
-        summary: "Replaces an existing project's document from a `.zip` archive after saving a \
-                  pre-import checkpoint, bumping the project's epoch, and closing open sync \
-                  sockets with 4409.",
+        summary: "Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint.",
         auth: Owner,
         query: None,
         body: Body::Bytes { max: MAX_IMPORT },
@@ -648,10 +577,81 @@ pub const ROUTES: &[Route] = &[
         example: None,
     },
     Route {
+        id: "share_links_list",
+        method: "GET",
+        path: "/api/projects/{project}/share-links",
+        summary: "Lists active revocable share links for the project with guest counts.",
+        auth: Owner,
+        query: None,
+        body: Body::None,
+        ok: (200, Reply::List(ty!(ShareLink))),
+        also: &[],
+        errors: &[],
+        example: None,
+    },
+    Route {
+        id: "share_link_create",
+        method: "POST",
+        path: "/api/projects/{project}/share-links",
+        summary: "Creates a new revocable share link for the project.",
+        auth: Owner,
+        query: None,
+        body: Body::Json {
+            ty: ty!(NewShareLink),
+            max: MAX_BODY,
+        },
+        ok: (201, Reply::Json(ty!(ShareLink))),
+        also: &[],
+        errors: &[E::InvalidField],
+        example: Some(r#"{"role":"commenter","label":"External reviewers"}"#),
+    },
+    Route {
+        id: "share_link_revoke",
+        method: "DELETE",
+        path: "/api/projects/{project}/share-links/{link}",
+        summary: "Revokes a share link, removes its guest sessions, and closes guest sync sockets with 4004.",
+        auth: Owner,
+        query: None,
+        body: Body::None,
+        ok: (204, Reply::Empty),
+        also: &[],
+        errors: &[],
+        example: None,
+    },
+    Route {
+        id: "disk_status",
+        method: "GET",
+        path: "/api/projects/{project}/disk/status",
+        summary: "Compares live Loro files against the project's workspace directory on disk.",
+        auth: M,
+        query: None,
+        body: Body::None,
+        ok: (200, Reply::Json(ty!(DiskStatus))),
+        also: &[],
+        errors: &[],
+        example: None,
+    },
+    Route {
+        id: "disk_reconcile",
+        method: "POST",
+        path: "/api/projects/{project}/disk/reconcile",
+        summary: "Creates a safety checkpoint and reconciles selected disk changes into the live Loro document.",
+        auth: Editor,
+        query: None,
+        body: Body::Json {
+            ty: ty!(DiskReconcileRequest),
+            max: MAX_BODY,
+        },
+        ok: (200, Reply::Json(ty!(DiskReconcileResult))),
+        also: &[],
+        errors: &[E::InvalidField, E::ProjectFull, E::TryAgain, E::StorageFull],
+        example: Some(r#"{"resolutions":[{"path":"main.typ","action":"use_disk"}]}"#),
+    },
+    Route {
         id: "members_list",
         method: "GET",
         path: "/api/projects/{project}/members",
-        summary: "The members of a project, sorted by name.",
+        summary: "Members and active share-link guests of a project, sorted by name.",
         auth: M,
         query: None,
         body: Body::None,
@@ -664,8 +664,7 @@ pub const ROUTES: &[Route] = &[
         id: "member_add",
         method: "POST",
         path: "/api/projects/{project}/members",
-        summary: "Adds the account with this email to the project. An email with no account \
-                  is an invalid field.",
+        summary: "Adds the account with this email to the project.",
         auth: Owner,
         query: None,
         body: Body::Json {
@@ -681,8 +680,7 @@ pub const ROUTES: &[Route] = &[
         id: "member_update",
         method: "PATCH",
         path: "/api/projects/{project}/members/{user}",
-        summary: "Changes a member's role. A member who can no longer write has their sync \
-                  sockets closed with 4003; one who now may write can do so at once.",
+        summary: "Changes a member's role.",
         auth: Owner,
         query: None,
         body: Body::Json {
@@ -698,8 +696,7 @@ pub const ROUTES: &[Route] = &[
         id: "member_remove",
         method: "DELETE",
         path: "/api/projects/{project}/members/{user}",
-        summary: "Removes a member: an owner removes anyone, any member removes themself. Their \
-                  sync sockets to the project close with 4004.",
+        summary: "Removes a member from a project and closes their sync sockets with 4004.",
         auth: M,
         query: None,
         body: Body::None,
@@ -754,7 +751,7 @@ pub const ROUTES: &[Route] = &[
         id: "invitation_get",
         method: "GET",
         path: "/api/invitations/{token}",
-        summary: "Public metadata for an invitation link: project name, role, expiry and status.",
+        summary: "Public metadata for an invitation link.",
         auth: Anyone,
         query: None,
         body: Body::None,
@@ -767,8 +764,7 @@ pub const ROUTES: &[Route] = &[
         id: "invitation_accept",
         method: "POST",
         path: "/api/invitations/{token}/accept",
-        summary: "Consumes a single-use invitation link: joins as the signed-in user, or \
-                  registers/signs in a local account and joins the project.",
+        summary: "Consumes a single-use invitation link.",
         auth: Anyone,
         query: None,
         body: Body::Json {
@@ -835,8 +831,7 @@ pub const ROUTES: &[Route] = &[
         id: "checkpoint_get",
         method: "GET",
         path: "/api/projects/{project}/checkpoints/{checkpoint}",
-        summary: "The project's files at a checkpoint and how each file differs from the current \
-                  state.",
+        summary: "The project's files at a checkpoint and how each file differs from the current state.",
         auth: M,
         query: None,
         body: Body::None,
@@ -849,8 +844,7 @@ pub const ROUTES: &[Route] = &[
         id: "checkpoint_restore",
         method: "POST",
         path: "/api/projects/{project}/checkpoints/{checkpoint}/restore",
-        summary: "Saves a safety checkpoint of the current state and restores the project to the \
-                  chosen checkpoint as one live update without rewinding history.",
+        summary: "Saves a safety checkpoint and restores the project to the chosen checkpoint.",
         auth: Editor,
         query: None,
         body: Body::None,
@@ -868,8 +862,7 @@ pub const ROUTES: &[Route] = &[
         id: "asset_upload",
         method: "POST",
         path: "/api/projects/{project}/assets",
-        summary: "Stores the body as an asset of the project and adds a file entry for it at \
-                  `path`.",
+        summary: "Stores the body as an asset of the project and adds a file entry for it at `path`.",
         auth: Editor,
         query: Some(ty!(AssetQuery)),
         body: Body::Bytes { max: MAX_ASSET },
@@ -882,8 +875,7 @@ pub const ROUTES: &[Route] = &[
         id: "asset_get",
         method: "GET",
         path: "/api/projects/{project}/assets/{hash}",
-        summary: "The bytes of an asset the project holds. Takes one byte range (`Range: \
-                  bytes=a-b`) and answers 206.",
+        summary: "The bytes of an asset the project holds. Takes one byte range (`Range: bytes=a-b`) and answers 206.",
         auth: M,
         query: None,
         body: Body::None,
@@ -896,7 +888,7 @@ pub const ROUTES: &[Route] = &[
         id: "export",
         method: "GET",
         path: "/api/projects/{project}/export.pdf",
-        summary: "Typesets the project as the server holds it now and answers the PDF.",
+        summary: "Typesets the project using its configured entrypoint and answers the PDF.",
         auth: M,
         query: Some(ty!(ExportQuery)),
         body: Body::None,
@@ -916,9 +908,7 @@ pub const ROUTES: &[Route] = &[
         id: "package",
         method: "GET",
         path: "/packages/{namespace}/{name}/{archive}",
-        summary: "A Typst package as `.tar.gz`; `archive` is `{version}.tar.gz`. Served from the \
-                  server's cache, which downloads a missing package from the registry when the \
-                  server allows that.",
+        summary: "A Typst package as `.tar.gz`; `archive` is `{version}.tar.gz`.",
         auth: Auth::Session,
         query: None,
         body: Body::None,
@@ -931,8 +921,7 @@ pub const ROUTES: &[Route] = &[
         id: "fonts",
         method: "GET",
         path: "/fonts/fonts.json",
-        summary: "The catalogue of every font the server holds: the embedded ones and those in \
-                  the data directory's `fonts/`. Revalidated on each visit.",
+        summary: "The catalogue of every font the server holds.",
         auth: Anyone,
         query: None,
         body: Body::None,
@@ -958,8 +947,7 @@ pub const ROUTES: &[Route] = &[
         id: "sync",
         method: "GET",
         path: "/sync/{project}",
-        summary: "The sync socket (`x-nisaba-sync`). A handshake whose Origin is not the public \
-                  address gets 403. Every other refusal is a close code after the upgrade.",
+        summary: "The sync socket (`x-nisaba-sync`).",
         auth: Anyone,
         query: Some(ty!(SyncQuery)),
         body: Body::None,
@@ -972,8 +960,7 @@ pub const ROUTES: &[Route] = &[
         id: "web_client",
         method: "GET",
         path: "/",
-        summary: "The web client. Every path no other route takes gets its `index.html`, except \
-                  under `/assets/`, `/fonts/`, `/api/`, `/packages/` and `/sync/`.",
+        summary: "The web client SPA fallback.",
         auth: Anyone,
         query: None,
         body: Body::None,
@@ -985,7 +972,7 @@ pub const ROUTES: &[Route] = &[
 ];
 
 /// One entry of `fonts.json`.
-#[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
+#[derive(serde::Serialize, serde::Deserialize, ToSchema)]
 pub struct FontCatalogueEntry {
     /// The font file, relative to `/fonts/`.
     pub file: String,
@@ -995,15 +982,12 @@ pub struct FontCatalogueEntry {
     pub info: serde_json::Value,
 }
 
-/// Every named type the routes use, also those only inside other types,
-/// so the description lists each one.
+/// Every named type the routes use, including types only referenced indirectly.
 #[must_use]
 pub fn extra_types() -> Vec<Type> {
     vec![ty!(ApiError)]
 }
 
-/// The route with this id. Panics on an unknown id: a programming error
-/// the router's test catches.
 #[must_use]
 pub fn route(id: &str) -> &'static Route {
     ROUTES

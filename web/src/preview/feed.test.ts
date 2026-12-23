@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { FETCH_MS, Feed, type FeedHost, type FeedState, type FileState, RETRY_MS, WATCHDOG_MS } from "./feed"
-import type { FromWorker, ToWorker } from "./messages"
+import type { FromWorker, ToWorker } from "../compiler/protocol"
 
 // The feed reads the document through sync/files.ts, which loads Loro; Node uses its own build.
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
@@ -555,4 +555,18 @@ describe("ensureCompiled for PDF export", () => {
     feed.workerFailed("boom")
     await expect(p3).rejects.toThrow("boom")
   })
+})
+
+it("replays unchanged inputs after switching projection during compilation", () => {
+  const host = new FakeHost()
+  const feed = new Feed(host)
+  feed.changed()
+  const old = feed.compileId
+  feed.replay()
+  expect(host.restarts).toBe(1)
+  expect(host.sent.filter((m) => m.type === "text")).toHaveLength(2)
+  feed.done(old)
+  expect(feed.state.kind).toBe("compiling")
+  feed.done(feed.compileId)
+  expect(feed.state.kind).toBe("idle")
 })

@@ -1,0 +1,14 @@
+target/
+web/node_modules/
+web/dist/
+web/dist-server/
+web/test-results/
+web/playwright-report/
+.git/
+.github/
+data/
+nisaba-data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

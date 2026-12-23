@@ -33,12 +33,18 @@ pub const PASSWORD_MAX: usize = 1024;
 
 /// The longest display name, in characters.
 pub const NAME_MAX: usize = 100;
+/// The longest guest display name, in characters.
+pub const GUEST_NAME_MAX: usize = 60;
+/// The longest share link label, in characters.
+pub const SHARE_LABEL_MAX: usize = 100;
 /// The longest project name, in characters.
 pub const PROJECT_NAME_MAX: usize = 200;
 /// The longest checkpoint name, in characters.
 pub const CHECKPOINT_NAME_MAX: usize = 200;
 /// How long editing activity runs before an automatic checkpoint is created.
 pub const AUTO_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Idle debounce before materializing room edits to disk.
+pub const MATERIALIZE_DEBOUNCE: Duration = Duration::from_millis(1500);
 /// The longest email, in bytes.
 pub const EMAIL_MAX: usize = 254;
 /// The longest file path in a project, in bytes.
@@ -53,10 +59,6 @@ pub const SESSION_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 3600);
 
 /// How long an invitation or password-reset link stays valid.
 pub const INVITATION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-/// How long an OIDC authorization state stays valid.
-pub const OIDC_STATE_TTL: Duration = Duration::from_secs(10 * 60);
-/// Maximum number of pending OIDC authorization states kept in memory.
-pub const OIDC_STATE_MAX: usize = 1024;
 
 /// The largest package archive the server downloads or stores.
 pub const PACKAGE_MAX: usize = nisaba_compile_core::packages::PACKAGE_MAX;

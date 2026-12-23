@@ -2,36 +2,39 @@
 //! non-destructive restore through the live room.
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use tower_sessions::Session as TowerSession;
 
 use super::files::refused_update;
 use super::{Answer, App, Fail, Json, Need, Path, member, valid};
 use crate::api::{
     CheckpointDetail, CheckpointKind, CheckpointRestoreResult, ErrorCode, NewCheckpoint,
 };
+use crate::auth::AuthSession;
 use crate::project;
 use crate::store::CheckpointInsert;
+use crate::workspace_disk;
 
-/// `GET /api/projects/{project}/checkpoints`.
 pub async fn list(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(project): Path<String>,
 ) -> Answer {
-    member(&app, &headers, &project, Need::Member)?;
+    member(&app, &auth_session, &session, &project, Need::Member).await?;
     let list = app.store_ref().list_checkpoints(&project)?;
     Ok(axum::Json(list).into_response())
 }
 
-/// `POST /api/projects/{project}/checkpoints`.
 pub async fn create(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(project): Path<String>,
     Json(body): Json<NewCheckpoint>,
 ) -> Answer {
-    let (caller, _) = member(&app, &headers, &project, Need::Editor)?;
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Editor).await?;
     let name = valid::checkpoint_name(&body.name)?;
     let room = app.rooms().get(&project).await.map_err(refused_update)?;
     let epoch = room.epoch();
@@ -60,13 +63,13 @@ pub async fn create(
     Ok((StatusCode::CREATED, axum::Json(checkpoint)).into_response())
 }
 
-/// `GET /api/projects/{project}/checkpoints/{checkpoint}`.
 pub async fn get(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path((project, checkpoint_id)): Path<(String, String)>,
 ) -> Answer {
-    member(&app, &headers, &project, Need::Member)?;
+    member(&app, &auth_session, &session, &project, Need::Member).await?;
     let stored = app
         .store_ref()
         .get_checkpoint(&project, &checkpoint_id)?
@@ -97,16 +100,17 @@ impl From<Fail> for AtomicFail {
     }
 }
 
-/// `POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.
+#[expect(clippy::too_many_lines, reason = "atomic checkpoint restore handler")]
 pub async fn restore(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path((project, checkpoint_id)): Path<(String, String)>,
 ) -> Answer {
-    let (caller, _) = member(&app, &headers, &project, Need::Editor)?;
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Editor).await?;
     let store = app.store_ref();
     let grant = store
-        .grant(&caller.token, &project)?
+        .grant(&caller.session_id, &project)?
         .map_err(|_| Fail::not_found("project"))?;
     let stored = store
         .get_checkpoint(&project, &checkpoint_id)?
@@ -188,6 +192,23 @@ pub async fn restore(
         .await
         .map_err(|e| e.0)?;
     app.rooms().note_checkpointed(&project, &room, edits_after);
+    // Immediately materialize restored files to disk.
+    if let Ok(Some((_, disk_path))) = app.store_ref().project_location(&project) {
+        let files = room.read(project::files);
+        let store_mat = app.store_ref().clone();
+        let projects_root = app.projects_root().map(std::path::Path::to_path_buf);
+        let pid = project.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            workspace_disk::materialize(
+                &store_mat,
+                projects_root.as_deref(),
+                &pid,
+                disk_path.as_deref(),
+                &files,
+            )
+        })
+        .await;
+    }
     tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint restored");
     Ok(axum::Json(CheckpointRestoreResult {
         restored: checkpoint,

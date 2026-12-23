@@ -11,7 +11,7 @@
  * others. The preview, the search and the outline all read through it.
  */
 import { LoroMap, LoroText, type ContainerID, type LoroDoc, type LoroEventBatch } from "loro-crdt"
-import { LIMITS, type View } from "../app/api.gen"
+import { LIMITS, type View } from "../api/api.gen"
 import { projectTextInView, type ProjectedText } from "./review"
 
 export interface ProjectFile {
@@ -56,7 +56,28 @@ export function pathProblem(path: string): string | undefined {
 }
 
 /** File name endings that are edited as text. Anything else is uploaded as an asset. */
-const TEXT_ENDINGS = ["typ", "bib", "yml", "yaml", "toml", "json", "csv", "txt", "md", "tex", "cls", "sty", "xml", "html", "css", "js", "ts", "py", "r", "sh"]
+const TEXT_ENDINGS = [
+  "typ",
+  "bib",
+  "yml",
+  "yaml",
+  "toml",
+  "json",
+  "csv",
+  "txt",
+  "md",
+  "tex",
+  "cls",
+  "sty",
+  "xml",
+  "html",
+  "css",
+  "js",
+  "ts",
+  "py",
+  "r",
+  "sh",
+]
 
 export function isTextPath(path: string): boolean {
   const dot = path.lastIndexOf(".")
@@ -135,7 +156,13 @@ export function buildTree(files: ProjectFile[]): TreeNode[] {
       }
       node = next
     }
-    node.children.push({ name: parts[parts.length - 1]!, path: file.path, file, children: [], ...((count.get(file.path) ?? 0) > 1 ? { conflict: true } : {}) })
+    node.children.push({
+      name: parts[parts.length - 1]!,
+      path: file.path,
+      file,
+      children: [],
+      ...((count.get(file.path) ?? 0) > 1 ? { conflict: true } : {}),
+    })
   }
   const sort = (node: TreeNode): void => {
     node.children.sort((a, b) => (!a.file === !b.file ? a.name.localeCompare(b.name, undefined, { numeric: true }) : a.file ? 1 : -1))
@@ -157,9 +184,9 @@ export class FileIndex {
   private readonly texts = new Map<string, { rev: number; string: string | undefined; views: Partial<Record<View, ProjectedText>> }>()
   private readonly byContainer = new Map<ContainerID, string>()
   private readonly unsubscribe: () => void
-  private readonly listeners = new Set<(change: { tree: boolean; texts: string[]; threads?: boolean; references?: boolean }) => void>()
+  private readonly listeners = new Set<(change: { tree: boolean; texts: string[]; threads?: boolean }) => void>()
   /** Changes not yet told to the listeners. */
-  private pending: { tree: boolean; texts: Set<string>; threads: boolean; references: boolean } | undefined
+  private pending: { tree: boolean; texts: Set<string>; threads: boolean } | undefined
 
   constructor(private readonly doc: LoroDoc) {
     this.unsubscribe = doc.subscribe((batch) => this.follow(batch))
@@ -172,9 +199,9 @@ export class FileIndex {
 
   /**
    * Calls `listener` after changes: whether the tree changed, the ids of
-   * the texts that did, and whether comment threads or references changed.
+   * the texts that did, and whether comment threads changed.
    */
-  subscribe(listener: (change: { tree: boolean; texts: string[]; threads?: boolean; references?: boolean }) => void): () => void {
+  subscribe(listener: (change: { tree: boolean; texts: string[]; threads?: boolean }) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
@@ -182,7 +209,6 @@ export class FileIndex {
   private follow(batch: LoroEventBatch): void {
     let tree = false
     let threads = false
-    let references = false
     const texts: string[] = []
     for (const event of batch.events) {
       const id = event.diff.type === "text" ? this.byContainer.get(event.target) : undefined
@@ -200,10 +226,6 @@ export class FileIndex {
         threads = true
         continue
       }
-      if (event.path[0] === "references" || event.target === "cid:root-references:Map") {
-        references = true
-        continue
-      }
       tree = true
     }
     if (tree) {
@@ -211,7 +233,7 @@ export class FileIndex {
       this.list()
     }
     if (!this.pending) {
-      this.pending = { tree: false, texts: new Set(), threads: false, references: false }
+      this.pending = { tree: false, texts: new Set(), threads: false }
       queueMicrotask(() => {
         const change = this.pending!
         this.pending = undefined
@@ -220,14 +242,12 @@ export class FileIndex {
             tree: change.tree,
             texts: [...change.texts],
             ...(change.threads ? { threads: true } : {}),
-            ...(change.references ? { references: true } : {}),
           })
         }
       })
     }
     this.pending.tree ||= tree
     this.pending.threads ||= threads
-    this.pending.references ||= references
     for (const id of texts) this.pending.texts.add(id)
   }
 
@@ -280,5 +300,45 @@ export class FileIndex {
   rev(id: string): number {
     this.list()
     return this.texts.get(id)?.rev ?? 0
+  }
+}
+
+export function entrypoints(files: readonly Pick<ProjectFile, "path">[]) {
+  const rank = (p: string) => (p === "main.typ" ? 0 : /(^|\/)manuscript\/main\.typ$/i.test(p) ? 1 : /\/main\.typ$/i.test(p) ? 2 : 3)
+  return files
+    .map((f) => f.path)
+    .filter((p) => /\.typ$/i.test(p))
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+}
+export function validatePaths(paths: string[]) {
+  const seen = new Set<string>()
+  for (const path of paths) {
+    const issue = pathProblem(path)
+    if (issue) throw Error(issue)
+    if (seen.has(path)) throw Error("A file already exists at " + path)
+    seen.add(path)
+  }
+  for (const path of paths) {
+    const parts = path.split("/")
+    while (parts.pop() && parts.length) if (seen.has(parts.join("/"))) throw Error("A file blocks this folder.")
+  }
+}
+export async function uploadFiles(
+  doc: LoroDoc,
+  files: Iterable<File>,
+  asset: (path: string, file: File) => Promise<void>,
+  folder = "",
+  canWrite = () => true,
+) {
+  const batch = Array.from(files, (file) => ({ file, path: (folder ? folder + "/" : "") + (file.webkitRelativePath || file.name) }))
+  validatePaths([...projectFiles(doc), ...batch].map((f) => f.path))
+  for (const { file, path } of batch) {
+    if (file.size > (isTextPath(path) ? LIMITS.documentBytes : LIMITS.assetBytes)) throw Error(path + " is too large.")
+  }
+  for (const { file, path } of batch) {
+    const text = isTextPath(path) ? new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()) : undefined
+    if (!canWrite()) throw Error("Editing is paused.")
+    if (text !== undefined) createTextFile(doc, path, text)
+    else await asset(path, file)
   }
 }

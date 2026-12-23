@@ -3,11 +3,12 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
-use super::{Store, StoreError, StoreResult, hex, now_secs, token_hash};
+use super::{Store, StoreError, StoreResult, hex, now_secs};
 use crate::access::Grant;
 use crate::api::User;
 use crate::limits::{SESSION_MAX_AGE, SESSION_RENEW_EVERY, SESSION_TTL};
 use crate::store::projects::Refusal;
+use crate::store::sessions::{CREATED_AT_SESSION_KEY, USER_ID_SESSION_KEY};
 
 /// The `settings` key of the SHA-256 of the first-run setup code.
 const SETUP_CODE: &str = "setup_code_sha256";
@@ -30,10 +31,6 @@ pub struct SessionInfo {
 }
 
 pub(super) const USER_COLUMNS: &str = "id, email, name, is_admin, password_hash IS NOT NULL";
-
-pub(super) fn user_from_row(r: &Row<'_>) -> rusqlite::Result<User> {
-    user(r)
-}
 
 fn user(r: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -60,12 +57,7 @@ impl Store {
         self.read(|c| Ok(c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?))
     }
 
-    /// Makes the first account, the administrator, in one write transaction
-    /// that also checks that no account exists and, when a setup code is
-    /// stored, that `code` matches it. The code is compared in constant time
-    /// and deleted with the same commit, so it works once. `code` is `None`
-    /// from `nisaba setup`, which runs on the server's own machine and needs
-    /// no code.
+    /// Makes the first account, the administrator, in one write transaction.
     pub fn create_owner(
         &self,
         user: &User,
@@ -88,17 +80,10 @@ impl Store {
         })
     }
 
-    /// Says, before any password work, why setup with `code` would fail:
-    /// [`Setup::Taken`] or [`Setup::WrongCode`]. `None` means it may work.
-    /// [`Store::create_owner`] checks again in its transaction.
     pub fn setup_refused(&self, code: Option<&str>) -> StoreResult<Option<Setup>> {
         self.read(|c| setup_refused(c, code))
     }
 
-    /// Prepares first-run setup at start. While no account exists and
-    /// `needed` is true, makes a new setup code, keeps only its SHA-256 and
-    /// returns the code, replacing any code of an earlier start. Otherwise
-    /// drops any stored code and returns `None`.
     pub fn prepare_setup(&self, needed: bool) -> StoreResult<Option<String>> {
         let raw: [u8; 16] = rand::random();
         let digits = hex(&raw);
@@ -127,7 +112,6 @@ impl Store {
         })
     }
 
-    /// Whether first-run setup asks for a code.
     pub fn setup_code_needed(&self) -> StoreResult<bool> {
         self.read(|c| {
             Ok(c.query_row(
@@ -152,6 +136,18 @@ impl Store {
         })
     }
 
+    /// The account with this ID and its password hash, if any.
+    pub fn user_with_hash(&self, user_id: &str) -> StoreResult<Option<(User, Option<String>)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {USER_COLUMNS}, password_hash FROM users WHERE id = ?1"),
+                [user_id],
+                |r| Ok((user(r)?, r.get(5)?)),
+            )
+            .optional()?)
+        })
+    }
+
     /// The password hash of an account.
     pub fn password_hash(&self, user_id: &str) -> StoreResult<Option<String>> {
         self.read(|c| {
@@ -165,8 +161,6 @@ impl Store {
         })
     }
 
-    /// Replaces a password hash with one of the same password made with
-    /// newer parameters, unless the hash changed meanwhile.
     pub fn rehash_password(&self, user_id: &str, old: &str, new: &str) -> StoreResult<bool> {
         self.write(|c| {
             Ok(c.execute(
@@ -176,10 +170,14 @@ impl Store {
         })
     }
 
-    /// Sets a new password and ends every session of the account but
-    /// `keep`. Their sync sockets close with 4401.
-    pub fn change_password(&self, user_id: &str, hash: &str, keep: &str) -> StoreResult<()> {
-        let keep = token_hash(keep);
+    /// Sets a new password and ends every session of the account except
+    /// `keep_session_id`. Their sync sockets close with 4401.
+    pub fn change_password(
+        &self,
+        user_id: &str,
+        hash: &str,
+        keep_session_id: &str,
+    ) -> StoreResult<()> {
         self.write(|c| {
             let tx = c.transaction()?;
             tx.execute(
@@ -187,18 +185,16 @@ impl Store {
                 params![user_id, hash],
             )?;
             tx.execute(
-                "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
-                params![user_id, keep],
+                "DELETE FROM tower_sessions WHERE user_id = ?1 AND id != ?2",
+                params![user_id, keep_session_id],
             )?;
             tx.commit()?;
             self.grants()
-                .signed_out_except(user_id, &keep, "your password was changed");
+                .signed_out_except(user_id, keep_session_id, "your password was changed");
             Ok(())
         })
     }
 
-    /// Makes an account. `Err(EmailTaken)` when another account has the
-    /// email.
     pub fn create_account(
         &self,
         user: &User,
@@ -217,7 +213,6 @@ impl Store {
         )
     }
 
-    /// Changes the display name.
     pub fn rename_account(&self, user_id: &str, name: &str) -> StoreResult<Option<User>> {
         self.write(|c| {
             c.execute(
@@ -233,7 +228,6 @@ impl Store {
         })
     }
 
-    /// Every account, sorted by email.
     pub fn accounts(&self) -> StoreResult<Vec<User>> {
         self.read(|c| {
             let mut stmt =
@@ -243,9 +237,6 @@ impl Store {
         })
     }
 
-    /// Deletes an account with its sessions and memberships. Its sync
-    /// sockets close with 4401. Refused while it is the only owner of a
-    /// project, or the last administrator.
     pub fn delete_account(&self, user_id: &str) -> StoreResult<Result<(), Refusal>> {
         self.write(|c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -283,52 +274,59 @@ impl Store {
         })
     }
 
-    /// Adds a session and drops every expired one. Returns when it ends.
-    pub fn create_session(&self, token: &str, user_id: &str) -> StoreResult<SessionInfo> {
-        self.create_session_for(token, user_id, secs(SESSION_TTL))
+    /// Creates a minimal `tower_sessions` row for a user (used in tests).
+    pub fn create_session(&self, session_id: &str, user_id: &str) -> StoreResult<SessionInfo> {
+        self.create_session_for(session_id, user_id, secs(SESSION_TTL))
     }
 
-    /// [`Store::create_session`] with a lifetime of `ttl` seconds, for tests
-    /// of expiry.
     pub fn create_session_for(
         &self,
-        token: &str,
+        session_id: &str,
         user_id: &str,
         ttl: i64,
     ) -> StoreResult<SessionInfo> {
-        let hash = token_hash(token);
+        let now = now_secs();
+        let info = SessionInfo {
+            created_at: now,
+            expires_at: now.saturating_add(ttl),
+        };
+        let data = serde_json::json!({
+            USER_ID_SESSION_KEY: user_id,
+            CREATED_AT_SESSION_KEY: info.created_at,
+        });
+        let raw = serde_json::to_vec(&data).map_err(|e| StoreError::Other(e.to_string()))?;
         self.write(|c| {
-            let now = now_secs();
-            c.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
-            let info = SessionInfo {
-                created_at: now,
-                expires_at: now.saturating_add(ttl),
-            };
+            c.execute("DELETE FROM tower_sessions WHERE expiry_date <= ?1", [now])?;
             c.execute(
-                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![hash, user_id, info.created_at, info.expires_at],
+                "INSERT INTO tower_sessions (id, data, expiry_date, user_id, guest_id)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![session_id, raw, info.expires_at, user_id],
             )?;
             Ok(info)
         })
     }
 
-    /// The account of a session that has not expired.
-    pub fn session(&self, token: &str) -> StoreResult<Option<(User, SessionInfo)>> {
-        let hash = token_hash(token);
+    /// Reads the signed-in user and session timestamps for `session_id`.
+    pub fn session(&self, session_id: &str) -> StoreResult<Option<(User, SessionInfo)>> {
         self.read(|c| {
             Ok(c.query_row(
                 "SELECT u.id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL,
-                        s.created_at, s.expires_at
-                 FROM sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.token_hash = ?1 AND s.expires_at > ?2",
-                params![hash, now_secs()],
+                        s.data, s.expiry_date
+                 FROM tower_sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.id = ?1 AND s.expiry_date > ?2",
+                params![session_id, now_secs()],
                 |r| {
+                    let data: Vec<u8> = r.get(5)?;
+                    let expires_at: i64 = r.get(6)?;
+                    let created_at = serde_json::from_slice::<serde_json::Value>(&data)
+                        .ok()
+                        .and_then(|v| v.get(CREATED_AT_SESSION_KEY)?.as_i64())
+                        .unwrap_or(expires_at - secs(SESSION_TTL));
                     Ok((
                         user(r)?,
                         SessionInfo {
-                            created_at: r.get(5)?,
-                            expires_at: r.get(6)?,
+                            created_at,
+                            expires_at,
                         },
                     ))
                 },
@@ -337,82 +335,49 @@ impl Store {
         })
     }
 
-    /// Moves a session's end to 30 days from now when it was last renewed
-    /// more than a day ago, never beyond 90 days after sign-in. Returns the
-    /// new end when it moved. Open sync sockets of the session keep going
-    /// until the new end.
-    pub fn renew_session(&self, token: &str, info: SessionInfo) -> StoreResult<Option<i64>> {
+    /// Moves a session's end forward once a day, up to 90 days after creation.
+    pub fn renew_session(&self, session_id: &str, info: SessionInfo) -> StoreResult<Option<i64>> {
         let now = now_secs();
         let renewed = info.expires_at - secs(SESSION_TTL);
         let end = (now + secs(SESSION_TTL)).min(info.created_at + secs(SESSION_MAX_AGE));
         if now - renewed < secs(SESSION_RENEW_EVERY) || end <= info.expires_at {
             return Ok(None);
         }
-        let hash = token_hash(token);
         self.write(|c| {
             let changed = c.execute(
-                "UPDATE sessions SET expires_at = ?2 WHERE token_hash = ?1 AND expires_at > ?3",
-                params![hash, end, now],
+                "UPDATE tower_sessions SET expiry_date = ?2 WHERE id = ?1 AND expiry_date > ?3",
+                params![session_id, end, now],
             )?;
             if changed == 0 {
                 return Ok(None);
             }
-            self.grants().renewed(&hash, end);
+            self.grants().renewed(session_id, end);
             Ok(Some(end))
         })
     }
 
-    /// Signs a session out. Its sync sockets close with 4401.
-    pub fn delete_session(&self, token: &str) -> StoreResult<()> {
-        let hash = token_hash(token);
-        self.write(|c| {
-            c.execute("DELETE FROM sessions WHERE token_hash = ?1", [&hash])?;
-            self.grants().signed_out(&hash);
-            Ok(())
-        })
+    /// Lets a session act in `project` (member session).
+    pub fn grant(&self, session_id: &str, project: &str) -> StoreResult<Result<Grant, u16>> {
+        self.grant_with_epoch(session_id, project, None)
     }
 
-    /// Signs out every session of an account. Their sync sockets close with
-    /// 4401.
-    pub fn delete_sessions(&self, user_id: &str) -> StoreResult<()> {
-        self.write(|c| {
-            c.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])?;
-            self.grants()
-                .signed_out_except(user_id, &[], "signed out everywhere");
-            Ok(())
-        })
-    }
-
-    /// Lets the session `token` act in `project`, for a sync socket or for
-    /// one request that changes the document. Refuses with 4401 when the
-    /// session is missing or expired, and with 4004 when the user is not a
-    /// member. The grant is registered under the write lock, so a sign-out
-    /// or removal either happens before (and the grant is refused) or after
-    /// (and ends it).
-    pub fn grant(&self, token: &str, project: &str) -> StoreResult<Result<Grant, u16>> {
-        self.grant_with_epoch(token, project, None)
-    }
-
-    /// Like [`Store::grant`], but when `expected_epoch` is `Some` and does not
-    /// match the project's current `epoch`, refuses with 4409 (`REPLACED`)
-    /// under the same write lock that replaces a project's document.
+    /// Like [`Store::grant`], optionally verifying `expected_epoch`.
     pub fn grant_with_epoch(
         &self,
-        token: &str,
+        session_id: &str,
         project: &str,
         expected_epoch: Option<&str>,
     ) -> StoreResult<Result<Grant, u16>> {
-        let hash = token_hash(token);
         self.write(|c| {
             let found = c
                 .query_row(
                     "SELECT u.id, u.email, u.name, u.is_admin, u.password_hash IS NOT NULL,
-                            s.expires_at, m.role, p.epoch
-                     FROM sessions s JOIN users u ON u.id = s.user_id
+                            s.expiry_date, m.role, p.epoch
+                     FROM tower_sessions s JOIN users u ON u.id = s.user_id
                      LEFT JOIN members m ON m.user_id = u.id AND m.project_id = ?3
                      LEFT JOIN projects p ON p.id = m.project_id
-                     WHERE s.token_hash = ?1 AND s.expires_at > ?2",
-                    params![hash, now_secs(), project],
+                     WHERE s.id = ?1 AND s.expiry_date > ?2",
+                    params![session_id, now_secs(), project],
                     |r| {
                         Ok((
                             user(r)?,
@@ -435,10 +400,72 @@ impl Store {
             {
                 return Ok(Err(nisaba_sync::close::REPLACED));
             }
-            Ok(Ok(self
-                .inner
-                .grants
-                .add(hash, user, project, role, expires_at)))
+            Ok(Ok(self.inner.grants.add(
+                session_id.to_owned(),
+                user,
+                project,
+                role,
+                expires_at,
+                None,
+            )))
+        })
+    }
+
+    /// Grants access in `project` to a guest session backed by an active share link.
+    pub fn grant_guest(
+        &self,
+        session_id: &str,
+        guest_id: &str,
+        project: &str,
+        expected_epoch: Option<&str>,
+    ) -> StoreResult<Result<Grant, u16>> {
+        self.write(|c| {
+            let found = c
+                .query_row(
+                    "SELECT g.id, g.name, s.role, g.share_link_id, p.epoch, ts.expiry_date
+                     FROM share_guests g
+                     JOIN share_links s ON s.id = g.share_link_id
+                     JOIN projects p ON p.id = g.project_id
+                     JOIN tower_sessions ts ON ts.id = ?1 AND ts.expiry_date > ?4
+                     WHERE g.id = ?2 AND g.project_id = ?3 AND s.revoked_at IS NULL",
+                    params![session_id, guest_id, project, now_secs()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((gid, name, role_str, share_link_id, epoch, expires_at)) = found else {
+                return Ok(Err(nisaba_sync::close::NOT_FOUND));
+            };
+            if let Some(expected) = expected_epoch
+                && !expected.is_empty()
+                && epoch != expected
+            {
+                return Ok(Err(nisaba_sync::close::REPLACED));
+            }
+            let role = crate::api::Role::parse(&role_str).unwrap_or(crate::api::Role::Viewer);
+            let user = User {
+                id: format!("guest:{gid}"),
+                email: String::new(),
+                name,
+                is_admin: false,
+                has_password: false,
+            };
+            Ok(Ok(self.inner.grants.add(
+                session_id.to_owned(),
+                user,
+                project,
+                role,
+                expires_at,
+                Some(share_link_id),
+            )))
         })
     }
 }
@@ -462,8 +489,6 @@ fn setup_taken(c: &Connection) -> StoreResult<Option<Setup>> {
     Ok((users > 0).then_some(Setup::Taken))
 }
 
-/// Why setup with `code` cannot work now, if it cannot. The code is compared
-/// by SHA-256 in constant time.
 fn setup_refused(c: &Connection, code: Option<&str>) -> StoreResult<Option<Setup>> {
     if let Some(taken) = setup_taken(c)? {
         return Ok(Some(taken));
@@ -485,8 +510,6 @@ fn setup_refused(c: &Connection, code: Option<&str>) -> StoreResult<Option<Setup
     Ok(None)
 }
 
-/// A setup code as typed: hex digits only, lower case. People may copy it
-/// with or without the dashes and in either case.
 fn normalize_code(code: &str) -> String {
     code.chars()
         .filter(char::is_ascii_hexdigit)
@@ -531,14 +554,12 @@ mod tests {
         assert_eq!(store.renew_session("t", info).unwrap(), None, "just made");
         let day = secs(SESSION_RENEW_EVERY);
         let ttl = secs(SESSION_TTL);
-        // As if it was signed in and last renewed two days ago.
         let old = SessionInfo {
             created_at: info.created_at - 2 * day,
             expires_at: info.expires_at - 2 * day,
         };
         let end = store.renew_session("t", old).unwrap().expect("renewed");
         assert!((end - (now_secs() + ttl)).abs() <= 1);
-        // Signed in 89 days ago: the end stops at 90 days.
         let ancient = SessionInfo {
             created_at: now_secs() - 89 * day,
             expires_at: now_secs() + day / 2,

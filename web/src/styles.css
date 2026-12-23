@@ -1,0 +1,276 @@
+@import "tailwindcss";
+
+/* The server ships these files for Typst, so the interface needs no other font and works offline.
+   Libertinus Sans is not among them: --font-ui falls back to what the device has. */
+@font-face { font-family: "Libertinus Serif"; font-weight: 400; font-style: normal; font-display: swap; src: local("Libertinus Serif"), url("/fonts/76987a34451eba42cc56e16b06d6dc31.otf") format("opentype"); }
+@font-face { font-family: "Libertinus Serif"; font-weight: 400; font-style: italic; font-display: swap; src: local("Libertinus Serif Italic"), url("/fonts/dc14470f860f65b4388fd2ebc14fbfaf.otf") format("opentype"); }
+@font-face { font-family: "Libertinus Serif"; font-weight: 600; font-style: normal; font-display: swap; src: local("Libertinus Serif Semibold"), url("/fonts/7f4e6f79349de66593b83dd3d5f9bc26.otf") format("opentype"); }
+@font-face { font-family: "Libertinus Serif"; font-weight: 600; font-style: italic; font-display: swap; src: local("Libertinus Serif Semibold Italic"), url("/fonts/d0dbfacbba599e491c9c953f3854b48e.otf") format("opentype"); }
+@font-face { font-family: "Libertinus Serif"; font-weight: 700; font-style: normal; font-display: swap; src: local("Libertinus Serif Bold"), url("/fonts/03e7cbd54431c6901e305151e8a771d0.otf") format("opentype"); }
+@font-face { font-family: "Libertinus Serif"; font-weight: 700; font-style: italic; font-display: swap; src: local("Libertinus Serif Bold Italic"), url("/fonts/6f3fd30b3d21cd74e864a204b75ae509.otf") format("opentype"); }
+@font-face { font-family: "DejaVu Sans Mono"; font-weight: 400; font-style: normal; font-display: swap; src: local("DejaVu Sans Mono"), url("/fonts/7bb332750eeb19c0f90335b7d0e4f6a5.ttf") format("truetype"); }
+@font-face { font-family: "DejaVu Sans Mono"; font-weight: 700; font-style: normal; font-display: swap; src: local("DejaVu Sans Mono Bold"), url("/fonts/8916ed88e25430a00ef8a4d74b063f2e.ttf") format("truetype"); }
+@font-face { font-family: "DejaVu Sans Mono"; font-weight: 400; font-style: italic; font-display: swap; src: local("DejaVu Sans Mono Italic"), url("/fonts/755a102da47136fb393d2ddb317fdc04.ttf") format("truetype"); }
+@font-face { font-family: "DejaVu Sans Mono"; font-weight: 700; font-style: italic; font-display: swap; src: local("DejaVu Sans Mono Bold Italic"), url("/fonts/afc549a3f6913733d05672241f1f99ca.ttf") format("truetype"); }
+
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) { @slot; }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme]), :root:not([data-theme]) *) { @slot; }
+  }
+}
+
+@theme static {
+  --color-*: initial;
+  --font-*: initial;
+  --text-*: initial;
+  --font-weight-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+  --ease-*: initial;
+
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  /* Surfaces */
+  --color-desk: light-dark(#C5CEC8, #121B19);
+  --color-base: light-dark(#E3E8E4, #1A2523);
+  --color-surface: light-dark(#F4F7F4, #212E2B);
+  --color-raised: light-dark(#FFFFFF, #2B3A36);
+  --color-sunken: light-dark(#D8DFDA, #15201D);
+  --color-line: light-dark(#CAD3CD, #374843);
+  --color-line-strong: light-dark(#74827B, #7E938B);
+
+  /* Ink */
+  --color-ink: light-dark(#1C2A27, #E4ECE8);
+  --color-ink-2: light-dark(#465550, #B3C1BB);
+  --color-ink-3: light-dark(#51605A, #A6B5AE);
+
+  /* Lapis: you, and what is active */
+  --color-accent: light-dark(#2A3F98, #AEBEFA);
+  --color-accent-hover: light-dark(#1F3079, #C8D3FF);
+  --color-accent-ink: light-dark(#FFFFFF, #16204A);
+  --color-accent-soft: light-dark(#DDE3F7, #303F6B);
+  --color-sync-soft: light-dark(#D3DCFA, #2F3F70);
+  --color-selection: light-dark(#C9D5FA, #3A4C85);
+
+  /* Review */
+  --color-comment: light-dark(#735000, #F0C95C);
+  --color-comment-soft: light-dark(#FBEBB8, #4A3D18);
+  --color-comment-line: light-dark(#A87A0C, #D2A63A);
+  --color-active: light-dark(#FBD96B, #6A5417);
+  --color-ins: light-dark(#0B5F5A, #86D9CF);
+  --color-ins-soft: light-dark(#D3EEEA, #1D4642);
+  --color-del: light-dark(#9E2438, #F7A3AC);
+  --color-del-soft: light-dark(#F9DFE2, #4D2A31);
+
+  /* Status */
+  --color-ok: light-dark(#22633F, #8AD0A6);
+  --color-warn: light-dark(#7A4E00, #EBBE62);
+  --color-warn-soft: light-dark(#F8EBCB, #43371B);
+  --color-bad: light-dark(#9E2438, #F7A3AC);
+  --color-bad-soft: light-dark(#F9E1E3, #4B2A30);
+
+  /* People: ink on these is --color-who-ink */
+  --color-who-0: light-dark(#2A3F98, #AEBEFA);
+  --color-who-1: light-dark(#7B3390, #DDB0EE);
+  --color-who-2: light-dark(#1D5F78, #8FCDE6);
+  --color-who-3: light-dark(#8A4513, #F0B48A);
+  --color-who-4: light-dark(#4B5C14, #C3D489);
+  --color-who-5: light-dark(#7A2F5C, #F0AFD0);
+  --color-who-ink: light-dark(#FFFFFF, #16204A);
+
+  /* Source */
+  --color-syn-text: light-dark(#1C2A27, #E4ECE8);
+  --color-syn-heading: light-dark(#2A3F98, #AEBEFA);
+  --color-syn-keyword: light-dark(#7B3390, #DDB0EE);
+  --color-syn-function: light-dark(#1D5F78, #8FCDE6);
+  --color-syn-string: light-dark(#4B5C14, #C3D489);
+  --color-syn-number: light-dark(#8A4513, #F0B48A);
+  --color-syn-math: light-dark(#7A2F5C, #F0AFD0);
+  --color-syn-label: light-dark(#735000, #F0C95C);
+  --color-syn-comment: light-dark(#51605A, #AAB9B2);
+  --color-syn-raw: light-dark(#465550, #B3C1BB);
+
+  /* Families */
+  --font-ui: "Libertinus Sans", "Linux Biolinum O", "Gill Sans", "Noto Sans", sans-serif;
+  --font-paper: "Libertinus Serif", "Linux Libertine O", Palatino, Georgia, serif;
+  --font-source: "DejaVu Sans Mono", "Nisaba Source Math", Menlo, Consolas, monospace;
+
+  /* Libertinus Sans has two weights. Do not ask for others. */
+  --font-weight-normal: 400;
+  --font-weight-semibold: 600; /* Libertinus Serif only */
+  --font-weight-bold: 700;
+
+  /* Scale: size / line height, px at a 16px root */
+  --text-note: 0.84375rem;          /* 13.5 / 18  metadata, status bar, hints */
+  --text-note--line-height: 1.125rem;
+  --text-ui: 0.9375rem;             /* 15 / 20    controls, lists, comment bodies */
+  --text-ui--line-height: 1.25rem;
+  --text-quote: 1rem;               /* 16 / 21    quoted passages, serif italic */
+  --text-quote--line-height: 1.3125rem;
+  --text-title: 1.1875rem;          /* 19 / 24    project name in the bar, dialog titles */
+  --text-title--line-height: 1.5rem;
+  --text-heading: 1.625rem;         /* 26 / 32    screen headings */
+  --text-heading--line-height: 2rem;
+  --text-paper: 2.125rem;           /* 34 / 40    the paper's title on guest entry */
+  --text-paper--line-height: 2.5rem;
+  --text-source: 0.8125rem;         /* 13 / 21    editor default, user can set 11 to 20 */
+  --text-source--line-height: 1.3125rem;
+
+  /* Radius follows size. Paper has none. */
+  --radius-mark: 2px;     /* highlights, inline tags */
+  --radius-control: 3px;  /* buttons, inputs, tree rows */
+  --radius-note: 6px;     /* notes, menus, popovers */
+  --radius-dialog: 10px;  /* dialogs, drawers */
+
+  /* Shadow means "this floats". Resting surfaces use a line. */
+  --shadow-paper: 0 0 0 1px light-dark(rgb(28 42 39 / 0.14), rgb(0 0 0 / 0));
+  --shadow-float: 0 2px 4px light-dark(rgb(18 27 25 / 0.08), rgb(0 0 0 / 0.3)),
+                  0 8px 24px light-dark(rgb(18 27 25 / 0.16), rgb(0 0 0 / 0.45));
+  --shadow-dialog: 0 4px 8px light-dark(rgb(18 27 25 / 0.08), rgb(0 0 0 / 0.3)),
+                   0 24px 64px light-dark(rgb(18 27 25 / 0.28), rgb(0 0 0 / 0.6));
+
+  --ease-settle: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Media breakpoints */
+  --breakpoint-*: initial;
+  --breakpoint-tablet: 45rem;   /*  720 */
+  --breakpoint-desk: 60rem;     /*  960 */
+  --breakpoint-wide: 80rem;     /* 1280 */
+}
+
+@layer base {
+  :root { color-scheme: light dark; font-synthesis: none; }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  body {
+    background: var(--color-base);
+    color: var(--color-ink);
+    font: var(--text-ui) / var(--text-ui--line-height) var(--font-ui);
+  }
+  :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+  ::selection { background: var(--color-selection); }
+}
+
+/* Geometry owned by the mounts. The UI supplies the lane widths. */
+@layer base {
+  [data-desk] { overflow-y: auto; overflow-anchor: none; }
+  [data-scene] { position: relative; display: flex; align-items: flex-start; }
+  [data-paper-lane] { min-width: 0; flex: 1; overflow-x: auto; }
+  [data-note-lane] { position: relative; }
+  [data-desk]:has([data-paper-lane]:not([hidden])) [data-note-id] {
+    position: absolute; inset-inline: 0; top: var(--note-y, 0);
+  }
+  [data-tie] { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .page { position: relative; background: white; margin: 0 auto 16px; }
+  .page canvas, .page-text { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .page-text { color: transparent; user-select: text; cursor: text; }
+  .page-text span { position: absolute; white-space: pre; transform-origin: 0 0; }
+  .page-text ::selection { background: rgb(42 63 152 / 25%); }
+  .cm-remote-caret { position: relative; border-inline-start: 2px solid var(--color-accent); }
+  .cm-remote-name { position: absolute; bottom: 100%; left: 0; white-space: nowrap; background: var(--color-accent); color: var(--color-accent-ink); }
+  .cm-remote-name-left { right: 0; left: auto; }
+}
+@layer base {
+  .cm-remote-selection { background: color-mix(in srgb, var(--color-accent) 15%, transparent); }
+}
+
+/* ---- Pages ------------------------------------------------------------- */
+@layer components {
+  /* Paper is white in both themes, so every token on it takes its light value. */
+  .page { color-scheme: light; margin: 0 auto 24px; box-shadow: var(--shadow-paper); }
+  .page canvas { image-rendering: auto; }
+  .page-marks { position: absolute; inset: 0; pointer-events: none; mix-blend-mode: multiply; }
+  .dimmed .page { opacity: 0.85; }
+  .last-good.note {
+    position: sticky; top: 8px; z-index: 2; width: fit-content; margin: 0 auto 12px; padding: 4px 10px;
+    border: 1px solid var(--color-warn); border-radius: var(--radius-note);
+    background: var(--color-warn-soft); color: var(--color-ink); font-size: var(--text-note); line-height: var(--text-note--line-height);
+  }
+  .preview-jump-marker { position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; background: var(--color-active); animation: jump 900ms var(--ease-settle) forwards; pointer-events: none; }
+  @keyframes jump { to { opacity: 0; } }
+  [data-tie] path { stroke-width: 1.5; stroke-linejoin: round; }
+
+  .page-marks [data-mark] { position: absolute; }
+  [data-kind="comment"] { background: rgb(251 235 184 / 0.75); border-bottom: 2px dotted #A87A0C; }
+  [data-kind="ins"] { background: rgb(211 238 234 / 0.8); border-bottom: 2px solid #0B5F5A; }
+  [data-kind="del"] { background: linear-gradient(#9E2438, #9E2438) center / 100% 1.5px no-repeat, rgb(249 223 226 / 0.8); }
+  [data-kind="linked"] { background: rgb(211 220 250 / 0.8); }
+  .page-marks [data-mark][data-active] { background-color: #FBD96B; border-bottom: 2px solid #A87A0C; }
+}
+@media (prefers-color-scheme: dark) { :root[data-dim-pages]:not([data-theme]) .page { filter: brightness(0.88); } }
+:root[data-dim-pages][data-theme="dark"] .page { filter: brightness(0.88); }
+
+/* ---- Text view ----------------------------------------------------------- */
+@layer components {
+  .text-view { font-family: var(--font-paper); font-size: var(--text-view-size, 18px); line-height: 1.55; }
+  .text-view :is(h2, h3, h4, h5, h6) { font-weight: 600; line-height: 1.25; margin-top: 0.6em; }
+  .text-view h2 { font-size: 1.45em; } .text-view h3 { font-size: 1.22em; } .text-view h4 { font-size: 1.08em; }
+  .text-view :is(ul, ol) { padding-inline-start: 1.5em; list-style: none; }
+  .text-view blockquote { border-inline-start: 3px solid var(--color-line-strong); padding-inline-start: 1em; }
+  .text-view :is(td, th) { border: 1px solid var(--color-line-strong); padding: 0.25em 0.6em; text-align: start; vertical-align: top; }
+  .text-view mark { background: var(--color-comment-soft); color: inherit; border-bottom: 2px dotted var(--color-comment-line); }
+  .text-view ins { background: var(--color-ins-soft); text-decoration: underline 2px var(--color-ins); }
+  .text-view del { background: var(--color-del-soft); text-decoration: line-through var(--color-del); }
+  .text-view .is-active { background: var(--color-active); border-bottom-style: solid; }
+  .block-row:focus-within { content-visibility: visible; }
+  .block-row { content-visibility: auto; contain-intrinsic-size: auto 5rem; }
+  .block-comment { opacity: 0; }
+  :is(.block-row:hover, .block-row:focus-within) .block-comment { opacity: 1; }
+  @media (hover: none) { .block-comment { opacity: 1; } }
+  .boundary { user-select: none; }
+}
+
+/* ---- Source --------------------------------------------------------------- */
+@layer components {
+  .source-pane .cm-editor { height: 100%; background: var(--color-surface); color: var(--color-syn-text); }
+  .source-pane .cm-editor.cm-focused { outline: none; }
+  .source-pane .cm-scroller { font-family: var(--font-source); overflow: auto; }
+  .source-pane .cm-content { padding: 14px 0; }
+  .source-pane .cm-line { padding: 0 12px; }
+  .source-pane .cm-gutters { background: var(--color-surface); color: var(--color-ink-3); border: 0; }
+  .source-pane:has(.cm-focused) { box-shadow: inset 0 2px 0 var(--color-accent); }
+  .focus-measure .cm-content { max-width: 72ch; margin-inline: auto; }
+}
+
+/* ---- Controls --------------------------------------------------------------- */
+@layer components {
+  .who { color: var(--color-who-ink); }
+  .who-0 { background: var(--color-who-0); } .who-1 { background: var(--color-who-1); } .who-2 { background: var(--color-who-2); }
+  .who-3 { background: var(--color-who-3); } .who-4 { background: var(--color-who-4); } .who-5 { background: var(--color-who-5); }
+
+  .dialog-backdrop { background: rgb(18 27 25 / 0.45); transition: opacity 160ms var(--ease-settle); }
+  .dialog-popup { transition: opacity 160ms var(--ease-settle), scale 160ms var(--ease-settle); }
+  .drawer-popup { transition: translate 200ms var(--ease-settle); }
+  .menu-popup { transition: opacity 120ms var(--ease-settle); }
+  .toast { transition: opacity 160ms var(--ease-settle); }
+  :is(.dialog-backdrop, .dialog-popup, .menu-popup, .toast):is([data-starting-style], [data-ending-style]) { opacity: 0; }
+  .dialog-popup:is([data-starting-style], [data-ending-style]) { scale: 0.98; }
+  .drawer-popup:is([data-starting-style], [data-ending-style]) { translate: 100% 0; }
+
+  /* A wait shorter than a moment shows nothing. */
+  .late { animation: appear 0s 400ms both; }
+  @keyframes appear { from { visibility: hidden; } to { visibility: visible; } }
+
+  /* Dividers: a 1px line, a wider hit area, and a grip in the toolbar row that covers no text. */
+  .divider { position: relative; width: 1px; flex: none; background: var(--color-line); cursor: col-resize; touch-action: none; z-index: 3; }
+  .divider::before { content: ""; position: absolute; inset: 0 -4px; }
+  .divider::after { content: ""; position: absolute; top: 7px; left: -12px; width: 24px; height: 24px; }
+  .divider:is(:hover, :focus-visible, [data-dragging])::before { inset: 0 -1px; background: var(--color-accent); }
+  @media (pointer: coarse) { .divider::after { width: 44px; height: 44px; left: -22px; top: 2px; } }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { scroll-behavior: auto !important; transition-property: opacity, color, background-color !important; transition-duration: 80ms !important; }
+  :is(.dialog-popup, .drawer-popup):is([data-starting-style], [data-ending-style]) { scale: 1; translate: none; }
+  .preview-jump-marker { animation: jump 0s 900ms forwards; }
+}
+
+@media (forced-colors: active) {
+  .page { forced-color-adjust: none; outline: 1px solid CanvasText; }
+  [data-note-id], .menu-popup, .dialog-popup { border: 1px solid CanvasText; }
+  [data-note-id][aria-current="true"], .text-view .is-active { outline: 3px solid Highlight; }
+  .seg-on, [aria-pressed="true"], [role="treeitem"][aria-selected="true"], [data-highlighted] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .save-dot, .who { forced-color-adjust: none; }
+}

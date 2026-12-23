@@ -3,17 +3,18 @@
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use tower_sessions::Session as TowerSession;
 
-use super::account::session_cookie;
+use super::account::login_account;
 use super::{Answer, App, Fail, Json, Need, Path, admin, member, signed_in, valid};
 use crate::api::{
     AcceptInvitation, AcceptMode, CompletePasswordReset, CreatedInvitation, ErrorCode,
     NewInvitation, PasswordResetLink, User,
 };
+use crate::auth::{AuthSession, random_token};
 use crate::limits::INVITATION_TTL;
-use crate::oidc::random_token;
 use crate::store::{InvitationRefusal, ResetRefusal};
 
 fn invitation_ttl_secs() -> i64 {
@@ -52,25 +53,25 @@ fn reset_refusal(r: ResetRefusal) -> Fail {
     }
 }
 
-/// `GET /api/projects/{project}/invitations` (owner only).
 pub async fn list(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(project): Path<String>,
 ) -> Answer {
-    member(&app, &headers, &project, Need::Owner)?;
+    member(&app, &auth_session, &session, &project, Need::Owner).await?;
     let list = app.store_ref().list_invitations(&project)?;
     Ok(axum::Json(list).into_response())
 }
 
-/// `POST /api/projects/{project}/invitations` (owner only).
 pub async fn create(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(project): Path<String>,
     Json(body): Json<NewInvitation>,
 ) -> Answer {
-    let (caller, _) = member(&app, &headers, &project, Need::Owner)?;
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Owner).await?;
     let token = random_token();
     let (id, created_at, expires_at) = app.store_ref().create_invitation(
         &project,
@@ -95,13 +96,13 @@ pub async fn create(
         .into_response())
 }
 
-/// `DELETE /api/projects/{project}/invitations/{invitation}` (owner only).
 pub async fn revoke(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path((project, invitation)): Path<(String, String)>,
 ) -> Answer {
-    let (caller, _) = member(&app, &headers, &project, Need::Owner)?;
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Owner).await?;
     match app.store_ref().revoke_invitation(&project, &invitation)? {
         Ok(()) => {
             tracing::info!(by = %caller.user.id, project, invitation, "invitation revoked");
@@ -111,7 +112,6 @@ pub async fn revoke(
     }
 }
 
-/// `GET /api/invitations/{token}` (public).
 pub async fn get(State(app): State<App>, Path(token): Path<String>) -> Answer {
     let info = app
         .store_ref()
@@ -120,18 +120,17 @@ pub async fn get(State(app): State<App>, Path(token): Path<String>) -> Answer {
     Ok(axum::Json(info).into_response())
 }
 
-/// `POST /api/invitations/{token}/accept` (public or signed in, Origin-checked).
 pub async fn accept(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(token): Path<String>,
     Json(body): Json<AcceptInvitation>,
 ) -> Answer {
-    // Already signed in: consume invitation and add/upgrade membership.
-    if let Ok(caller) = signed_in(&app, &headers) {
-        let (accepted, _) = app
+    if let Ok(caller) = signed_in(&auth_session, &session).await {
+        let accepted = app
             .store_ref()
-            .accept_invitation_existing(&token, &caller.user.id, None)?
+            .accept_invitation_existing(&token, &caller.user.id)?
             .map_err(invitation_refusal)?;
         tracing::info!(
             user = %caller.user.id,
@@ -141,14 +140,15 @@ pub async fn accept(
         return Ok(axum::Json(accepted).into_response());
     }
 
-    // Signed out: pre-check invitation before doing any password work.
     app.store_ref()
         .check_invitation(&token)?
         .map_err(invitation_refusal)?;
 
     match body.mode {
-        Some(AcceptMode::Register) => accept_register(&app, &token, &body).await,
-        Some(AcceptMode::Login) => accept_login(&app, &token, &body).await,
+        Some(AcceptMode::Register) => {
+            accept_register(&app, &auth_session, &session, &token, &body).await
+        }
+        Some(AcceptMode::Login) => accept_login(&app, &auth_session, &session, &token, &body).await,
         None => Err(Fail::field(
             "mode",
             "sign in first, or choose register or login",
@@ -156,7 +156,13 @@ pub async fn accept(
     }
 }
 
-async fn accept_register(app: &App, token: &str, body: &AcceptInvitation) -> Answer {
+async fn accept_register(
+    app: &App,
+    auth_session: &AuthSession,
+    session: &TowerSession,
+    token: &str,
+    body: &AcceptInvitation,
+) -> Answer {
     let email = valid::email("email", body.email.as_deref().unwrap_or(""))?;
     let password = body.password.as_deref().unwrap_or("");
     valid::password("password", password)?;
@@ -173,26 +179,26 @@ async fn accept_register(app: &App, token: &str, body: &AcceptInvitation) -> Ans
         is_admin: false,
         has_password: true,
     };
-    let session_tok = random_token();
-    let (accepted, session_info) = app
+    let accepted = app
         .store_ref()
-        .accept_invitation_register(token, &user, Some(&hash), None, &session_tok)?
+        .accept_invitation_register(token, &user, &hash)?
         .map_err(invitation_refusal)?;
+    login_account(auth_session, session, &user, &hash).await?;
     tracing::info!(
         user = %user.id,
         project = %accepted.project_id,
         "invitation accepted with new account"
     );
-    let cookie = session_cookie(app, &session_tok, session_info.expires_at);
-    Ok((
-        StatusCode::OK,
-        [(header::SET_COOKIE, cookie)],
-        axum::Json(accepted),
-    )
-        .into_response())
+    Ok(axum::Json(accepted).into_response())
 }
 
-async fn accept_login(app: &App, token: &str, body: &AcceptInvitation) -> Answer {
+async fn accept_login(
+    app: &App,
+    auth_session: &AuthSession,
+    session: &TowerSession,
+    token: &str,
+    body: &AcceptInvitation,
+) -> Answer {
     let email = body.email.as_deref().unwrap_or("").trim().to_lowercase();
     let password = body.password.as_deref().unwrap_or("").to_owned();
     let passwords = app.passwords();
@@ -206,7 +212,7 @@ async fn accept_login(app: &App, token: &str, body: &AcceptInvitation) -> Answer
     let found = app.store_ref().credentials(&email)?;
     let hash = found.as_ref().and_then(|(_, hash)| hash.clone());
     let matches = passwords.verify(password.clone(), hash.clone()).await?;
-    let (Some((user, _)), true, Some(hash)) = (found, matches, hash) else {
+    let (Some((user, _)), true, Some(mut active_hash)) = (found, matches, hash) else {
         passwords.failed(&email, Instant::now());
         return Err(Fail::new(
             ErrorCode::WrongCredentials,
@@ -214,39 +220,35 @@ async fn accept_login(app: &App, token: &str, body: &AcceptInvitation) -> Answer
         ));
     };
     passwords.succeeded(&email);
-    if passwords.outdated(&hash)
+    if passwords.outdated(&active_hash)
         && let Ok(Ok(new)) = passwords.hash(password).await
-        && app.store_ref().rehash_password(&user.id, &hash, &new)?
+        && app
+            .store_ref()
+            .rehash_password(&user.id, &active_hash, &new)?
     {
         tracing::info!(user = %user.id, "stored a password hash with the current parameters");
+        active_hash = new;
     }
-    let session_tok = random_token();
-    let (accepted, session_info) = app
+    let accepted = app
         .store_ref()
-        .accept_invitation_existing(token, &user.id, Some(&session_tok))?
+        .accept_invitation_existing(token, &user.id)?
         .map_err(invitation_refusal)?;
-    let session_info = session_info.ok_or_else(|| Fail::internal("missing session"))?;
+    login_account(auth_session, session, &user, &active_hash).await?;
     tracing::info!(
         user = %user.id,
         project = %accepted.project_id,
         "invitation accepted after sign-in"
     );
-    let cookie = session_cookie(app, &session_tok, session_info.expires_at);
-    Ok((
-        StatusCode::OK,
-        [(header::SET_COOKIE, cookie)],
-        axum::Json(accepted),
-    )
-        .into_response())
+    Ok(axum::Json(accepted).into_response())
 }
 
-/// `POST /api/admin/users/{user}/reset-link` (admin only).
 pub async fn create_reset_link(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(user): Path<String>,
 ) -> Answer {
-    let caller = admin(&app, &headers)?;
+    let caller = admin(&auth_session, &session).await?;
     let token = random_token();
     let Some((id, expires_at)) = app.store_ref().create_password_reset(
         &user,
@@ -270,7 +272,6 @@ pub async fn create_reset_link(
         .into_response())
 }
 
-/// `GET /api/password-resets/{token}` (public).
 pub async fn get_reset(State(app): State<App>, Path(token): Path<String>) -> Answer {
     let info = app
         .store_ref()
@@ -279,13 +280,13 @@ pub async fn get_reset(State(app): State<App>, Path(token): Path<String>) -> Ans
     Ok(axum::Json(info).into_response())
 }
 
-/// `POST /api/password-resets/{token}` (public, Origin-checked).
 pub async fn complete_reset(
     State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(token): Path<String>,
     Json(body): Json<CompletePasswordReset>,
 ) -> Answer {
-    // Pre-check before Argon2 work.
     app.store_ref()
         .password_reset_info(&token)?
         .map_err(reset_refusal)?;
@@ -295,17 +296,11 @@ pub async fn complete_reset(
         .hash(body.password)
         .await?
         .map_err(Fail::internal)?;
-    let session_tok = random_token();
-    let (user, session_info) = app
+    let user = app
         .store_ref()
-        .complete_password_reset(&token, &hash, &session_tok)?
+        .complete_password_reset(&token, &hash)?
         .map_err(reset_refusal)?;
+    login_account(&auth_session, &session, &user, &hash).await?;
     tracing::info!(user = %user.id, "password reset completed");
-    let cookie = session_cookie(&app, &session_tok, session_info.expires_at);
-    Ok((
-        StatusCode::OK,
-        [(header::SET_COOKIE, cookie)],
-        axum::Json(user),
-    )
-        .into_response())
+    Ok(axum::Json(user).into_response())
 }

@@ -11,6 +11,7 @@
 //! | sign-out, sign-out everywhere, password change elsewhere | that session's, or the account's others | 4401 |
 //! | account deleted | the account's | 4401 |
 //! | session expired | that session's, within a minute | 4401 |
+//! | share link revoked | every guest grant for that link | 4004 |
 //! | member removed, project deleted | that member's, or the project's | 4004 |
 //! | role changed so the member may no longer write | that member's in the project | 4003 |
 //! | role changed otherwise | the role, at once, for the next update | none |
@@ -68,20 +69,22 @@ pub struct Grants {
 }
 
 struct Holder {
-    session: Vec<u8>,
+    session: String,
     user: String,
     project: String,
+    share_link_id: Option<String>,
     state: watch::Sender<State>,
 }
 
 impl Grants {
     pub(crate) fn add(
         self: &Arc<Self>,
-        session: Vec<u8>,
+        session: String,
         user: User,
         project: &str,
         role: Role,
         expires_at: i64,
+        share_link_id: Option<String>,
     ) -> Grant {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (state, watch) = watch::channel(State {
@@ -95,6 +98,7 @@ impl Grants {
                 session,
                 user: user.id.clone(),
                 project: project.to_owned(),
+                share_link_id,
                 state,
             },
         );
@@ -107,8 +111,8 @@ impl Grants {
         }
     }
 
-    /// Ends every grant of the session whose token hashes to `session`.
-    pub(crate) fn signed_out(&self, session: &[u8]) {
+    /// Ends every grant of the given session ID.
+    pub(crate) fn signed_out(&self, session: &str) {
         self.end(
             |h| h.session == session,
             End {
@@ -118,8 +122,8 @@ impl Grants {
         );
     }
 
-    /// Ends every grant of `user` but those of the session `keep`.
-    pub(crate) fn signed_out_except(&self, user: &str, keep: &[u8], reason: &'static str) {
+    /// Ends every grant of `user` except those belonging to session `keep`.
+    pub(crate) fn signed_out_except(&self, user: &str, keep: &str, reason: &'static str) {
         self.end(
             |h| h.user == user && h.session != keep,
             End {
@@ -136,6 +140,17 @@ impl Grants {
             End {
                 code: close::SIGNED_OUT,
                 reason: "your account was deleted",
+            },
+        );
+    }
+
+    /// Ends every guest grant associated with a revoked share link.
+    pub(crate) fn share_link_revoked(&self, share_link_id: &str) {
+        self.end(
+            |h| h.share_link_id.as_deref() == Some(share_link_id),
+            End {
+                code: close::NOT_FOUND,
+                reason: "This share link was revoked",
             },
         );
     }
@@ -198,7 +213,7 @@ impl Grants {
     }
 
     /// Moves the end of every grant of a session.
-    pub(crate) fn renewed(&self, session: &[u8], expires_at: i64) {
+    pub(crate) fn renewed(&self, session: &str, expires_at: i64) {
         for holder in self.lock().values().filter(|h| h.session == session) {
             holder
                 .state
@@ -294,9 +309,6 @@ impl Ending {
             if let Some(end) = state.end() {
                 return end;
             }
-            // Wake at least every minute: the monotonic clock may stand still
-            // while the machine sleeps, and the session expires by the wall
-            // clock.
             let left = state.expires_at - now_secs();
             let nap = Duration::from_secs(u64::try_from(left.clamp(1, 60)).unwrap_or(60));
             tokio::select! {

@@ -1,16 +1,16 @@
 # Contributing
 
-Open an issue before you start a large change. [DESIGN.md](DESIGN.md) says what Nisaba should become and in what order.
+Open an issue before starting a large change. [DESIGN.md](DESIGN.md) describes the architecture.
 
-## Tools
+## Toolchain
 
-- Rust: `rust-toolchain.toml` picks the version and adds the `wasm32-unknown-unknown` target.
-- `wasm-bindgen-cli` at the version of `wasm-bindgen` in `Cargo.lock`.
-- [Bun](https://bun.sh) 1.3 and Node 22 or newer.
+- **Rust 1.94** — pinned in [rust-toolchain.toml](rust-toolchain.toml) (includes `rustfmt`, `clippy`, and the `wasm32-unknown-unknown` target).
+- **`wasm-bindgen-cli`** — matching the `wasm-bindgen` version in `Cargo.lock` (`0.2.130`).
+- **[Bun](https://bun.sh) 1.3** and **Node 22+** — the web client uses Effect 4.2 (`effect/ui/html`), Tailwind CSS v4, CodeMirror 6, Oxlint, Vitest, and Playwright with `@axe-core/playwright`.
 
 ## Checks
 
-CI runs these. Run them before you open a pull request:
+CI runs these checks. Run them before opening a pull request:
 
 ```sh
 node scripts/build-wasm.mjs
@@ -22,13 +22,16 @@ bun run test
 bun run build
 cd ..
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked -p nisaba-server --lib api::tests
+cargo test --locked --workspace
 ```
 
-The server embeds `web/dist-server`, so build the web client before you test the server.
+The server embeds `web/dist-server`, so build the web client before running server tests.
 
-The browser tests drive the real server binary in Chromium and Firefox. Each test starts its own server on a free port with an empty data directory. Build the client and a release binary first:
+### Browser E2E and accessibility tests
+
+Playwright tests drive the real `nisaba` binary in Chromium and Firefox (including `@axe-core/playwright` accessibility checks). Each test starts an isolated server on a free port with a temporary data directory:
 
 ```sh
 cargo build --release -p nisaba-server
@@ -37,26 +40,26 @@ bunx playwright install chromium firefox
 bun run e2e
 ```
 
-`NISABA_BIN` names another binary. `e2e/speed.spec.ts` measures the client's speed targets (DESIGN.md section 11) in Chromium and fails beyond them; on a machine that is busy with other work, `SPEED_SLACK=3` multiplies the targets. `SHOTS=1 bun run e2e shots` writes a screenshot of every screen and state, in both themes, to `/tmp/nisaba-web-shots`.
+Set `NISABA_BIN` to point at a debug or custom binary. `e2e/speed.spec.ts` checks performance budgets in Chromium (`SPEED_SLACK=3` relaxes them on a busy machine), and `SHOTS=1 bun run e2e shots` writes screenshots to `/tmp/nisaba-web-shots`.
 
-The measurements in the pull request text come from a test that is off by default:
+Server throughput and latency measurements are available via:
 
 ```sh
 cargo test --release -p nisaba-server --test measure -- --ignored --nocapture
 ```
 
-On Linux, `cargo test` includes `crates/nisaba-server/tests/sandbox.rs`, which fails on a kernel that cannot sandbox exports: one older than 6.2, or without Landlock or seccomp. It does not skip.
+## Conventions
 
-## Rules
+- **API schema and generated types**: `crates/nisaba-server/src/api/` (`types.rs` and `routes.rs`) is the single source of truth for the HTTP API, WebSocket close codes, and limits. After changing any of them, regenerate and commit `api/openapi.json` and `web/src/api/api.gen.ts`:
+  ```sh
+  NISABA_WRITE_API=1 cargo test -p nisaba-server --lib api
+  ```
+  CI fails if the generated files are stale.
+- **Route conformance**: every new route needs an entry in `crates/nisaba-server/src/api/routes.rs` and a handler in `crates/nisaba-server/src/http/`; `every_route_answers_as_described` verifies each route against the schema.
+- **Limits**: add fixed server limits to `crates/nisaba-server/src/limits.rs` and test them at their boundaries.
+- **Web API client**: call the server only through `call` in `web/src/api/client.ts` and branch on stable error `code` values rather than message text.
+- **Tests and hygiene**: add tests for every behavior change. Never commit build output, `.env` files, or secrets.
 
-- `crates/nisaba-server/src/api/` describes the HTTP API: `types.rs` holds the JSON bodies and `routes.rs` every route. When you change either, or a close code or limit, run `NISABA_WRITE_API=1 cargo test -p nisaba-server --lib api` and commit `api/openapi.json` and `web/src/app/api.gen.ts`. CI fails when they are stale.
-- A new route needs an entry in `routes.rs` and a handler in `crates/nisaba-server/src/http/mod.rs`; the conformance test `every_route_answers_as_described` then calls it.
-- Put a new fixed limit in `crates/nisaba-server/src/limits.rs`, and test it at its edge.
-- Add a test for each change in behaviour.
-- The web client calls the API only through `call` in `web/src/app/api.ts`, and a screen branches on an error's `code`, never on its message.
-- Every action of the workspace is a command in `web/src/app/Workspace.tsx`, so the palette and the shortcut sheet list it.
-- Commit no build output, `.env` files or secrets.
+## License
 
-## Licence
-
-Nisaba is under the AGPL-3.0-only licence ([LICENSE](LICENSE)). You license your contribution under the same terms.
+Nisaba is licensed under AGPL-3.0-only ([LICENSE](LICENSE)). Contributions are accepted under the same license.

@@ -168,13 +168,9 @@ pub fn build_archive(
     // Project files under `files/...`.
     let files = project::files(doc);
     let mut seen_paths = HashSet::new();
-    let mut has_references_yml = false;
     for file in files {
         if project::check_path(&file.path).is_err() || !seen_paths.insert(file.path.clone()) {
             continue;
-        }
-        if file.path == nisaba_compile_core::references::REFERENCES_YML {
-            has_references_yml = true;
         }
         let zip_path = format!("files/{}", file.path);
         match (file.text, file.hash) {
@@ -186,10 +182,6 @@ pub fn build_archive(
             }
             (None, None) => {}
         }
-    }
-    if !has_references_yml && let Some(yml) = project::references_yml(doc) {
-        let zip_path = format!("files/{}", nisaba_compile_core::references::REFERENCES_YML);
-        write_entry(&mut zip, &zip_path, yml.as_bytes(), opts)?;
     }
 
     // `references.json`: CSL-JSON array.
@@ -541,7 +533,10 @@ fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ArchiveEr
             ));
         }
 
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry
+            .name()
+            .map_err(|e| ArchiveError::Invalid(format!("invalid zip entry name {i}: {e}")))?
+            .into_owned();
         let is_dir = entry.is_dir() || raw_name.ends_with('/');
         let normalized = validate_zip_path(&raw_name, is_dir)?;
         if is_dir {
@@ -748,8 +743,6 @@ fn import_files_only(
                 .map_err(|e| ArchiveError::Invalid(e.to_string()))?;
         }
     }
-    let synthesized_yml = project::references_yml(&doc);
-
     // Files under `files/...`.
     let files_map = doc.get_map(FILES);
     let mut text_files: HashMap<String, (String, LoroText, String)> = HashMap::new();
@@ -761,12 +754,6 @@ fn import_files_only(
         };
         let rel = project::check_path(rel)
             .map_err(|why| ArchiveError::Invalid(format!("invalid file path {rel}: {why}")))?;
-        if rel == nisaba_compile_core::references::REFERENCES_YML
-            && let Some(ref synth) = synthesized_yml
-            && std::str::from_utf8(bytes).ok() == Some(synth.as_str())
-        {
-            continue;
-        }
         let id = new_id();
         let entry = files_map
             .insert_container(&id, LoroMap::new())

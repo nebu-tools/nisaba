@@ -64,8 +64,7 @@ export function minimalDiff(before: string, after: string): { from: number; to: 
 }
 
 /** Applies a CodeMirror ChangeSet to `text`, preserving CRLF offsets and line endings. */
-export function applyChangesToLoro(text: LoroText, changes: ChangeSet): void {
-  const loroBefore = text.toString()
+export function applyChangesToLoro(text: LoroText, changes: ChangeSet, loroBefore = text.toString()): void {
   const useCrlf = loroBefore.includes("\r\n")
   let shift = 0
   changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
@@ -122,13 +121,7 @@ function textRuns(text: LoroText): TextRun[] {
  * Returns the desired cursor offset in Loro UTF-16 coordinates if the editor text
  * needs reconciliation (e.g. when deleted text was kept as a `del` mark).
  */
-export function applySuggestedChangesToLoro(
-  text: LoroText,
-  changes: ChangeSet,
-  author: string,
-  now = Date.now(),
-): number | undefined {
-  const loroBefore = text.toString()
+export function applySuggestedChangesToLoro(text: LoroText, changes: ChangeSet, author: string, now = Date.now(), loroBefore = text.toString()): number | undefined {
   const useCrlf = loroBefore.includes("\r\n")
   let shift = 0
   let desiredCursor: number | undefined
@@ -139,10 +132,11 @@ export function applySuggestedChangesToLoro(
     let insert = inserted.toString()
     if (useCrlf) insert = insert.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n")
 
+    const operation = loroTo > loroFrom && insert ? { opId: newReviewId() } : {}
     let insertAt = loroFrom
     if (loroTo > loroFrom) {
       const runs = textRuns(text)
-      const delVal = encodeMark({ id: newReviewId(), author, time: now })
+      const delVal = encodeMark({ ...operation, id: newReviewId(), author, time: now })
       // Walk overlapping runs from right to left so deleting own `ins` doesn't shift earlier offsets.
       let keptAfterFrom = 0
       const overlaps: { start: number; end: number; ownIns: boolean; hasDel: boolean }[] = []
@@ -188,9 +182,9 @@ export function applySuggestedChangesToLoro(
         beforeRuns.some((r) => r.delRaw !== undefined && r.start < insertAt && insertAt < r.end) ||
         (prevRun?.delRaw !== undefined && nextRun?.delRaw !== undefined)
       const markVal =
-        prevRun?.insAuthor === author && prevRun.insRaw && prevRun.delRaw === undefined
+        !operation.opId && prevRun?.insAuthor === author && prevRun.insRaw && prevRun.delRaw === undefined
           ? prevRun.insRaw
-          : encodeMark({ id: newReviewId(), author, time: now })
+          : encodeMark({ ...operation, id: newReviewId(), author, time: now })
       text.insert(insertAt, insert)
       if (insideDel) {
         text.unmark({ start: insertAt, end: insertAt + insert.length }, DELETED)
@@ -239,7 +233,11 @@ function changesFor(batch: LoroEventBatch, text: LoroText): ChangeSpec[] {
 export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Binding {
   const origin = `cm:${++bindings}`
   // File tree changes are not undone from the editor.
-  const manager = new UndoManager(doc, { mergeInterval: 600, maxUndoSteps: 500, excludeOriginPrefixes: [TREE_ORIGIN] })
+  const manager = new UndoManager(doc, {
+    mergeInterval: 600,
+    maxUndoSteps: 500,
+    excludeOriginPrefixes: [TREE_ORIGIN, "decision", "comment", "boundary"],
+  })
   let view: EditorView | undefined
   let selection: { anchor: Cursor | undefined; head: Cursor | undefined } = { anchor: undefined, head: undefined }
 
@@ -261,23 +259,22 @@ export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Bi
 
   const plugin = ViewPlugin.define((v) => {
     view = v
-    let hasCrlf = text.toString().includes("\r\n")
+    let loroNow = text.toString()
     const unsubscribe = doc.subscribe((batch) => {
       if (batch.by === "local" && batch.origin === origin) return
-      const loroAfter = text.toString()
-      const afterHasCrlf = loroAfter.includes("\r\n")
-      if (!hasCrlf && !afterHasCrlf) {
+      const before = loroNow
+      loroNow = text.toString()
+      if (!before.includes("\r\n") && !loroNow.includes("\r\n")) {
         const changes = changesFor(batch, text)
         if (changes.length > 0) v.dispatch({ changes, annotations: fromLoro.of(true) })
         // A safety net: if the two ever differ in length, take Loro's text whole.
-        if (v.state.doc.length !== loroAfter.length) {
-          v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: loroAfter }, annotations: fromLoro.of(true) })
+        if (v.state.doc.length !== loroNow.length) {
+          v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: loroNow }, annotations: fromLoro.of(true) })
         }
       } else {
-        const diff = minimalDiff(v.state.doc.toString(), stripCrlf(loroAfter))
+        const diff = minimalDiff(v.state.doc.toString(), stripCrlf(loroNow))
         if (diff) v.dispatch({ changes: diff, annotations: fromLoro.of(true) })
       }
-      hasCrlf = afterHasCrlf
       if (batch.events.some((e) => e.target === text.id)) options?.onChange?.()
     })
     return {
@@ -289,18 +286,16 @@ export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Bi
           for (const tr of update.transactions) {
             if (!tr.docChanged || tr.annotation(fromLoro)) continue
             if (suggestAuthor) {
-              desiredCursor = applySuggestedChangesToLoro(text, tr.changes, suggestAuthor)
+              desiredCursor = applySuggestedChangesToLoro(text, tr.changes, suggestAuthor, Date.now(), loroNow)
             } else {
-              applyChangesToLoro(text, tr.changes)
+              applyChangesToLoro(text, tr.changes, loroNow)
             }
+            loroNow = text.toString()
             wrote = true
           }
           if (wrote) {
             doc.commit({ origin })
-            const loroNow = text.toString()
-            hasCrlf = loroNow.includes("\r\n")
-            const expectedCm = stripCrlf(loroNow)
-            if (update.state.doc.toString() !== expectedCm) {
+            if ((suggestAuthor || loroNow.includes("\r\n")) && update.state.doc.toString() !== stripCrlf(loroNow)) {
               const targetCursor = desiredCursor
               queueMicrotask(() => {
                 if (!view) return
@@ -321,7 +316,6 @@ export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Bi
           }
         }
         if (update.selectionSet || update.docChanged) {
-          const loroNow = text.toString()
           const main = update.state.selection.main
           selection = {
             anchor: text.getCursor(cmToLoroOffset(loroNow, main.anchor)),
@@ -337,8 +331,8 @@ export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Bi
     }
   })
 
-  const undo = (): boolean => (manager.canUndo() && manager.undo(), true)
-  const redo = (): boolean => (manager.canRedo() && manager.redo(), true)
+  const undo = (view: EditorView): boolean => (!view.state.readOnly && manager.canUndo() && manager.undo(), true)
+  const redo = (view: EditorView): boolean => (!view.state.readOnly && manager.canRedo() && manager.redo(), true)
   return {
     extension: [
       plugin,

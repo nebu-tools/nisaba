@@ -1,4 +1,4 @@
-//! The sync upgrade.
+//! The sync upgrade for both authenticated project members and share-link guests.
 
 use std::sync::Arc;
 
@@ -6,12 +6,13 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use nisaba_sync::close;
+use tower_sessions::Session as TowerSession;
 
-use super::{Answer, App, Fail, Path, Query, token};
+use super::{Answer, App, Fail, Path, Query, active_guest, signed_in};
 use crate::api::{ErrorCode, SyncQuery};
+use crate::auth::AuthSession;
 use crate::limits::SOCKETS_PER_ACCOUNT;
 
-/// Counts one sync socket of an account while it lives.
 struct SocketSlot {
     app: App,
     user: String,
@@ -57,15 +58,10 @@ impl Drop for SocketSlot {
     }
 }
 
-/// Opens a sync socket. A handshake from another origin gets a plain 403. A
-/// handshake from this server's pages is upgraded even when the caller may
-/// not open the project, and the socket is then closed with a code the
-/// client acts on: signed out (4401), no such project (4004), too many
-/// sockets (4029) or the server stopping (1012). The two refusals of access
-/// look alike for a project that does not exist and one the caller is not a
-/// member of. The socket holds a grant from the session (`access.rs`).
 pub async fn upgrade(
     State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
     headers: HeaderMap,
     Path(project): Path<String>,
     Query(q): Query<SyncQuery>,
@@ -78,19 +74,42 @@ pub async fn upgrade(
         ));
     }
     let ws = ws.map_err(|e| Fail::new(ErrorCode::InvalidRequest, e.to_string()))?;
-    // A message is at most one part and its header.
     let max = nisaba_sync::PART + 64;
     let ws = ws.max_message_size(max).max_frame_size(max);
     if app.is_stopping() {
         return Ok(refuse(ws, close::RESTARTING, "the server is stopping"));
     }
-    let Some(token) = token(&app, &headers) else {
+
+    // Prefer a registered project member grant; otherwise fall back to an active share-link guest.
+    let grant_result = if let Ok(caller) = signed_in(&auth_session, &session).await {
+        let user_grant =
+            app.store_ref()
+                .grant_with_epoch(&caller.session_id, &project, q.epoch.as_deref())?;
+        match user_grant {
+            Err(code) if code == close::NOT_FOUND => {
+                if let Some(guest) = active_guest(&app, &session, Some(&project)).await? {
+                    app.store_ref().grant_guest(
+                        &caller.session_id,
+                        &guest.id,
+                        &project,
+                        q.epoch.as_deref(),
+                    )?
+                } else {
+                    Err(code)
+                }
+            }
+            other => other,
+        }
+    } else if let Some(guest) = active_guest(&app, &session, Some(&project)).await?
+        && let Some(sid) = session.id()
+    {
+        app.store_ref()
+            .grant_guest(&sid.to_string(), &guest.id, &project, q.epoch.as_deref())?
+    } else {
         return Ok(refuse(ws, close::SIGNED_OUT, "sign in first"));
     };
-    let grant = match app
-        .store_ref()
-        .grant_with_epoch(&token, &project, q.epoch.as_deref())?
-    {
+
+    let grant = match grant_result {
         Ok(grant) => grant,
         Err(code) if code == close::NOT_FOUND => {
             return Ok(refuse(ws, code, "no such project"));
@@ -119,7 +138,6 @@ pub async fn upgrade(
     }))
 }
 
-/// Upgrades and at once closes with `code`.
 fn refuse(ws: WebSocketUpgrade, code: u16, reason: &'static str) -> Response {
     ws.on_upgrade(move |mut socket| async move {
         crate::sync::close_with(&mut socket, code, reason).await;

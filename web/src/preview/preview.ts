@@ -1,3 +1,5 @@
+import { CompilerBridge } from "../compiler/bridge"
+import type { Query } from "../compiler/protocol"
 /**
  * The page view: a column of page canvases fed by the preview worker.
  *
@@ -9,18 +11,17 @@
  * preview compiles again, so `datetime.today()` shows the new day. What is sent to the worker and when is decided by
  * `Feed` (feed.ts); this class owns the worker, the DOM and the metrics.
  */
-import type { View } from "../app/api.gen"
+import type { View } from "../api/api.gen"
 import type { FileIndex } from "../sync/files"
-import type { BibEntry, ImportPreview } from "../sync/references"
 import { toOriginalRange } from "../sync/review"
-import { metrics } from "../app/metrics"
-import { keep } from "../app/shell"
-import { fetchOk, untilMidnight } from "./apply"
+import { metrics } from "../metrics"
+import { fetchOk, untilMidnight } from "../compiler/apply"
 import { Feed, indexStates } from "./feed"
 import { clientToPagePoints, isFreshCompile, pageScalePxPerPt, spanTransform, textRunLayout } from "./jump"
-import type { FromWorker, PreviewLocation, Problem, SourceLocation, TextRun, ToWorker } from "./messages"
+import type { FromWorker, PreviewLocation, Problem, SourceLocation, TextRun, ToWorker } from "../compiler/protocol"
 
 export interface PreviewEvents {
+  skipClick?(event: MouseEvent): boolean
   /** The problems of the newest compile. */
   problems(problems: Problem[]): void
   /** The preview failed and retries by itself, or it recovered (`undefined`). */
@@ -34,7 +35,46 @@ export interface PreviewEvents {
 }
 
 export class Preview {
-  private worker: Worker | undefined
+  get currentLayout() {
+    return this.feed.state.kind === "idle" ? this.layoutCompileId : 0
+  }
+  private entry = "main.typ"
+  private zoom = 1
+  private ide: CompilerBridge | undefined
+  async query<Q extends Query>(q: Q, signal?: AbortSignal) {
+    const id = await this.feed.ensureCompiled()
+    if (this.worker?.revision !== id || signal?.aborted) throw Error("Stale layout")
+    if (this.reviewView === "written" || !q.type.startsWith("ide-")) return this.worker.query(q, signal)
+    if (!this.ide) {
+      const ide = new CompilerBridge((m) => {
+        if (m.type === "page") m.bitmap.close()
+        // The bridge terminates on both worker errors and explicit failures.
+        if (m.type === "failed" && this.ide === ide) this.ide = undefined
+      }, this.entry)
+      this.ide = ide
+      this.feed.replayAssets((msg) => ide.postMessage(msg))
+      this.compileWritten(ide, id)
+    }
+    return this.ide.query(q, signal)
+  }
+  setEntry(path: string) {
+    this.entry = path
+    this.post({ type: "set-entry", path })
+    this.changed()
+  }
+  setZoom(factor: number) {
+    this.zoom = factor
+    this.pages.forEach((p, i) => {
+      p.style.width = String(factor * 100) + "%"
+      this.stale.add(i)
+    })
+    this.updatePageScales()
+    for (const index of this.visible) this.post({ type: "render", index, scale: this.scale() })
+  }
+  size(page: number) {
+    return this.pageSizes[page]
+  }
+  private worker: CompilerBridge | undefined
   private readonly feed: Feed
   private readonly pages: HTMLDivElement[] = []
   private readonly visible = new Set<number>()
@@ -52,16 +92,18 @@ export class Preview {
   private previewFailed = false
   private midnight: ReturnType<typeof setTimeout> | undefined
   private readonly resized: ResizeObserver
+  private settle: ReturnType<typeof setTimeout> | undefined
   private width = 0
   private requests = 0
   private reviewView: View = "written"
   private pageSizes: [number, number][] = []
+  get layout() {
+    return this.layoutCompileId
+  }
   private layoutCompileId = 0
   private jumpMarker: HTMLDivElement | undefined
   private jumpMarkerTimer: ReturnType<typeof setTimeout> | undefined
   private readonly waiting = new Map<number, { resolve: (bytes: Uint8Array<ArrayBuffer>) => void; reject: (error: Error) => void }>()
-  private readonly importWaiting = new Map<number, { resolve: (preview: ImportPreview) => void; reject: (error: Error) => void }>()
-  private readonly bibWaiting = new Map<number, { resolve: (entries: BibEntry[]) => void; reject: (error: Error) => void }>()
   private readonly sourceAtWaiting = new Map<number, { compileId: number; resolve: (location: SourceLocation | undefined) => void }>()
   private readonly previewAtWaiting = new Map<number, { compileId: number; resolve: (locations: PreviewLocation[]) => void }>()
 
@@ -71,12 +113,10 @@ export class Preview {
     project: string,
     private readonly events: PreviewEvents,
     private readonly opened = performance.now(),
-    private readonly references?: () => [string, string][],
   ) {
-    this.observer = new IntersectionObserver((entries) => this.seen(entries), { root: pane, rootMargin: "100% 0px" })
+    this.observer = new IntersectionObserver((entries) => this.seen(entries), { root: null, rootMargin: "100% 0px" })
     this.feed = new Feed({
       files: () => indexStates(this.index, this.reviewView),
-      ...(this.references ? { references: this.references } : {}),
       post: (msg) => this.post(msg),
       restart: () => this.start(),
       fetchAsset: async (hash, signal) =>
@@ -92,17 +132,17 @@ export class Preview {
     })
     this.label = document.createElement("p")
     this.label.className = "last-good note"
-    this.label.textContent = "Showing the last version that compiled."
+    this.label.textContent = "Showing the last version without errors."
     this.label.hidden = true
     pane.append(this.label)
     // A pane that changed its width shows pages drawn for the old width: draw the visible ones again.
-    let settle: ReturnType<typeof setTimeout> | undefined
+
     this.resized = new ResizeObserver(() => {
       this.updatePageScales()
       if (Math.abs(pane.clientWidth - this.width) < 24) return
       this.width = pane.clientWidth
-      clearTimeout(settle)
-      settle = setTimeout(() => {
+      clearTimeout(this.settle)
+      this.settle = setTimeout(() => {
         for (let i = 0; i < this.pages.length; i++) this.stale.add(i)
         for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale() })
       }, 150)
@@ -136,8 +176,9 @@ export class Preview {
   /** Changes which tracked-change view the preview typesets. */
   setView(view: View): void {
     if (this.reviewView === view) return
+    if (view === "written") this.stopIde()
     this.reviewView = view
-    this.feed.changed()
+    this.feed.replay()
   }
 
   /** Retries at once after a failure. */
@@ -148,42 +189,19 @@ export class Preview {
   destroy(): void {
     this.feed.stop()
     clearTimeout(this.midnight)
+    clearTimeout(this.settle)
     clearTimeout(this.jumpMarkerTimer)
     this.jumpMarker?.remove()
     this.pane.removeEventListener?.("click", this.onClick)
+    this.layoutCompileId = 0
     this.worker?.terminate()
+    this.stopIde()
     this.observer.disconnect()
     this.resized.disconnect()
     for (const { reject } of this.waiting.values()) reject(new Error("the preview was closed"))
-    for (const { reject } of this.importWaiting.values()) reject(new Error("the preview was closed"))
-    for (const { reject } of this.bibWaiting.values()) reject(new Error("the preview was closed"))
     for (const { resolve } of this.sourceAtWaiting.values()) resolve(undefined)
     for (const { resolve } of this.previewAtWaiting.values()) resolve([])
     window.removeEventListener("online", this.online)
-  }
-
-  /** Parses imported references and runs pinakes duplicate detection in the worker. */
-  importReferences(bytes: Uint8Array, format: string | undefined, existing: [string, string][]): Promise<ImportPreview> {
-    const request = ++this.requests
-    return new Promise<ImportPreview>((resolve, reject) => {
-      this.importWaiting.set(request, { resolve, reject })
-      this.post({
-        type: "import-refs",
-        request,
-        bytes,
-        ...(format ? { format } : {}),
-        existingJson: JSON.stringify(existing),
-      })
-    })
-  }
-
-  /** Extracts BibTeX entries from `.bib` text using pinakes in the worker. */
-  extractBibEntries(text: string): Promise<BibEntry[]> {
-    const request = ++this.requests
-    return new Promise<BibEntry[]>((resolve, reject) => {
-      this.bibWaiting.set(request, { resolve, reject })
-      this.post({ type: "extract-bib", request, text })
-    })
   }
 
   /**
@@ -215,20 +233,25 @@ export class Preview {
    * Jumps from a source file and projected UTF-16 offset to the matching
    * location in the preview, scrolling it into view and highlighting it.
    */
-  async jumpToSource(path: string, projectedOffset: number): Promise<boolean> {
+  async pointsAt(path: string, projectedOffset: number): Promise<PreviewLocation[]> {
     try {
       await this.feed.ensureCompiled()
     } catch {
-      return false
+      return []
     }
     const compileId = this.layoutCompileId || this.feed.compileId
-    if (compileId <= 0) return false
+    if (compileId <= 0) return []
     const request = ++this.requests
     const locations = await new Promise<PreviewLocation[]>((resolve) => {
       this.previewAtWaiting.set(request, { compileId, resolve })
       this.post({ type: "preview-at", request, compileId, path, offset: projectedOffset })
     })
-    if (!isFreshCompile(compileId, this.layoutCompileId) || locations.length === 0) return false
+    if (!isFreshCompile(compileId, this.layoutCompileId) || locations.length === 0) return []
+    return locations
+  }
+  async jumpToSource(path: string, projectedOffset: number): Promise<boolean> {
+    const locations = await this.pointsAt(path, projectedOffset)
+    if (!locations.length) return false
     const target = locations[0]!
     const pageEl = this.pages[target.page]
     const size = this.pageSizes[target.page]
@@ -241,9 +264,10 @@ export class Preview {
     const xPct = Math.min(100, Math.max(0, (target.x / size[0]) * 100))
     const yPct = Math.min(100, Math.max(0, (target.y / size[1]) * 100))
     const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
+    const scroller = this.pane.closest<HTMLElement>("[data-desk]") ?? this.pane
     const targetY = pageEl.offsetTop + (pageEl.clientHeight * yPct) / 100
-    const top = Math.max(0, targetY - this.pane.clientHeight * 0.35)
-    this.pane.scrollTo({ top, behavior: reducedMotion ? "auto" : "smooth" })
+    const top = Math.max(0, targetY - scroller.clientHeight * 0.35)
+    scroller.scrollTo({ top, behavior: reducedMotion ? "auto" : "smooth" })
 
     this.showJumpMarker(pageEl, xPct, yPct)
     return true
@@ -267,6 +291,7 @@ export class Preview {
 
   private async handlePageClick(event: MouseEvent): Promise<void> {
     if (event.button !== 0) return
+    if (event.defaultPrevented || this.events.skipClick?.(event)) return
     const sel = window.getSelection()
     if (sel && !sel.isCollapsed) return
     const pageEl = (event.target as HTMLElement | null)?.closest<HTMLDivElement>(".page")
@@ -276,14 +301,14 @@ export class Preview {
     const pts = clientToPagePoints(event.clientX, event.clientY, pageEl.getBoundingClientRect(), this.pageSizes[index])
     if (!pts) return
     const compileId = this.layoutCompileId
-    if (compileId <= 0) return
+    if (compileId <= 0 || this.feed.state.kind !== "idle") return
 
     const request = ++this.requests
     const location = await new Promise<SourceLocation | undefined>((resolve) => {
       this.sourceAtWaiting.set(request, { compileId, resolve })
       this.post({ type: "source-at", request, compileId, index, x: pts.x, y: pts.y })
     })
-    if (!isFreshCompile(compileId, this.layoutCompileId) || !location) return
+    if (this.feed.state.kind !== "idle" || !isFreshCompile(compileId, this.layoutCompileId) || !location) return
 
     const normalized = location.path.replace(/^\/+/, "")
     const file = this.index.at(normalized)
@@ -346,43 +371,45 @@ export class Preview {
 
   /** Starts a fresh worker in place of the current one. */
   private start(): void {
+    this.layoutCompileId = 0
     this.worker?.terminate()
-    const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" })
-    // A message the replaced worker sent before it stopped is not news.
-    worker.onmessage = (event: MessageEvent<FromWorker>) => {
-      if (this.worker === worker) this.receive(event.data)
-    }
-    worker.onerror = (event) => {
-      event.preventDefault()
-      this.feed.workerFailed(event.message || "the worker crashed")
-    }
-    worker.onmessageerror = () => this.feed.workerFailed("a message from the worker could not be read")
-    this.worker = worker
+    this.stopIde()
+    this.worker = new CompilerBridge((m) => this.receive(m), this.entry)
     // The new worker has drawn nothing yet, and answers no request the old one got.
     for (let i = 0; i < this.pages.length; i++) this.stale.add(i)
     for (const { reject } of this.waiting.values()) reject(new Error("the preview restarted; try again"))
     this.waiting.clear()
-    for (const { reject } of this.importWaiting.values()) reject(new Error("the preview restarted; try again"))
-    this.importWaiting.clear()
-    for (const { reject } of this.bibWaiting.values()) reject(new Error("the preview restarted; try again"))
-    this.bibWaiting.clear()
     for (const { resolve } of this.sourceAtWaiting.values()) resolve(undefined)
     this.sourceAtWaiting.clear()
     for (const { resolve } of this.previewAtWaiting.values()) resolve([])
     this.previewAtWaiting.clear()
   }
 
+  private stopIde(): void {
+    this.ide?.terminate()
+    this.ide = undefined
+  }
+
+  private compileWritten(ide: CompilerBridge, id: number): void {
+    // A suggestion can change the written text without changing the displayed projection.
+    for (const f of this.index.list()) if (f.text) ide.postMessage({ type: "text", path: f.path, text: f.text.toString() })
+    ide.postMessage({ type: "compile", id, scale: this.scale(), visible: [-1] })
+  }
+
   private post(msg: ToWorker): void {
     if (msg.type === "compile") {
       this.typedAt = metrics.typedAt
       this.sentAt = performance.now()
+      if (this.ide) this.compileWritten(this.ide, msg.id)
+    } else if (msg.type === "bytes" || msg.type === "remove" || msg.type === "set-entry") {
+      this.ide?.postMessage(msg)
     }
     this.worker?.postMessage(msg)
   }
 
   /** Device pixels per Typst point at the pane's width (A4 is 595 pt wide). */
   private scale(): number {
-    return Math.min(4, ((this.pane.clientWidth - 32) / 595) * devicePixelRatio)
+    return Math.max(0.25, Math.min(4, ((this.pane.clientWidth - 32) / 595) * devicePixelRatio * this.zoom))
   }
 
   private seen(entries: IntersectionObserverEntry[]): void {
@@ -396,32 +423,24 @@ export class Preview {
   }
 
   private receive(msg: FromWorker): void {
+    if (msg.type === "answer") return
     if (!this.feed.accepts(msg)) {
       // A page of an older compile: draw it again from the newest layout.
-      if (msg.type === "page") this.stale.add(msg.index)
+      if (msg.type === "page") {
+        msg.bitmap.close()
+        this.stale.add(msg.index)
+      }
       return
     }
     if (msg.type === "failed") {
       this.feed.workerFailed(msg.message)
     } else if (msg.type === "loading") {
       this.events.loading(msg.received)
-    } else if (msg.type === "fetched") {
-      keep(msg.paths)
     } else if (msg.type === "pdf") {
       const waiting = this.waiting.get(msg.request)
       this.waiting.delete(msg.request)
       if (msg.bytes) waiting?.resolve(msg.bytes as Uint8Array<ArrayBuffer>)
       else waiting?.reject(new Error(msg.error ?? "no PDF"))
-    } else if (msg.type === "import-refs") {
-      const waiting = this.importWaiting.get(msg.request)
-      this.importWaiting.delete(msg.request)
-      if (msg.preview) waiting?.resolve(msg.preview)
-      else waiting?.reject(new Error(msg.error ?? "import failed"))
-    } else if (msg.type === "extract-bib") {
-      const waiting = this.bibWaiting.get(msg.request)
-      this.bibWaiting.delete(msg.request)
-      if (msg.entries) waiting?.resolve(msg.entries)
-      else waiting?.reject(new Error(msg.error ?? "extract failed"))
     } else if (msg.type === "source-at") {
       const waiting = this.sourceAtWaiting.get(msg.request)
       this.sourceAtWaiting.delete(msg.request)
@@ -434,7 +453,7 @@ export class Preview {
       this.layoutCompileId = msg.id
       this.pageSizes = msg.sizes
       const mapped = msg.problems.map((p) => {
-        if (p.path === undefined || p.start === undefined) return p
+        if (p.path == null || p.start == null) return p
         const normalized = p.path.replace(/^\/+/, "")
         const file = this.index.at(normalized)
         if (!file?.text) return { ...p, path: normalized }
@@ -445,10 +464,10 @@ export class Preview {
         return { ...p, path: normalized, start: range.start, end: range.end }
       })
       this.events.problems(mapped)
-      this.events.pages(msg.sizes.length)
       while (this.pages.length < msg.sizes.length) {
         const div = document.createElement("div")
         div.className = "page"
+        div.style.width = String(this.zoom * 100) + "%"
         div.dataset.index = String(this.pages.length)
         div.setAttribute("role", "group")
         div.setAttribute("aria-label", `Page ${this.pages.length + 1}`)
@@ -457,6 +476,8 @@ export class Preview {
         this.pages.push(div)
       }
       for (const div of this.pages.splice(msg.sizes.length)) {
+        this.visible.delete(Number(div.dataset.index))
+        this.stale.delete(Number(div.dataset.index))
         this.observer.unobserve(div)
         div.remove()
       }
@@ -464,6 +485,7 @@ export class Preview {
       this.updatePageScales()
       for (const i of msg.changed) this.stale.add(i)
       this.compileFailed = !msg.ok
+      this.events.pages(msg.sizes.length)
       this.dim()
     } else if (msg.type === "page") {
       this.stale.delete(msg.index)
@@ -483,7 +505,7 @@ export class Preview {
         canvas.height = bitmap.height
         canvas.getContext("bitmaprenderer")!.transferFromImageBitmap(bitmap)
         this.renderTextLayer(div, runs, pageSize)
-      }
+      } else bitmap.close()
       metrics.paint.push({ pixels, domMs: performance.now() - t })
     } else {
       const typed = this.typedAt

@@ -2,7 +2,8 @@
 
 use super::Fail;
 use crate::limits::{
-    CHECKPOINT_NAME_MAX, EMAIL_MAX, NAME_MAX, PASSWORD_MAX, PASSWORD_MIN, PROJECT_NAME_MAX,
+    CHECKPOINT_NAME_MAX, EMAIL_MAX, GUEST_NAME_MAX, NAME_MAX, PASSWORD_MAX, PASSWORD_MIN,
+    PROJECT_NAME_MAX, SHARE_LABEL_MAX,
 };
 
 /// An email, trimmed and in lower case.
@@ -41,6 +42,18 @@ pub fn password(field: &str, password: &str) -> Result<(), Fail> {
 /// A display name, trimmed; `fallback` when empty and one is given.
 pub fn name(field: &str, name: &str, fallback: Option<&str>) -> Result<String, Fail> {
     text(field, name, NAME_MAX, fallback)
+}
+
+pub fn guest_name(name: &str) -> Result<String, Fail> {
+    text("name", name, GUEST_NAME_MAX, None)
+}
+
+pub fn share_label(label: &str) -> Result<Option<String>, Fail> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    text("label", trimmed, SHARE_LABEL_MAX, None).map(Some)
 }
 
 pub fn project_name(name: &str) -> Result<String, Fail> {

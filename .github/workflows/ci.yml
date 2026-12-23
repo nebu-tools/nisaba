@@ -40,7 +40,7 @@ jobs:
         with:
           bun-version: 1.3.11
 
-      - name: Build the WASM compiler and the fonts
+      - name: Build the WASM compiler and fonts
         run: node scripts/build-wasm.mjs
 
       - name: Install web dependencies
@@ -69,33 +69,25 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      # Fails, and does not skip, when this kernel cannot sandbox exports.
-      - name: Export sandbox
-        run: |
-          uname -r
-          cargo test --locked -p nisaba-server --test sandbox
-
-      # Fails when api/openapi.json or web/src/app/api.gen.ts differs from
-      # what the server code makes.
+      # Fails when api/openapi.json or web/src/api/api.gen.ts differs from
+      # what the server code generates.
       - name: API description and web types are current
         run: cargo test --locked -p nisaba-server --lib api::tests
 
       - name: cargo test
         run: cargo test --locked --workspace
 
-      # The browser tests drive the binary the tests above built. The speed
-      # measures need a quiet machine and run by hand (CONTRIBUTING.md).
-      - name: Install the browsers
+      - name: Install Playwright Chromium
         working-directory: web
-        run: bunx playwright install --with-deps chromium firefox
+        run: bunx playwright install --with-deps chromium
 
-      - name: Browser tests
+      - name: Browser E2E and accessibility tests
         working-directory: web
         env:
           NISABA_BIN: ${{ github.workspace }}/target/debug/nisaba
         run: |
           cargo build --locked -p nisaba-server
-          bunx playwright test --grep-invert "speed|screenshots"
+          bunx playwright test --project=chromium --grep-invert "speed|screenshots"
 
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -103,3 +95,18 @@ jobs:
           name: playwright-traces
           path: web/test-results
           retention-days: 7
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

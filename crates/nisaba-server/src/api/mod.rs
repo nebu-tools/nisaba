@@ -1,10 +1,10 @@
-//! The HTTP API and the sync protocol, described once.
+//! The HTTP API and the sync protocol, described once using `utoipa`.
 //!
 //! [`types`] holds the JSON bodies and [`routes`] every route. From them,
 //! [`description`] makes one `OpenAPI` 3.1 document, `api/openapi.json`, which
 //! also describes the sync socket's frames and close codes and the server's
 //! limits under `x-nisaba-*` keys. [`typescript`] makes the web client's
-//! types, `web/src/app/api.gen.ts`, from that document alone.
+//! types, `web/src/api/api.gen.ts`, from that document alone.
 //!
 //! The test `the_description_and_the_typescript_are_current` fails when
 //! either file differs from what the code makes; run it with
@@ -16,32 +16,34 @@ pub mod types;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use schemars::generate::{Contract, SchemaSettings};
 use serde_json::{Map, Value, json};
 
 pub use types::*;
 
 use crate::limits;
-use routes::{Auth, Body, ROUTES, Reply, Route};
+use routes::{Auth, Body, ROUTES, Reply, Route, Type};
 
-fn generator(contract: Contract) -> schemars::SchemaGenerator {
-    let mut settings = SchemaSettings::draft2020_12();
-    settings.definitions_path = "/components/schemas".into();
-    settings.contract = contract;
-    settings.into_generator()
+fn register_type(ty: Type, schemas: &mut BTreeMap<String, Value>) {
+    let mut collected = Vec::new();
+    (ty.register)(&mut collected);
+    for (name, schema) in collected {
+        let value = serde_json::to_value(schema).expect("utoipa schema serializes to JSON");
+        schemas.entry(name).or_insert(value);
+    }
+}
+
+fn ref_value(name: &str) -> Value {
+    json!({"$ref": format!("#/components/schemas/{name}")})
 }
 
 /// The `OpenAPI` 3.1 document of the whole API.
 #[must_use]
 #[expect(clippy::too_many_lines, reason = "one document, built in order")]
 pub fn description() -> Value {
-    // Requests are described as the server reads them, replies as it writes
-    // them: a field with a default is optional in a request, and a reply
-    // field is optional only when the server may leave it out.
-    let mut requests = generator(Contract::Deserialize);
-    let mut replies = generator(Contract::Serialize);
+    let mut schemas: BTreeMap<String, Value> = BTreeMap::new();
     let mut paths: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
-    let error_ref = json!({"$ref": "#/components/schemas/ApiError"});
+    let error_ref = ref_value("ApiError");
+
     for route in ROUTES {
         let mut op = Map::new();
         op.insert("operationId".into(), route.id.into());
@@ -60,10 +62,9 @@ pub fn description() -> Value {
             }
         }
         if let Some(query) = route.query {
-            let reference = (query.schema)(&mut requests);
-            op.insert("x-nisaba-query".into(), reference.to_value());
-            let defs = requests.definitions().clone();
-            let schema = defs.get(query.name).cloned().unwrap_or(Value::Null);
+            register_type(query, &mut schemas);
+            op.insert("x-nisaba-query".into(), ref_value(query.name));
+            let schema = schemas.get(query.name).cloned().unwrap_or(Value::Null);
             let required: Vec<&str> = schema["required"]
                 .as_array()
                 .map(|r| r.iter().filter_map(Value::as_str).collect())
@@ -92,8 +93,8 @@ pub fn description() -> Value {
         match route.body {
             Body::None => {}
             Body::Json { ty, max } => {
-                let schema = (ty.schema)(&mut requests).to_value();
-                let mut content = json!({"schema": schema});
+                register_type(ty, &mut schemas);
+                let mut content = json!({"schema": ref_value(ty.name)});
                 if let Some(example) = route.example {
                     content["example"] =
                         serde_json::from_str(example).expect("route examples are JSON");
@@ -122,10 +123,15 @@ pub fn description() -> Value {
         for (status, reply) in std::iter::once(&route.ok).chain(route.also) {
             let content = match reply {
                 Reply::Empty | Reply::Upgrade => None,
-                Reply::Json(ty) => Some(json!({"application/json": {
-                    "schema": (ty.schema)(&mut replies).to_value()}})),
-                Reply::List(ty) => Some(json!({"application/json": {
-                    "schema": {"type": "array", "items": (ty.schema)(&mut replies).to_value()}}})),
+                Reply::Json(ty) => {
+                    register_type(*ty, &mut schemas);
+                    Some(json!({"application/json": {"schema": ref_value(ty.name)}}))
+                }
+                Reply::List(ty) => {
+                    register_type(*ty, &mut schemas);
+                    Some(json!({"application/json": {
+                        "schema": {"type": "array", "items": ref_value(ty.name)}}}))
+                }
                 Reply::Bytes(media) => Some(json!({ *media: {} })),
             };
             let mut response = json!({"description": describe_status(*status)});
@@ -158,19 +164,8 @@ pub fn description() -> Value {
             .insert(route.method.to_ascii_lowercase(), op.into());
     }
     for extra in routes::extra_types() {
-        let _ = (extra.schema)(&mut replies);
+        register_type(extra, &mut schemas);
     }
-    let mut schemas = requests.take_definitions(true);
-    for (name, schema) in replies.take_definitions(true) {
-        if let Some(existing) = schemas.get(&name) {
-            assert_eq!(
-                existing, &schema,
-                "{name} is read and written differently; give the two shapes two types"
-            );
-        }
-        schemas.insert(name, schema);
-    }
-    let schemas: BTreeMap<String, Value> = schemas.into_iter().collect();
     let errors: Vec<Value> = ErrorCode::ALL
         .iter()
         .map(|&code| {
@@ -207,10 +202,7 @@ pub fn description() -> Value {
         "info": {
             "title": "Nisaba",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "The HTTP API and the sync protocol of the Nisaba server. Every \
-                            error answer is an ApiError. Every request other than GET and HEAD \
-                            must carry an Origin header equal to the server's public address. \
-                            Generated from crates/nisaba-server/src/api; do not edit.",
+            "description": "The HTTP API and the sync protocol of the Nisaba server. Every error answer is an ApiError. Every request other than GET and HEAD must carry an Origin header equal to the server's public address. Generated from crates/nisaba-server/src/api via utoipa; do not edit.",
         },
         "paths": paths,
         "components": {
@@ -218,8 +210,7 @@ pub fn description() -> Value {
             "securitySchemes": {
                 "session": {
                     "type": "apiKey", "in": "cookie", "name": "nisaba_session",
-                    "description": "The session cookie: `__Host-nisaba_session` behind an \
-                                    https public address, `nisaba_session` behind plain http.",
+                    "description": "The session cookie: `__Host-nisaba_session` behind an https public address, `nisaba_session` behind plain http.",
                 },
             },
         },
@@ -245,6 +236,8 @@ pub fn description() -> Value {
             "passwordMinChars": limits::PASSWORD_MIN,
             "passwordMaxBytes": limits::PASSWORD_MAX,
             "nameMaxChars": limits::NAME_MAX,
+            "guestNameMaxChars": limits::GUEST_NAME_MAX,
+            "shareLabelMaxChars": limits::SHARE_LABEL_MAX,
             "projectNameMaxChars": limits::PROJECT_NAME_MAX,
             "checkpointNameMaxChars": limits::CHECKPOINT_NAME_MAX,
             "emailMaxBytes": limits::EMAIL_MAX,
@@ -286,9 +279,6 @@ fn describe_status(status: u16) -> &'static str {
     }
 }
 
-/// Recursively sorts JSON object keys alphabetically so the committed
-/// `api/openapi.json` stays deterministic even when another crate in the
-/// workspace enables `serde_json/preserve_order`.
 fn sort_json_keys(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -319,7 +309,7 @@ pub fn description_text() -> String {
 pub fn typescript(description: &Value) -> String {
     let mut out = String::from(
         "// Generated from api/openapi.json, which is generated from\n\
-         // crates/nisaba-server/src/api. Do not edit.\n\
+         // crates/nisaba-server/src/api via utoipa. Do not edit.\n\
          // Regenerate: NISABA_WRITE_API=1 cargo test -p nisaba-server --lib api\n",
     );
     let schemas = description["components"]["schemas"]
@@ -481,7 +471,6 @@ pub fn typescript(description: &Value) -> String {
     out
 }
 
-/// Writes `text` as a `JSDoc` comment.
 fn doc(out: &mut String, text: Option<&str>, indent: &str) {
     let Some(text) = text.filter(|t| !t.is_empty()) else {
         return;
@@ -498,7 +487,6 @@ fn doc(out: &mut String, text: Option<&str>, indent: &str) {
     let _ = writeln!(out, "{indent} */");
 }
 
-/// The TypeScript of one JSON Schema, for the subset schemars writes.
 fn ts(schema: &Value, indent: &str) -> String {
     match schema {
         Value::Bool(true) => return "unknown".into(),
@@ -520,11 +508,11 @@ fn ts(schema: &Value, indent: &str) -> String {
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(variants) = schema[key].as_array() {
-            return variants
-                .iter()
-                .map(|v| ts(v, indent))
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let mut parts: Vec<String> = variants.iter().map(|v| ts(v, indent)).collect();
+            if schema["nullable"] == true && !parts.iter().any(|p| p == "null") {
+                parts.push("null".into());
+            }
+            return parts.join(" | ");
         }
     }
     let types: Vec<&str> = match &schema["type"] {
@@ -532,7 +520,7 @@ fn ts(schema: &Value, indent: &str) -> String {
         Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
         _ => return "unknown".into(),
     };
-    types
+    let mut parts: Vec<String> = types
         .iter()
         .map(|t| match *t {
             "string" => "string".to_owned(),
@@ -543,8 +531,11 @@ fn ts(schema: &Value, indent: &str) -> String {
             "object" => object(schema, indent),
             _ => "unknown".to_owned(),
         })
-        .collect::<Vec<_>>()
-        .join(" | ")
+        .collect();
+    if schema["nullable"] == true && !parts.iter().any(|p| p == "null") {
+        parts.push("null".into());
+    }
+    parts.join(" | ")
 }
 
 fn object(schema: &Value, indent: &str) -> String {
@@ -579,7 +570,6 @@ fn object(schema: &Value, indent: &str) -> String {
     out
 }
 
-/// The route of `id`, for code that needs its path or limits.
 #[must_use]
 pub fn route(id: &str) -> &'static Route {
     routes::route(id)
@@ -590,7 +580,7 @@ mod tests {
     use super::*;
 
     const DESCRIPTION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../api/openapi.json");
-    const TYPESCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/src/app/api.gen.ts");
+    const TYPESCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/src/api/api.gen.ts");
 
     #[test]
     fn the_description_and_the_typescript_are_current() {
@@ -599,6 +589,7 @@ mod tests {
         let typescript = typescript(&parsed);
         if std::env::var_os("NISABA_WRITE_API").is_some() {
             std::fs::create_dir_all(std::path::Path::new(DESCRIPTION).parent().unwrap()).unwrap();
+            std::fs::create_dir_all(std::path::Path::new(TYPESCRIPT).parent().unwrap()).unwrap();
             std::fs::write(DESCRIPTION, &description).unwrap();
             std::fs::write(TYPESCRIPT, &typescript).unwrap();
             return;
@@ -607,7 +598,7 @@ mod tests {
         let have = std::fs::read_to_string(DESCRIPTION).unwrap_or_default();
         assert!(have == description, "api/openapi.json {stale}");
         let have = std::fs::read_to_string(TYPESCRIPT).unwrap_or_default();
-        assert!(have == typescript, "web/src/app/api.gen.ts {stale}");
+        assert!(have == typescript, "web/src/api/api.gen.ts {stale}");
     }
 
     #[test]
@@ -630,7 +621,17 @@ mod tests {
             );
         }
         let schemas = d["components"]["schemas"].as_object().unwrap();
-        for name in ["ApiError", "ErrorCode", "Role", "User", "Project", "Member"] {
+        for name in [
+            "ApiError",
+            "ErrorCode",
+            "Role",
+            "User",
+            "Project",
+            "Member",
+            "ShareLink",
+            "GuestSession",
+            "DiskStatus",
+        ] {
             assert!(schemas.contains_key(name), "{name}");
         }
         let text = d.to_string();

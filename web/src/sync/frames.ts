@@ -10,9 +10,9 @@
  * `nisaba_sync::protocol`, in both directions.
  */
 
-import { PART } from "../app/api.gen"
+import { PART, FrameType } from "../api/api.gen"
 
-export { PART, PROTOCOL } from "../app/api.gen"
+export { PART, PROTOCOL } from "../api/api.gen"
 
 export type Frame =
   | { type: "hello"; protocol: number; version: Uint8Array }
@@ -24,17 +24,19 @@ export type Frame =
   | { type: "begin"; total: number }
   | { type: "part"; index: number; bytes: Uint8Array }
 
-const HELLO = 1
-const WELCOME = 2
-const UPDATE = 3
-const ACK = 4
-const PRESENCE = 5
-const HEARTBEAT = 6
-const BEGIN = 7
-const PART_TYPE = 8
+const {
+  hello: HELLO,
+  welcome: WELCOME,
+  update: UPDATE,
+  ack: ACK,
+  presence: PRESENCE,
+  heartbeat: HEARTBEAT,
+  begin: BEGIN,
+  part: PART_TYPE,
+} = FrameType
 
 /** WebSocket close codes, generated from the server (api.gen.ts). */
-export { Close } from "../app/api.gen"
+export { Close } from "../api/api.gen"
 
 export class FrameError extends Error {}
 

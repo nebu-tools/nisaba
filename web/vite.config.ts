@@ -2,7 +2,7 @@ import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { brotliCompressSync, constants, gzipSync } from "node:zlib"
 import type { Plugin } from "vite"
-import solid from "vite-plugin-solid"
+import tailwindcss from "@tailwindcss/vite"
 import { defineConfig } from "vitest/config"
 
 const OUT = "dist-server"
@@ -32,23 +32,8 @@ function precompress(): Plugin {
   }
 }
 
-/** Writes shell.json: the hashed files of this build. The service worker drops files of older builds by it. */
-function shellList(): Plugin {
-  return {
-    name: "nisaba-shell-list",
-    apply: "build",
-    closeBundle() {
-      const assets = readdirSync(join(OUT, "assets"))
-        .filter((name) => !/\.(br|gz)$/.test(name))
-        .map((name) => `/assets/${name}`)
-        .sort()
-      writeFileSync(join(OUT, "shell.json"), JSON.stringify({ assets }))
-    },
-  }
-}
-
 export default defineConfig({
-  plugins: [solid(), shellList(), precompress()],
+  plugins: [tailwindcss(), precompress()],
   // Every "loro-crdt" import goes through src/loro.ts, which loads Loro's WASM first.
   resolve: { alias: [{ find: /^loro-crdt$/, replacement: new URL("./src/loro.ts", import.meta.url).pathname }] },
   worker: { format: "es" },

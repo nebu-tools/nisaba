@@ -3,35 +3,31 @@
     "schemas": {
       "AcceptInvitation": {
         "additionalProperties": false,
-        "description": "`POST /api/invitations/{token}/accept`.\n\nWhen already signed in, all fields may be omitted. When signed out, set `mode`\nto `register` (with `email`, `password` and optional `name`) or `login`\n(with `email` and `password`).",
+        "description": "`POST /api/invitations/{token}/accept`.",
         "properties": {
           "email": {
-            "default": null,
             "type": [
               "string",
               "null"
             ]
           },
           "mode": {
-            "anyOf": [
+            "oneOf": [
               {
                 "$ref": "#/components/schemas/AcceptMode"
               },
               {
                 "type": "null"
               }
-            ],
-            "default": null
+            ]
           },
           "name": {
-            "default": null,
             "type": [
               "string",
               "null"
             ]
           },
           "password": {
-            "default": null,
             "type": [
               "string",
               "null"
@@ -90,7 +86,7 @@
           },
           "size": {
             "description": "File size in bytes.",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
@@ -100,8 +96,7 @@
           },
           "weight": {
             "description": "Numeric font weight (e.g. 400, 700).",
-            "format": "uint16",
-            "maximum": 65535,
+            "format": "int32",
             "minimum": 0,
             "type": "integer"
           }
@@ -137,34 +132,6 @@
         ],
         "type": "object"
       },
-      "AdminOidc": {
-        "description": "`GET /api/admin/oidc` and `PUT /api/admin/oidc`: OIDC configuration without the secret.",
-        "properties": {
-          "client_id": {
-            "type": "string"
-          },
-          "client_secret_set": {
-            "type": "boolean"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "issuer": {
-            "type": "string"
-          },
-          "open_signup": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "enabled",
-          "issuer",
-          "client_id",
-          "client_secret_set",
-          "open_signup"
-        ],
-        "type": "object"
-      },
       "AdminPackages": {
         "description": "`GET /api/admin/packages`: the server's package download policy and cached packages.",
         "properties": {
@@ -192,22 +159,18 @@
         "description": "Every error the API answers has this shape.",
         "properties": {
           "code": {
-            "$ref": "#/components/schemas/ErrorCode",
-            "description": "Stable: the client may branch on it."
+            "$ref": "#/components/schemas/ErrorCode"
           },
           "field": {
-            "description": "The request field the error is about, when there is one.",
             "type": [
               "string",
               "null"
             ]
           },
           "message": {
-            "description": "A sentence a person can read. It may change between versions.",
             "type": "string"
           },
           "problems": {
-            "description": "The compile problems of a failed export.",
             "items": {
               "$ref": "#/components/schemas/Problem"
             },
@@ -217,8 +180,7 @@
             ]
           },
           "retry_after": {
-            "description": "When to try again, in seconds; also sent as `Retry-After`.",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "type": [
               "integer",
@@ -237,8 +199,6 @@
         "description": "The query of `GET /api/projects/{project}/archive.zip`.",
         "properties": {
           "history": {
-            "default": null,
-            "description": "Include `history.loro` with full edit history. Default `true`.",
             "type": [
               "boolean",
               "null"
@@ -264,7 +224,6 @@
         "description": "The query of `POST /api/projects/{project}/assets`.",
         "properties": {
           "path": {
-            "description": "Where the file goes in the project, such as `figures/limpet.png`.",
             "type": "string"
           }
         },
@@ -284,7 +243,7 @@
           },
           "size": {
             "description": "Compressed `.tar.gz` size in bytes.",
-            "format": "uint64",
+            "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
@@ -316,7 +275,6 @@
             ]
           },
           "created_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -335,29 +293,24 @@
         },
         "required": [
           "id",
-          "name",
           "kind",
-          "author_id",
-          "author_name",
           "created_at"
         ],
         "type": "object"
       },
       "CheckpointDetail": {
-        "description": "`GET /api/projects/{project}/checkpoints/{checkpoint}`: a project's files at\na checkpoint and how they differ from the current state.",
+        "description": "`GET /api/projects/{project}/checkpoints/{checkpoint}`.",
         "properties": {
           "checkpoint": {
             "$ref": "#/components/schemas/Checkpoint"
           },
           "diffs": {
-            "description": "Per-file diff between the checkpoint and the current state, sorted by path.",
             "items": {
               "$ref": "#/components/schemas/CheckpointFileDiff"
             },
             "type": "array"
           },
           "files": {
-            "description": "Files present at the checkpoint, sorted by path.",
             "items": {
               "$ref": "#/components/schemas/FileEntry"
             },
@@ -375,28 +328,24 @@
         "description": "Comparison of one file between a checkpoint and the current project state.",
         "properties": {
           "checkpoint_hash": {
-            "description": "Asset SHA-256 at the checkpoint, for binary assets present in the checkpoint.",
             "type": [
               "string",
               "null"
             ]
           },
           "checkpoint_text": {
-            "description": "Text at the checkpoint, for text files present in the checkpoint.",
             "type": [
               "string",
               "null"
             ]
           },
           "current_hash": {
-            "description": "Asset SHA-256 in the current document, for binary assets present now.",
             "type": [
               "string",
               "null"
             ]
           },
           "current_text": {
-            "description": "Text in the current document, for text files present now.",
             "type": [
               "string",
               "null"
@@ -417,28 +366,13 @@
       },
       "CheckpointFileStatus": {
         "description": "How a file at a checkpoint compares to the current project state.",
-        "oneOf": [
-          {
-            "const": "unchanged",
-            "description": "Identical in the checkpoint and the current document.",
-            "type": "string"
-          },
-          {
-            "const": "modified",
-            "description": "Present in both, with different text or asset hash.",
-            "type": "string"
-          },
-          {
-            "const": "removed",
-            "description": "Present in the checkpoint, removed in the current document.",
-            "type": "string"
-          },
-          {
-            "const": "added",
-            "description": "Added after the checkpoint (present only in the current document).",
-            "type": "string"
-          }
-        ]
+        "enum": [
+          "unchanged",
+          "modified",
+          "removed",
+          "added"
+        ],
+        "type": "string"
       },
       "CheckpointKind": {
         "description": "How a checkpoint was created.",
@@ -454,23 +388,19 @@
         "description": "`POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.",
         "properties": {
           "restored": {
-            "$ref": "#/components/schemas/Checkpoint",
-            "description": "The checkpoint that was restored."
+            "$ref": "#/components/schemas/Checkpoint"
           },
           "safety_checkpoint": {
-            "anyOf": [
+            "oneOf": [
               {
                 "$ref": "#/components/schemas/Checkpoint"
               },
               {
                 "type": "null"
               }
-            ],
-            "description": "The automatic safety checkpoint saved before restoring, if the document\ndiffered from the latest checkpoint."
+            ]
           },
           "safety_checkpoint_id": {
-            "default": null,
-            "description": "ID of the automatic safety checkpoint saved before restoring, or `null`\nwhen the document already matched the latest checkpoint.",
             "type": [
               "string",
               "null"
@@ -478,14 +408,13 @@
           }
         },
         "required": [
-          "restored",
-          "safety_checkpoint_id"
+          "restored"
         ],
         "type": "object"
       },
       "CompletePasswordReset": {
         "additionalProperties": false,
-        "description": "`POST /api/password-resets/{token}`: completes a password reset.",
+        "description": "`POST /api/password-resets/{token}`.",
         "properties": {
           "password": {
             "description": "At least 8 characters.",
@@ -501,12 +430,10 @@
         "description": "Answer of `POST /api/projects/{project}/invitations`. The `url` is shown once.",
         "properties": {
           "created_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
           "expires_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -520,7 +447,6 @@
             "$ref": "#/components/schemas/Role"
           },
           "url": {
-            "description": "One-time invitation URL to share with the invitee.",
             "type": "string"
           }
         },
@@ -551,8 +477,161 @@
         ],
         "type": "object"
       },
+      "DiskChangeKind": {
+        "description": "How a file on disk differs from the live Loro document.",
+        "enum": [
+          "added_on_disk",
+          "modified_on_disk",
+          "modified_in_both",
+          "deleted_on_disk"
+        ],
+        "type": "string"
+      },
+      "DiskFileChange": {
+        "description": "One differing file in `GET /api/projects/{project}/disk/status`.",
+        "properties": {
+          "disk_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_binary": {
+            "type": "boolean"
+          },
+          "nisaba_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DiskChangeKind"
+          }
+        },
+        "required": [
+          "path",
+          "status",
+          "is_binary"
+        ],
+        "type": "object"
+      },
+      "DiskReconcileRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/projects/{project}/disk/reconcile`.",
+        "properties": {
+          "resolutions": {
+            "items": {
+              "$ref": "#/components/schemas/DiskResolution"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "resolutions"
+        ],
+        "type": "object"
+      },
+      "DiskReconcileResult": {
+        "description": "Answer of `POST /api/projects/{project}/disk/reconcile`.",
+        "properties": {
+          "applied": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "checkpoint_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "type": "object"
+      },
+      "DiskResolution": {
+        "additionalProperties": false,
+        "description": "One entry in `POST /api/projects/{project}/disk/reconcile`.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/DiskResolutionAction"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "action"
+        ],
+        "type": "object"
+      },
+      "DiskResolutionAction": {
+        "description": "Action to take for one differing file during disk reconciliation.",
+        "enum": [
+          "use_disk",
+          "keep_nisaba",
+          "delete"
+        ],
+        "type": "string"
+      },
+      "DiskStatus": {
+        "description": "`GET /api/projects/{project}/disk/status`.",
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/DiskFileChange"
+            },
+            "type": "array"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "in_sync": {
+            "type": "boolean"
+          },
+          "linked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "directory",
+          "linked",
+          "in_sync",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "DiskSummary": {
+        "description": "Lightweight disk synchronization summary included on [`Project`].",
+        "properties": {
+          "change_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "in_sync": {
+            "type": "boolean"
+          },
+          "linked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "linked",
+          "in_sync",
+          "change_count"
+        ],
+        "type": "object"
+      },
       "ErrorCode": {
-        "description": "The stable error codes. `ERROR_STATUS` gives the HTTP status of each,\nand the API description what each means.",
+        "description": "The stable error codes.",
         "enum": [
           "invalid_request",
           "invalid_field",
@@ -595,8 +674,7 @@
       },
       "ExportMode": {
         "enum": [
-          "sandboxed",
-          "unsandboxed",
+          "ready",
           "off"
         ],
         "type": "string"
@@ -605,53 +683,59 @@
         "additionalProperties": false,
         "description": "The query of `GET /api/projects/{project}/export.pdf`.",
         "properties": {
+          "annotated": {
+            "description": "Include native ISO-32000 highlight/popup annotations for comments.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "review": {
+            "description": "Render visual highlights, numbered badges, tracked-change marks, and a review appendix.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "standard": {
-            "anyOf": [
+            "oneOf": [
               {
                 "$ref": "#/components/schemas/Standard"
               },
               {
                 "type": "null"
               }
-            ],
-            "default": null,
-            "description": "Default `pdf`."
+            ]
           },
           "today": {
-            "default": null,
-            "description": "The caller's local date, `YYYY-MM-DD`. Used when it lies within one\nday of the server's UTC date; otherwise the UTC date is used.",
             "type": [
               "string",
               "null"
             ]
           },
           "view": {
-            "anyOf": [
+            "oneOf": [
               {
                 "$ref": "#/components/schemas/View"
               },
               {
                 "type": "null"
               }
-            ],
-            "default": null,
-            "description": "Which text of tracked changes to typeset. Default `written`."
+            ]
           }
         },
         "type": "object"
       },
       "FileEntry": {
-        "description": "One file of `GET /api/projects/{project}/files`: `text` for sources,\n`hash` for assets.",
+        "description": "One file of `GET /api/projects/{project}/files`.",
         "properties": {
           "hash": {
-            "description": "The SHA-256 of an asset's bytes, in hex.",
             "type": [
               "string",
               "null"
             ]
           },
           "id": {
-            "description": "The file's id in the document; random, never reused.",
             "type": "string"
           },
           "path": {
@@ -679,7 +763,7 @@
           },
           "index": {
             "description": "The face's index inside the file.",
-            "format": "uint32",
+            "format": "int32",
             "minimum": 0,
             "type": "integer"
           },
@@ -694,12 +778,40 @@
         ],
         "type": "object"
       },
+      "GuestSession": {
+        "description": "Active guest identity granted via a revocable share link.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "share_link_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "project_id",
+          "role",
+          "share_link_id"
+        ],
+        "type": "object"
+      },
       "Health": {
         "description": "`GET /api/health`.",
         "properties": {
           "exports": {
             "$ref": "#/components/schemas/ExportMode",
-            "description": "Whether exports run: in the sandbox, without it, or not at all."
+            "description": "Whether exports run on this server."
           },
           "status": {
             "$ref": "#/components/schemas/HealthStatus",
@@ -735,7 +847,6 @@
         "description": "A file in a new project: `text` for sources, `base64` for assets.",
         "properties": {
           "base64": {
-            "default": null,
             "type": [
               "string",
               "null"
@@ -746,7 +857,6 @@
             "type": "string"
           },
           "text": {
-            "default": null,
             "type": [
               "string",
               "null"
@@ -763,8 +873,6 @@
         "description": "The query of `POST /api/projects/import`.",
         "properties": {
           "name": {
-            "default": null,
-            "description": "Optional project name override (1 to 200 characters). Defaults to the\nname stored in `nisaba.json`.",
             "type": [
               "string",
               "null"
@@ -774,10 +882,9 @@
         "type": "object"
       },
       "Invitation": {
-        "description": "One invitation in `GET /api/projects/{project}/invitations`. Holds no token or hash.",
+        "description": "One invitation in `GET /api/projects/{project}/invitations`.",
         "properties": {
           "created_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -794,7 +901,6 @@
             ]
           },
           "expires_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -811,7 +917,6 @@
             "$ref": "#/components/schemas/InvitationStatus"
           },
           "used_at": {
-            "description": "Seconds since 1970, when accepted.",
             "format": "int64",
             "type": [
               "integer",
@@ -829,12 +934,8 @@
           "id",
           "project_id",
           "role",
-          "created_by",
-          "created_by_name",
           "created_at",
           "expires_at",
-          "used_at",
-          "used_by",
           "status"
         ],
         "type": "object"
@@ -843,7 +944,6 @@
         "description": "`GET /api/invitations/{token}`: public metadata for an invitation link.",
         "properties": {
           "expires_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -878,17 +978,64 @@
         ],
         "type": "string"
       },
+      "JoinShareRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/share/{token}/join`.",
+        "properties": {
+          "name": {
+            "description": "Display name for the guest collaborator (1 to 60 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "JoinedShare": {
+        "description": "Answer of `POST /api/share/{token}/join`.",
+        "properties": {
+          "guest_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ShareRole"
+          }
+        },
+        "required": [
+          "project_id",
+          "role",
+          "guest_id",
+          "name"
+        ],
+        "type": "object"
+      },
       "Member": {
-        "description": "One member of a project.",
+        "description": "One member (or active share-link guest) of a project.",
         "properties": {
           "email": {
             "type": "string"
+          },
+          "is_guest": {
+            "type": "boolean"
           },
           "name": {
             "type": "string"
           },
           "role": {
             "$ref": "#/components/schemas/Role"
+          },
+          "share_link_label": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "user_id": {
             "type": "string"
@@ -910,11 +1057,9 @@
             "type": "string"
           },
           "is_admin": {
-            "default": false,
             "type": "boolean"
           },
           "name": {
-            "default": "",
             "description": "The display name; the email when empty.",
             "type": "string"
           },
@@ -934,7 +1079,6 @@
         "description": "`POST /api/projects/{project}/checkpoints`.",
         "properties": {
           "name": {
-            "description": "A name for the checkpoint, 1 to 200 characters.",
             "type": "string"
           }
         },
@@ -958,7 +1102,7 @@
       },
       "NewMember": {
         "additionalProperties": false,
-        "description": "`POST /api/projects/{project}/members`: adds the account with this\nemail.",
+        "description": "`POST /api/projects/{project}/members`.",
         "properties": {
           "email": {
             "type": "string"
@@ -977,8 +1121,21 @@
         "additionalProperties": false,
         "description": "`POST /api/projects`.",
         "properties": {
+          "disk_path": {
+            "description": "Optional path inside `--projects-root` for direct disk linking.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entrypoint": {
+            "description": "Optional entrypoint file path (defaults to `main.typ`, or first `.typ` file).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "files": {
-            "default": [],
             "description": "The first files. Without any, the project gets a `main.typ`.",
             "items": {
               "$ref": "#/components/schemas/ImportFile"
@@ -995,87 +1152,22 @@
         ],
         "type": "object"
       },
-      "OidcCallbackQuery": {
-        "description": "Query of `GET /api/oidc/callback`.",
-        "properties": {
-          "code": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "error": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "error_description": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "iss": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "OidcStartQuery": {
+      "NewShareLink": {
         "additionalProperties": false,
-        "description": "Query of `GET /api/oidc/start`.",
+        "description": "`POST /api/projects/{project}/share-links`.",
         "properties": {
-          "invite": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "OidcUpdate": {
-        "additionalProperties": false,
-        "description": "`PUT /api/admin/oidc`: configures or updates OIDC single sign-on.",
-        "properties": {
-          "client_id": {
-            "type": "string"
-          },
-          "client_secret": {
-            "default": null,
-            "description": "Optional. Omit to keep an existing secret (or configure a public PKCE client);\npass an empty string to clear a saved secret.",
+          "label": {
             "type": [
               "string",
               "null"
             ]
           },
-          "issuer": {
-            "type": "string"
-          },
-          "open_signup": {
-            "default": false,
-            "type": "boolean"
+          "role": {
+            "$ref": "#/components/schemas/ShareRole"
           }
         },
         "required": [
-          "issuer",
-          "client_id"
+          "role"
         ],
         "type": "object"
       },
@@ -1112,10 +1204,9 @@
         "type": "object"
       },
       "PasswordResetInfo": {
-        "description": "`GET /api/password-resets/{token}`: public info for a valid password-reset link.",
+        "description": "`GET /api/password-resets/{token}`.",
         "properties": {
           "expires_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -1130,10 +1221,9 @@
         "type": "object"
       },
       "PasswordResetLink": {
-        "description": "Answer of `POST /api/admin/users/{user}/reset-link`. The `url` is shown once.",
+        "description": "Answer of `POST /api/admin/users/{user}/reset-link`.",
         "properties": {
           "expires_at": {
-            "description": "Seconds since 1970.",
             "format": "int64",
             "type": "integer"
           },
@@ -1141,7 +1231,6 @@
             "type": "string"
           },
           "url": {
-            "description": "One-time password-reset URL to send to the account holder.",
             "type": "string"
           }
         },
@@ -1156,8 +1245,7 @@
         "description": "A compile problem in an export that failed.",
         "properties": {
           "end": {
-            "description": "End of the range, as a UTF-16 offset.",
-            "format": "uint32",
+            "format": "int32",
             "minimum": 0,
             "type": [
               "integer",
@@ -1168,19 +1256,16 @@
             "type": "string"
           },
           "path": {
-            "description": "The project file the problem points into, when Typst named one. A\nfile of a package is written `@namespace/name:version/path`.",
             "type": [
               "string",
               "null"
             ]
           },
           "severity": {
-            "description": "`error` or `warning`.",
             "type": "string"
           },
           "start": {
-            "description": "Start of the range, as a UTF-16 offset.",
-            "format": "uint32",
+            "format": "int32",
             "minimum": 0,
             "type": [
               "integer",
@@ -1190,10 +1275,7 @@
         },
         "required": [
           "severity",
-          "message",
-          "path",
-          "start",
-          "end"
+          "message"
         ],
         "type": "object"
       },
@@ -1205,6 +1287,28 @@
             "format": "int64",
             "type": "integer"
           },
+          "disk_path": {
+            "description": "Linked filesystem path inside `--projects-root`, if configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disk_status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiskSummary",
+                "description": "Disk sync summary when available."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entrypoint": {
+            "description": "Typst entrypoint file path relative to the project root (default `main.typ`).",
+            "type": "string"
+          },
           "epoch": {
             "description": "Random token that changes only when an archive import replaces the\nproject's document.",
             "type": "string"
@@ -1215,12 +1319,24 @@
           "name": {
             "type": "string"
           },
+          "open_comments": {
+            "description": "Number of unresolved comment threads in the document.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_suggestions": {
+            "description": "Number of pending tracked-change suggestions in the document.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "role": {
             "$ref": "#/components/schemas/Role",
             "description": "The caller's role in it."
           },
           "updated_at": {
-            "description": "The last change to its document or name, to the minute, in seconds\nsince 1970. The list is sorted by it, newest first.",
+            "description": "The last change to its document or metadata, in seconds since 1970.",
             "format": "int64",
             "type": "integer"
           }
@@ -1229,6 +1345,9 @@
           "id",
           "name",
           "role",
+          "entrypoint",
+          "open_comments",
+          "pending_suggestions",
           "created_at",
           "updated_at",
           "epoch"
@@ -1239,18 +1358,32 @@
         "additionalProperties": false,
         "description": "`PATCH /api/projects/{project}`.",
         "properties": {
+          "disk_path": {
+            "description": "New disk path inside `--projects-root`, or `\"\"` to unlink.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entrypoint": {
+            "description": "New entrypoint path relative to the project root.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
-            "description": "1 to 200 characters.",
-            "type": "string"
+            "description": "New project name (1 to 200 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "name"
-        ],
         "type": "object"
       },
       "Role": {
-        "description": "A role in one project. DESIGN.md section 6 lists what each may do. A\ncommenter may not change the document until build step N4 adds the\ncheck of suggestions, so today a commenter reads like a viewer.",
+        "description": "A role in one project.",
         "enum": [
           "owner",
           "editor",
@@ -1276,16 +1409,23 @@
         "description": "`GET /api/session`: what the client needs to pick its first screen.",
         "properties": {
           "expires_at": {
-            "description": "When the session ends, in seconds since 1970, or null without one.\nThe server moves it forward when this route is called, at most once\na day, up to 90 days after sign-in.",
+            "description": "When the session ends, in seconds since 1970, or null without one.",
             "format": "int64",
             "type": [
               "integer",
               "null"
             ]
           },
-          "oidc_enabled": {
-            "description": "Whether OIDC single sign-on is configured on this server.",
-            "type": "boolean"
+          "guest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GuestSession",
+                "description": "The active guest share-link session, or null."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "setup_code_needed": {
             "description": "Setup asks for the code the server printed to its log.",
@@ -1296,23 +1436,20 @@
             "type": "boolean"
           },
           "user": {
-            "anyOf": [
+            "oneOf": [
               {
-                "$ref": "#/components/schemas/User"
+                "$ref": "#/components/schemas/User",
+                "description": "The signed-in person, or null."
               },
               {
                 "type": "null"
               }
-            ],
-            "description": "The signed-in person, or null."
+            ]
           }
         },
         "required": [
           "setup_needed",
-          "setup_code_needed",
-          "oidc_enabled",
-          "user",
-          "expires_at"
+          "setup_code_needed"
         ],
         "type": "object"
       },
@@ -1324,7 +1461,6 @@
             "type": "string"
           },
           "name": {
-            "default": "",
             "description": "The display name; the email when empty.",
             "type": "string"
           },
@@ -1333,7 +1469,6 @@
             "type": "string"
           },
           "setup_code": {
-            "default": null,
             "description": "The code from the server log; needed unless the server is reachable\nonly from this machine.",
             "type": [
               "string",
@@ -1347,27 +1482,103 @@
         ],
         "type": "object"
       },
-      "Standard": {
-        "oneOf": [
-          {
-            "const": "pdf",
-            "description": "Typst's normal PDF.",
+      "ShareLink": {
+        "description": "One active share link returned by `GET/POST /api/projects/{project}/share-links`.",
+        "properties": {
+          "created_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "created_by_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "guest_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
             "type": "string"
           },
-          {
-            "const": "pdf-a-2b",
-            "description": "PDF/A-2b, for archiving.",
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/ShareRole"
+          },
+          "token": {
             "type": "string"
           }
-        ]
+        },
+        "required": [
+          "id",
+          "token",
+          "role",
+          "created_at",
+          "guest_count"
+        ],
+        "type": "object"
+      },
+      "ShareLinkPublicInfo": {
+        "description": "`GET /api/share/{token}`: public info for a revocable share link.",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ShareRole"
+          },
+          "shared_by_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "project_name",
+          "role"
+        ],
+        "type": "object"
+      },
+      "ShareRole": {
+        "description": "Role granted by a revocable share link (never `owner`).",
+        "enum": [
+          "editor",
+          "commenter",
+          "viewer"
+        ],
+        "type": "string"
+      },
+      "Standard": {
+        "enum": [
+          "pdf",
+          "pdf-a-2b"
+        ],
+        "type": "string"
       },
       "SyncQuery": {
         "additionalProperties": false,
         "description": "The query of `GET /sync/{project}`.",
         "properties": {
           "epoch": {
-            "default": null,
-            "description": "The project epoch held in the client's device log. When present and\ndifferent from the server's current epoch, the socket closes with 4409.",
             "type": [
               "string",
               "null"
@@ -1407,24 +1618,13 @@
         "type": "object"
       },
       "View": {
-        "description": "The text of a document with tracked changes (DESIGN.md section 5).",
-        "oneOf": [
-          {
-            "const": "written",
-            "description": "The text as it is, with suggested insertions and deletions both present.",
-            "type": "string"
-          },
-          {
-            "const": "applied",
-            "description": "Suggested deletions removed, suggested insertions kept.",
-            "type": "string"
-          },
-          {
-            "const": "original",
-            "description": "Suggested insertions removed, suggested deletions kept.",
-            "type": "string"
-          }
-        ]
+        "description": "The text of a document with tracked changes.",
+        "enum": [
+          "written",
+          "applied",
+          "original"
+        ],
+        "type": "string"
       }
     },
     "securitySchemes": {
@@ -1437,7 +1637,7 @@
     }
   },
   "info": {
-    "description": "The HTTP API and the sync protocol of the Nisaba server. Every error answer is an ApiError. Every request other than GET and HEAD must carry an Origin header equal to the server's public address. Generated from crates/nisaba-server/src/api; do not edit.",
+    "description": "The HTTP API and the sync protocol of the Nisaba server. Every error answer is an ApiError. Every request other than GET and HEAD must carry an Origin header equal to the server's public address. Generated from crates/nisaba-server/src/api via utoipa; do not edit.",
     "title": "Nisaba",
     "version": "0.1.0"
   },
@@ -1480,7 +1680,7 @@
             ]
           }
         },
-        "summary": "The web client. Every path no other route takes gets its `index.html`, except under `/assets/`, `/fonts/`, `/api/`, `/packages/` and `/sync/`.",
+        "summary": "The web client SPA fallback.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -1709,7 +1909,7 @@
             "session": []
           }
         ],
-        "summary": "Changes the password. Every other session of the account ends and its sync sockets close with 4401; this session stays. A wrong current password counts as a failed sign-in.",
+        "summary": "Changes the password. Every other session ends (4401); this session stays.",
         "x-nisaba-auth": "session"
       }
     },
@@ -1786,269 +1986,6 @@
           }
         ],
         "summary": "Custom fonts loaded from DATA/fonts and bundled Typst default fonts.",
-        "x-nisaba-auth": "admin"
-      }
-    },
-    "/api/admin/oidc": {
-      "delete": {
-        "operationId": "admin_oidc_delete",
-        "responses": {
-          "204": {
-            "description": "No Content"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Unauthorized",
-            "x-nisaba-error-codes": [
-              "not_signed_in"
-            ]
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Forbidden",
-            "x-nisaba-error-codes": [
-              "cross_origin",
-              "forbidden"
-            ]
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Not Found",
-            "x-nisaba-error-codes": [
-              "not_found"
-            ]
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Internal Server Error",
-            "x-nisaba-error-codes": [
-              "internal"
-            ]
-          }
-        },
-        "security": [
-          {
-            "session": []
-          }
-        ],
-        "summary": "Disables OIDC single sign-on and clears its stored settings.",
-        "x-nisaba-auth": "admin"
-      },
-      "get": {
-        "operationId": "admin_oidc_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdminOidc"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Unauthorized",
-            "x-nisaba-error-codes": [
-              "not_signed_in"
-            ]
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Forbidden",
-            "x-nisaba-error-codes": [
-              "forbidden"
-            ]
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Not Found",
-            "x-nisaba-error-codes": [
-              "not_found"
-            ]
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Internal Server Error",
-            "x-nisaba-error-codes": [
-              "internal"
-            ]
-          }
-        },
-        "security": [
-          {
-            "session": []
-          }
-        ],
-        "summary": "Reads OIDC single sign-on settings without revealing the client secret.",
-        "x-nisaba-auth": "admin"
-      },
-      "put": {
-        "operationId": "admin_oidc_put",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "example": {
-                "client_id": "nisaba",
-                "client_secret": "secret-value",
-                "issuer": "https://idp.example.org",
-                "open_signup": false
-              },
-              "schema": {
-                "$ref": "#/components/schemas/OidcUpdate"
-              }
-            }
-          },
-          "required": true,
-          "x-nisaba-max-bytes": 65536
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdminOidc"
-                }
-              }
-            },
-            "description": "OK"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Bad Request",
-            "x-nisaba-error-codes": [
-              "invalid_request",
-              "invalid_field"
-            ]
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Unauthorized",
-            "x-nisaba-error-codes": [
-              "not_signed_in"
-            ]
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Forbidden",
-            "x-nisaba-error-codes": [
-              "cross_origin",
-              "forbidden"
-            ]
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Not Found",
-            "x-nisaba-error-codes": [
-              "not_found"
-            ]
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Content Too Large",
-            "x-nisaba-error-codes": [
-              "payload_too_large"
-            ]
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Internal Server Error",
-            "x-nisaba-error-codes": [
-              "internal"
-            ]
-          }
-        },
-        "security": [
-          {
-            "session": []
-          }
-        ],
-        "summary": "Configures or updates OIDC single sign-on. Omit client_secret to keep an existing secret or configure a public PKCE client; pass an empty string to clear a saved secret.",
         "x-nisaba-auth": "admin"
       }
     },
@@ -2705,7 +2642,7 @@
             "session": []
           }
         ],
-        "summary": "Deletes an account, its sessions and its memberships. Its sync sockets close with 4401. Refused while it is the only owner of a project, or the last administrator.",
+        "summary": "Deletes an account, its sessions and its memberships. Its sync sockets close with 4401.",
         "x-nisaba-auth": "admin"
       }
     },
@@ -2915,7 +2852,7 @@
             ]
           }
         },
-        "summary": "Public metadata for an invitation link: project name, role, expiry and status.",
+        "summary": "Public metadata for an invitation link.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -3088,7 +3025,7 @@
             ]
           }
         },
-        "summary": "Consumes a single-use invitation link: joins as the signed-in user, or registers/signs in a local account and joins the project.",
+        "summary": "Consumes a single-use invitation link.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -3307,172 +3244,8 @@
             "session": []
           }
         ],
-        "summary": "Ends every session of the account, this one too, and closes their sync sockets with 4401.",
+        "summary": "Ends every session of the account and closes their sync sockets with 4401.",
         "x-nisaba-auth": "session"
-      }
-    },
-    "/api/oidc/callback": {
-      "get": {
-        "operationId": "oidc_callback",
-        "parameters": [
-          {
-            "description": null,
-            "in": "query",
-            "name": "code",
-            "required": false,
-            "schema": {
-              "default": null,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "description": null,
-            "in": "query",
-            "name": "error",
-            "required": false,
-            "schema": {
-              "default": null,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "description": null,
-            "in": "query",
-            "name": "error_description",
-            "required": false,
-            "schema": {
-              "default": null,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "description": null,
-            "in": "query",
-            "name": "iss",
-            "required": false,
-            "schema": {
-              "default": null,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "description": null,
-            "in": "query",
-            "name": "state",
-            "required": false,
-            "schema": {
-              "default": null,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "302": {
-            "description": "Found"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Bad Request",
-            "x-nisaba-error-codes": [
-              "invalid_request"
-            ]
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Internal Server Error",
-            "x-nisaba-error-codes": [
-              "internal"
-            ]
-          }
-        },
-        "summary": "Completes OIDC sign-in after redirect from the identity provider.",
-        "x-nisaba-auth": "anyone",
-        "x-nisaba-query": {
-          "$ref": "#/components/schemas/OidcCallbackQuery"
-        }
-      }
-    },
-    "/api/oidc/start": {
-      "get": {
-        "operationId": "oidc_start",
-        "parameters": [
-          {
-            "description": null,
-            "in": "query",
-            "name": "invite",
-            "required": false,
-            "schema": {
-              "default": null,
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "302": {
-            "description": "Found"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Bad Request",
-            "x-nisaba-error-codes": [
-              "invalid_request"
-            ]
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            },
-            "description": "Internal Server Error",
-            "x-nisaba-error-codes": [
-              "internal"
-            ]
-          }
-        },
-        "summary": "Starts OIDC authorization code + PKCE sign-in by redirecting to the identity provider.",
-        "x-nisaba-auth": "anyone",
-        "x-nisaba-query": {
-          "$ref": "#/components/schemas/OidcStartQuery"
-        }
       }
     },
     "/api/password-resets/{token}": {
@@ -3687,7 +3460,7 @@
             ]
           }
         },
-        "summary": "Consumes a password-reset link, sets a new password, ends all existing sessions and sync sockets (4401), and starts a fresh session.",
+        "summary": "Consumes a password-reset link, sets a new password, ends all existing sessions (4401), and starts a fresh session.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -3871,12 +3644,11 @@
         "operationId": "project_import",
         "parameters": [
           {
-            "description": "Optional project name override (1 to 200 characters). Defaults to the\nname stored in `nisaba.json`.",
+            "description": null,
             "in": "query",
             "name": "name",
             "required": false,
             "schema": {
-              "default": null,
               "type": [
                 "string",
                 "null"
@@ -4084,7 +3856,7 @@
             "session": []
           }
         ],
-        "summary": "Deletes a project: its document, history, memberships and the asset files no other project holds. Its sync sockets close with 4004.",
+        "summary": "Deletes a project and closes its sync sockets with 4004.",
         "x-nisaba-auth": "owner"
       },
       "get": {
@@ -4294,7 +4066,7 @@
             "session": []
           }
         ],
-        "summary": "Renames a project.",
+        "summary": "Updates a project's name, entrypoint, and/or linked disk path.",
         "x-nisaba-auth": "owner"
       }
     },
@@ -4311,12 +4083,11 @@
             }
           },
           {
-            "description": "Include `history.loro` with full edit history. Default `true`.",
+            "description": null,
             "in": "query",
             "name": "history",
             "required": false,
             "schema": {
-              "default": null,
               "type": [
                 "boolean",
                 "null"
@@ -4389,7 +4160,7 @@
             "session": []
           }
         ],
-        "summary": "Downloads the project as a `.zip` archive containing `nisaba.json`, `files/`, `references.json`, `comments.json`, and optionally `history.loro`.",
+        "summary": "Downloads the project as a `.zip` archive.",
         "x-nisaba-auth": "member",
         "x-nisaba-query": {
           "$ref": "#/components/schemas/ArchiveQuery"
@@ -4409,7 +4180,7 @@
             }
           },
           {
-            "description": "Where the file goes in the project, such as `figures/limpet.png`.",
+            "description": null,
             "in": "query",
             "name": "path",
             "required": true,
@@ -5156,8 +4927,254 @@
             "session": []
           }
         ],
-        "summary": "Saves a safety checkpoint of the current state and restores the project to the chosen checkpoint as one live update without rewinding history.",
+        "summary": "Saves a safety checkpoint and restores the project to the chosen checkpoint.",
         "x-nisaba-auth": "editor"
+      }
+    },
+    "/api/projects/{project}/disk/reconcile": {
+      "post": {
+        "operationId": "disk_reconcile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "resolutions": [
+                  {
+                    "action": "use_disk",
+                    "path": "main.typ"
+                  }
+                ]
+              },
+              "schema": {
+                "$ref": "#/components/schemas/DiskReconcileRequest"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiskReconcileResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large",
+              "project_full"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-nisaba-error-codes": [
+              "try_again"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Creates a safety checkpoint and reconciles selected disk changes into the live Loro document.",
+        "x-nisaba-auth": "editor"
+      }
+    },
+    "/api/projects/{project}/disk/status": {
+      "get": {
+        "operationId": "disk_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiskStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Compares live Loro files against the project's workspace directory on disk.",
+        "x-nisaba-auth": "member"
       }
     },
     "/api/projects/{project}/export.pdf": {
@@ -5173,29 +5190,51 @@
             }
           },
           {
-            "description": "Default `pdf`.",
+            "description": "Include native ISO-32000 highlight/popup annotations for comments.",
+            "in": "query",
+            "name": "annotated",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Render visual highlights, numbered badges, tracked-change marks, and a review appendix.",
+            "in": "query",
+            "name": "review",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": null,
             "in": "query",
             "name": "standard",
             "required": false,
             "schema": {
-              "anyOf": [
+              "oneOf": [
                 {
                   "$ref": "#/components/schemas/Standard"
                 },
                 {
                   "type": "null"
                 }
-              ],
-              "default": null
+              ]
             }
           },
           {
-            "description": "The caller's local date, `YYYY-MM-DD`. Used when it lies within one\nday of the server's UTC date; otherwise the UTC date is used.",
+            "description": null,
             "in": "query",
             "name": "today",
             "required": false,
             "schema": {
-              "default": null,
               "type": [
                 "string",
                 "null"
@@ -5203,20 +5242,19 @@
             }
           },
           {
-            "description": "Which text of tracked changes to typeset. Default `written`.",
+            "description": null,
             "in": "query",
             "name": "view",
             "required": false,
             "schema": {
-              "anyOf": [
+              "oneOf": [
                 {
                   "$ref": "#/components/schemas/View"
                 },
                 {
                   "type": "null"
                 }
-              ],
-              "default": null
+              ]
             }
           }
         ],
@@ -5315,7 +5353,7 @@
             "session": []
           }
         ],
-        "summary": "Typesets the project as the server holds it now and answers the PDF.",
+        "summary": "Typesets the project using its configured entrypoint and answers the PDF.",
         "x-nisaba-auth": "member",
         "x-nisaba-query": {
           "$ref": "#/components/schemas/ExportQuery"
@@ -5541,7 +5579,7 @@
             "session": []
           }
         ],
-        "summary": "Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint, bumping the project's epoch, and closing open sync sockets with 4409.",
+        "summary": "Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint.",
         "x-nisaba-auth": "owner"
       }
     },
@@ -5971,7 +6009,7 @@
             "session": []
           }
         ],
-        "summary": "The members of a project, sorted by name.",
+        "summary": "Members and active share-link guests of a project, sorted by name.",
         "x-nisaba-auth": "member"
       },
       "post": {
@@ -6111,7 +6149,7 @@
             "session": []
           }
         ],
-        "summary": "Adds the account with this email to the project. An email with no account is an invalid field.",
+        "summary": "Adds the account with this email to the project.",
         "x-nisaba-auth": "owner"
       }
     },
@@ -6225,7 +6263,7 @@
             "session": []
           }
         ],
-        "summary": "Removes a member: an owner removes anyone, any member removes themself. Their sync sockets to the project close with 4004.",
+        "summary": "Removes a member from a project and closes their sync sockets with 4004.",
         "x-nisaba-auth": "member"
       },
       "patch": {
@@ -6371,7 +6409,337 @@
             "session": []
           }
         ],
-        "summary": "Changes a member's role. A member who can no longer write has their sync sockets closed with 4003; one who now may write can do so at once.",
+        "summary": "Changes a member's role.",
+        "x-nisaba-auth": "owner"
+      }
+    },
+    "/api/projects/{project}/share-links": {
+      "get": {
+        "operationId": "share_links_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ShareLink"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists active revocable share links for the project with guest counts.",
+        "x-nisaba-auth": "owner"
+      },
+      "post": {
+        "operationId": "share_link_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "label": "External reviewers",
+                "role": "commenter"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewShareLink"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareLink"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Creates a new revocable share link for the project.",
+        "x-nisaba-auth": "owner"
+      }
+    },
+    "/api/projects/{project}/share-links/{link}": {
+      "delete": {
+        "operationId": "share_link_revoke",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Revokes a share link, removes its guest sessions, and closes guest sync sockets with 4004.",
         "x-nisaba-auth": "owner"
       }
     },
@@ -6403,7 +6771,7 @@
             ]
           }
         },
-        "summary": "The signed-in person and whether setup is needed. Moves the session's end forward, at most once a day, and sends the cookie again when it does. The client calls this when it starts and at least once a day while it stays open.",
+        "summary": "The signed-in person, active guest session, and whether first-run setup is needed.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -6522,6 +6890,183 @@
         "x-nisaba-auth": "anyone"
       }
     },
+    "/api/share/{token}": {
+      "get": {
+        "operationId": "share_link_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareLinkPublicInfo"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "Public info for an active share link, or 404 if unknown or revoked.",
+        "x-nisaba-auth": "anyone"
+      }
+    },
+    "/api/share/{token}/join": {
+      "post": {
+        "operationId": "share_link_join",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "name": "Reviewer"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/JoinShareRequest"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinedShare"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "Joins a project via an active share link as a named guest session.",
+        "x-nisaba-auth": "anyone"
+      }
+    },
     "/fonts/fonts.json": {
       "get": {
         "operationId": "fonts",
@@ -6553,7 +7098,7 @@
             ]
           }
         },
-        "summary": "The catalogue of every font the server holds: the embedded ones and those in the data directory's `fonts/`. Revalidated on each visit.",
+        "summary": "The catalogue of every font the server holds.",
         "x-nisaba-auth": "anyone"
       }
     },
@@ -6728,7 +7273,7 @@
             "session": []
           }
         ],
-        "summary": "A Typst package as `.tar.gz`; `archive` is `{version}.tar.gz`. Served from the server's cache, which downloads a missing package from the registry when the server allows that.",
+        "summary": "A Typst package as `.tar.gz`; `archive` is `{version}.tar.gz`.",
         "x-nisaba-auth": "session"
       }
     },
@@ -6745,12 +7290,11 @@
             }
           },
           {
-            "description": "The project epoch held in the client's device log. When present and\ndifferent from the server's current epoch, the socket closes with 4409.",
+            "description": null,
             "in": "query",
             "name": "epoch",
             "required": false,
             "schema": {
-              "default": null,
               "type": [
                 "string",
                 "null"
@@ -6802,7 +7346,7 @@
             ]
           }
         },
-        "summary": "The sync socket (`x-nisaba-sync`). A handshake whose Origin is not the public address gets 403. Every other refusal is a close code after the upgrade.",
+        "summary": "The sync socket (`x-nisaba-sync`).",
         "x-nisaba-auth": "anyone",
         "x-nisaba-query": {
           "$ref": "#/components/schemas/SyncQuery"
@@ -6973,7 +7517,7 @@
     },
     {
       "code": "exports_off",
-      "meaning": "This server cannot sandbox exports and was not allowed to run them without.",
+      "meaning": "Exports are temporarily unavailable on this server.",
       "status": 503
     },
     {
@@ -6997,6 +7541,7 @@
     "checkpointNameMaxChars": 200,
     "documentBytes": 33554432,
     "emailMaxBytes": 254,
+    "guestNameMaxChars": 60,
     "importBytes": 67108864,
     "nameMaxChars": 100,
     "passwordMaxBytes": 1024,
@@ -7007,6 +7552,7 @@
     "requestBodyBytes": 65536,
     "sessionMaxSeconds": 7776000,
     "sessionSeconds": 2592000,
+    "shareLabelMaxChars": 100,
     "socketsPerAccount": 32,
     "socketsPerProject": 64
   },

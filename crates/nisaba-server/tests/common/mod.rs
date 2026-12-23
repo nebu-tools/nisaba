@@ -593,6 +593,7 @@ impl InProcess {
             nisaba_server::http::Options {
                 public,
                 allow_insecure_http: false,
+                projects_root: None,
                 exporter,
                 transfer_bytes: 256 << 20,
                 passwords: nisaba_server::passwords::Cost::default(),
