@@ -1,5 +1,7 @@
 services:
   nisaba:
+    # For fast VPS deploys, comment out `build: .` and use the pre-built image:
+    # image: ghcr.io/nebu-tools/nisaba:latest
     build: .
     image: nisaba:local
     restart: unless-stopped
