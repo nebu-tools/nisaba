@@ -13,6 +13,9 @@ export interface Prefs {
   widths: Record<"write" | "review" | "focus", { files: number; source: number; notes: number }>
   lastExportFormat: ExportFormat
 }
+/** A change as a step from what holds now, so quick changes in a row add up instead of replacing each other. */
+export type PrefsEdit = (now: Prefs) => Partial<Prefs>
+export const editPrefs = (now: Prefs, edit: PrefsEdit): Prefs => ({ ...now, ...edit(now) })
 export const defaults: Prefs = {
   theme: "system",
   dimPagesInDark: false,

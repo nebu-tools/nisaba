@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs"
+import { Effect, Option } from "effect"
+import { Story } from "effect/ui/testing"
 import { describe, expect, it, vi } from "vitest"
 import type { Project } from "../api/api.gen"
-import { gate } from "./App"
+import { App, gate, LoadSession, Message } from "./App"
+import { Go, Routes } from "./Router"
 import { filterProjects } from "./screens/Projects"
 
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
@@ -24,6 +27,26 @@ describe("who sees what", () => {
     expect(gate(guest, paper("p2"))).toEqual({ show: "guest-elsewhere", project: "p1" })
     expect(gate(guest, route({ _tag: "Projects" })).show).toBe("sign-in")
   })
+  it("knows the sign-in address, and never calls it missing", () => {
+    const login = Option.getOrThrow(Routes.parse("/login"))
+    expect(login._tag).toBe("Login")
+    expect(gate(session({}), login).show).toBe("sign-in")
+    expect(gate(guest, login).show).toBe("sign-in")
+    expect(gate(session({ setup_needed: true }), login).show).toBe("setup")
+    expect(gate(session({ user: { id: "u" } }), login).show).toBe("home")
+  })
+  it("leads from the sign-in address to the projects once someone is signed in", () =>
+    Effect.gen(function* () {
+      const s = yield* Story.make(App, { route: Routes.Login() })
+      s.resolve(LoadSession, Message.LoadedSession({ session: session({}) }))
+      // Signed out, the address stays and the form shows.
+      expect(s.pending).toEqual([])
+      s.send(Message.Entered()).resolve(LoadSession, Message.LoadedSession({ session: session({ user: { id: "u" } }) }))
+      s.expectExact(Go.Projects.replace()).resolve(Go.Projects.replace(), "navigated")
+      s.send(Message.ChangedRoute({ route: Routes.Projects() }))
+      expect(s.pending).toEqual([])
+      expect(gate(s.model.session!, s.model.route).show).toBe("route")
+    }).pipe(Effect.scoped, Effect.runPromise))
   it("filters projects by every word and by ownership", () => {
     const list = [{ name: "Jet sheaves", role: "owner" }, { name: "Jet engines", role: "viewer" }] as Project[]
     expect(filterProjects(list, "JET", "all")).toHaveLength(2)

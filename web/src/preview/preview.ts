@@ -132,7 +132,6 @@ export class Preview {
     })
     this.label = document.createElement("p")
     this.label.className = "last-good note"
-    this.label.textContent = "Showing the last version without errors."
     this.label.hidden = true
     this.label.setAttribute("aria-hidden", "true")
     pane.append(this.label)
@@ -166,8 +165,11 @@ export class Preview {
   private dim(): void {
     const dimmed = this.pages.length > 0 && (this.compileFailed || this.previewFailed)
     this.pane.classList.toggle("dimmed", dimmed)
-    this.label.hidden = !dimmed
-    this.label.setAttribute("aria-hidden", String(!dimmed))
+    // Inside a desk the words stand above the pages, with a way to the errors.
+    const says = dimmed && !this.pane.closest?.("[data-desk]")
+    this.label.textContent = says ? "Showing the last version without errors." : ""
+    this.label.hidden = !says
+    this.label.setAttribute("aria-hidden", String(!says))
   }
 
   /** Call after any change to the document. */

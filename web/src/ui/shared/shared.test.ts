@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
+import { defaults, editPrefs } from "../../workspace/prefs"
+import { looks } from "./appearance"
 import { diffLines, foldSame } from "./diff"
+import { returning } from "./dom"
 import { importedPaths, readFolder, toImport } from "./files"
 import { bytes, dayHeading, firstWords, initials, middle, needsReview, plural, shortDate, visibleText } from "./format"
 import { manuscriptLabels, rankManuscripts, skipped, stripRoot } from "./manuscripts"
 import { search, type Entry } from "./picker"
+import { stepped } from "./PrefsForm"
 
 vi.mock("../../loro", () => import("loro-crdt/nodejs"))
 
@@ -123,7 +127,49 @@ describe("search", () => {
     expect(search(entries, "nothing")).toEqual([])
   })
   it("survives characters that mean something in a pattern", () => {
-    for (const text of ["(", "[a", "\\", "*", "-", "c++"]) expect(() => search(entries, text)).not.toThrow()
+    for (const text of ["(", "[a", "\\", "*", "-", "c++", "^", "a|b", "$x", "{1}", "/", "é-"]) expect(() => search(entries, text)).not.toThrow()
+  })
+  it("finds paths with hyphens, whole or from the middle", () => {
+    const paths = [entry("01-jet-sheaf-atlas/manuscript/main.typ"), entry("foo-bar.typ"), entry("a/foo-bar.typ")]
+    const found = (text: string) => search(paths, text).map((e) => e.label)
+    expect(found("01-jet-sheaf-atlas/manuscript/main.typ")).toEqual(["01-jet-sheaf-atlas/manuscript/main.typ"])
+    expect(found("foo-bar.typ")).toEqual(["foo-bar.typ", "a/foo-bar.typ"])
+    expect(found("jet-sheaf")).toEqual(["01-jet-sheaf-atlas/manuscript/main.typ"])
   })
   it("shows the first ones when nothing is typed", () => expect(search(entries, " ", 2)).toHaveLength(2))
+})
+
+describe("how Nisaba looks", () => {
+  const size = { key: "editorFontSize", min: 11, max: 20 } as const
+  it("steps from the size that holds, not from the one a click was drawn with", () => {
+    const larger = stepped(size, 1),
+      smaller = stepped(size, -1)
+    expect([larger, smaller, smaller, larger, larger].reduce(editPrefs, defaults).editorFontSize).toBe(defaults.editorFontSize + 1)
+  })
+  it("stops at the ends and leaves every other choice alone", () => {
+    const small = { ...defaults, editorFontSize: 11, theme: "dark" as const }
+    expect(editPrefs(small, stepped(size, -1))).toEqual(small)
+    expect(editPrefs({ ...small, editorFontSize: 20 }, stepped(size, 1)).editorFontSize).toBe(20)
+  })
+  it("says what a command changed", () => {
+    const dim = looks["dim-pages"]
+    const dimmed = editPrefs(defaults, dim.edit)
+    expect([dimmed.dimPagesInDark, dim.words(dimmed)]).toEqual([true, "Pages are dimmed in dark mode."])
+    expect(dim.words(editPrefs(dimmed, dim.edit))).toBe("Pages stay white in dark mode.")
+    expect(editPrefs(defaults, looks["theme-dark"].edit).theme).toBe("dark")
+  })
+})
+
+describe("returning focus", () => {
+  it("goes to the best place that is there", () => {
+    expect(returning(["button", "desk"], undefined, undefined)).toBe("button")
+    expect(returning([undefined, "desk"], "closing select", undefined)).toBe("desk")
+    expect(returning([undefined, undefined], undefined, undefined)).toBe("stay")
+  })
+  it("comes again when something that closes took it away, and moves up when the best place is back", () => {
+    expect(returning(["button", "desk"], undefined, "button")).toBe("button")
+    expect(returning(["button", "desk"], "desk", "desk")).toBe("button")
+    expect(returning(["button", "desk"], "button", "button")).toBe("stay")
+  })
+  it("never pulls back a person who went on", () => expect(returning(["button", "desk"], "search", "button")).toBe("moved"))
 })

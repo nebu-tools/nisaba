@@ -11,7 +11,7 @@ import { focusOn, showPassage } from "../shared/dom"
 import { firstWords, fullDate, initials, plural, shortDate, visibleText } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
-import { decisionName, deleted, editVerb, holds, inserted, neighbour, rangeOf, type EditNote, type Note, type Notes, type Snapshot } from "./notes"
+import { decisionName, deleted, editVerb, holds, inserted, neighbour, rangeOf, type CommentNote, type EditNote, type Note, type Notes, type Snapshot } from "./notes"
 
 const Studio = opaque<StudioSession>("Studio")
 const Snap = opaque<Snapshot>("Snapshot")
@@ -171,6 +171,12 @@ export const ReviewRail = Html.component({
       const small = (label: string, onPress: typeof Message.Type, more: { name?: string; variant?: "secondary" | "quiet" } = {}) =>
         button(h, { label, onPress, small: true, variant: more.variant ?? "quiet", ...(more.name ? { name: more.name } : {}) })
           .attr("tabindex", tab ? "0" : "-1")
+      const edit = (msg: CommentNote["thread"]["messages"][number]) =>
+        isActive &&
+        msg.author === me &&
+        studio.commentable &&
+        small("Edit", Message.StartReply({ note, message: msg.id, text: msg.body }), { name: `Edit comment: ${firstWords(msg.body)}` })
+      const opening = note.kind === "comment" ? note.thread.messages[0] : undefined
       const decisions =
         note.kind !== "comment"
           ? own
@@ -241,16 +247,13 @@ export const ReviewRail = Html.component({
                 .class(i > 0 && "mt-2 border-t border-line pt-2")
                 .children(
                   i > 0 &&
-                    h.p
-                      .class("text-note")
-                      .children(h.span.class("font-bold").children(author), h.span.class("text-ink-2").children(", " + shortDate(msg.time))),
+                    h.div.class("flex items-center gap-2 text-note").children(
+                      h.p.class("min-w-0 flex-1").children(h.span.class("font-bold").children(author), h.span.class("text-ink-2").children(", " + shortDate(msg.time))),
+                      edit(msg),
+                    ),
                   h.p
                     .class("whitespace-pre-wrap break-words", !isActive && "line-clamp-4")
                     .children(msg.body, msg.edited && h.span.class("text-note text-ink-2").children(" (edited)")),
-                  isActive &&
-                    msg.author === me &&
-                    studio.commentable &&
-                    small("Edit", Message.StartReply({ note, message: msg.id, text: msg.body }), { name: `Edit comment: ${firstWords(msg.body)}` }),
                 )
             }),
           note.kind === "comment" && !isActive && note.thread.messages.length > 1 && h.p.class("text-note text-ink-2").children(plural(note.thread.messages.length - 1, "reply", "replies")),
@@ -281,6 +284,7 @@ export const ReviewRail = Html.component({
                 studio.commentable &&
                 !note.thread.resolved &&
                 small("Reply", Message.StartReply({ note, message: null, text: "" }), { variant: "secondary" }).attr("data-reply", ""),
+              opening && edit(opening),
               (isActive || o.quiet) &&
                 mayResolve &&
                 note.kind === "comment" &&

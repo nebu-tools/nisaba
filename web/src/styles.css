@@ -204,6 +204,8 @@
   [data-kind="del"] { background: rgb(249 223 226 / 0.8); }
   .text-view [data-kind="del"] { text-decoration: line-through #9E2438; }
   .page-marks [data-kind="del"] { border-bottom: 2px dashed #9E2438; }
+  /* On small pages a full line would weigh more than the words it marks. */
+  .page-marks :is([data-kind="comment"], [data-kind="ins"], [data-kind="del"]) { border-bottom-width: clamp(1px, calc(1.75px * var(--page-scale, 1)), 2px); }
   [data-kind="linked"] { background: rgb(211 220 250 / 0.8); }
   .page-marks [data-mark][data-active] { background-color: #FBD96B; }
 }

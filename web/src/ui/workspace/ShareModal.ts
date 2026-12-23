@@ -402,7 +402,7 @@ export const ShareModal = Html.component({
                       ),
                   ),
               ),
-          h.div.class("mt-4").children(
+          h.div.class("mt-4 pb-2").children(
             h.button
               .class("rounded-control text-accent underline underline-offset-2")
               .attrs({ type: "button", "aria-expanded": m.roles ? "true" : "false" })

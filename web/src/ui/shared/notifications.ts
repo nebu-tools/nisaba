@@ -1,6 +1,7 @@
 /**
- * What Nisaba says to people: a toast, or an announcement for screen readers,
- * never both. Toasts go to the kit's `Toaster`; announcements are written into
+ * What Nisaba says to people: a toast, or an announcement for screen readers.
+ * Both only where an announcement said that something began: the status has to
+ * say that it ended, or it keeps claiming the work goes on. Toasts go to the kit's `Toaster`; announcements are written into
  * two live regions that are in the document from the start.
  */
 import { Effect, Layer, Schema } from "effect"

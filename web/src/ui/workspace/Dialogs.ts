@@ -1,17 +1,20 @@
 /** The dialogs of the workspace, one at a time. It answers the commands that open them and does what they ask for. */
 import { Schema } from "effect"
-import { Command, UiSchema } from "effect/ui"
+import { Command, Component, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import type { Project } from "../../api/api.gen"
 import type { Identity } from "../../sync/session"
 import type { ExportOptions } from "../../workspace/export"
 import type { Location } from "../../workspace/locations"
+import type { PrefsEdit } from "../../workspace/prefs"
 import type { StudioSession } from "../../workspace/session"
 import { act } from "../shared/act"
-import { confirm } from "../shared/controls"
+import { restyle } from "../shared/appearance"
+import { confirm, dialog } from "../shared/controls"
 import { rememberFocus, returnFocus } from "../shared/dom"
 import { announce, failure, toast } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
+import { readingPrefs, themePrefs } from "../shared/PrefsForm"
 import { Problem, request } from "../shared/request"
 import { TextDialog } from "../shared/TextDialog"
 import { CommandPalette } from "./CommandPalette"
@@ -26,7 +29,7 @@ import { shortcutSheet } from "./ShortcutSheet"
 import { TypesetPicker } from "./TypesetPicker"
 import { Cursor, WhereAmI } from "./WhereAmI"
 
-const What = Schema.Literals(["palette", "goto-file", "typeset", "export", "share", "history", "disk", "shortcuts", "where", "rename", "delete", "leave"])
+const What = Schema.Literals(["palette", "goto-file", "typeset", "export", "share", "history", "disk", "appearance", "shortcuts", "where", "rename", "delete", "leave"])
 type What = typeof What.Type
 const ProjectSchema = opaque<Project>("Project")
 const Message = UiSchema.TaggedEnum({
@@ -39,6 +42,8 @@ const Message = UiSchema.TaggedEnum({
   Entry: { path: Schema.String },
   Default: {},
   Problems: {},
+  Look: { edit: opaque<PrefsEdit>("PrefsEdit") },
+  Failed: { message: Schema.String },
   Export: { options: opaque<ExportOptions>("ExportOptions") },
   Exported: { name: Schema.String },
   NotExported: { message: Schema.String },
@@ -73,6 +78,7 @@ export const Dialogs = Html.component({
     label: Schema.String,
     recent: Schema.Array(Schema.String),
     cursor: Schema.NullOr(Cursor),
+    sourceOpen: Schema.Boolean,
   }),
   model: Schema.Struct({ open: Schema.NullOr(What), exporting: Schema.Boolean, exportError: Schema.NullOr(Schema.String), problem: Schema.NullOr(Problem) }),
   message: Message,
@@ -96,6 +102,7 @@ export const Dialogs = Html.component({
       share: show("share"),
       history: show("history"),
       disk: show("disk"),
+      appearance: show("appearance"),
       shortcuts: show("shortcuts"),
       where: show("where"),
       "rename-project": show("rename"),
@@ -121,14 +128,17 @@ export const Dialogs = Html.component({
         ? $.evolve({ open: $.model.open === "typeset" ? null : $.model.open }).emit({ _tag: "Entry", path: $.props.snap.entry, asDefault: true }).run(...($.model.open === "typeset" ? [returnFocus("#typeset")] : []))
         : $.model,
     Problems: ($) => $.evolve({ open: null }).emit({ _tag: "Problems" }),
+    Look: ($, { edit }) =>
+      $.evolve({}).run(act("Look", () => restyle($.props.studio, edit), () => Component.noop, (message) => Message.Failed({ message }))),
+    Failed: ($, { message }) => $.evolve({}).run(failure(message)),
     Export: ($, { options }) => {
-      const { studio, snap } = $.props
+      const { studio } = $.props
       return $.evolve({ exporting: true, exportError: null }).run(
         announce("Exporting."),
         act(
           "Export",
           () => {
-            studio.configure({ ...snap.prefs, lastExportFormat: options.format })
+            studio.configure(() => ({ lastExportFormat: options.format }))
             return studio.export(options)
           },
           (name) => Message.Exported({ name }),
@@ -137,9 +147,9 @@ export const Dialogs = Html.component({
       )
     },
     Exported: ($, { name }) =>
-      $.evolve({ exporting: false, open: $.model.open === "export" ? null : $.model.open }).run(toast(`Exported ${name}`), ...($.model.open === "export" ? [returnFocus("#export")] : [])),
+      $.evolve({ exporting: false, open: $.model.open === "export" ? null : $.model.open }).run(toast(`Exported ${name}`), announce(`Exported ${name}.`), ...($.model.open === "export" ? [returnFocus("#export")] : [])),
     NotExported: ($, { message }) => {
-      const next = $.evolve({ exporting: false, exportError: message })
+      const next = $.evolve({ exporting: false, exportError: message }).run(announce("Export failed."))
       return $.model.open === "export" ? next : next.run(failure("The paper could not be exported", message))
     },
     Rename: ($, { name }) => $.evolve({ problem: null }).run(Rename.make({ project: $.props.project.id, name })),
@@ -150,12 +160,12 @@ export const Dialogs = Html.component({
     Refused: ($, { problem }) => $.evolve({ problem }),
   },
   view: (h, m) => {
-    const { studio, snap, notes, project, me, guest, names, label, recent, cursor } = h.props
+    const { studio, snap, notes, project, me, guest, names, label, recent, cursor, sourceOpen } = h.props
     const hide = { Closed: () => Message.Hide() }
     const palette = (filesOnly: boolean) =>
       CommandPalette(h, {
         key: filesOnly ? "goto-file" : "palette",
-        props: { studio, snap, notes, names, guest, filesOnly },
+        props: { studio, snap, notes, names, guest, filesOnly, sourceOpen },
         onEmit: {
           ...hide,
           Command: ({ id }) => Message.Command({ id }),
@@ -188,6 +198,25 @@ export const Dialogs = Html.component({
           return HistoryDrawer(h, { key: "history", props: { project: project.id, editable: studio.editable }, onEmit: hide })
         case "disk":
           return DiskReconcileModal(h, { key: "disk", props: { project: { ...project, role: snap.role } }, onEmit: { ...hide, Applied: () => Message.Hide() } })
+        case "appearance": {
+          const change = (edit: PrefsEdit) => Message.Look({ edit })
+          return dialog(h, {
+            key: "appearance",
+            title: "Appearance",
+            width: "narrow",
+            onClose: Message.Hide(),
+            body: [
+              h.div
+                .class("flex flex-col gap-3")
+                .children(
+                  ...themePrefs(h, snap.prefs, change),
+                  h.hr.class("border-line"),
+                  ...readingPrefs(h, snap.prefs, change),
+                  h.p.class("text-note text-ink-2").children("These settings are kept on this device."),
+                ),
+            ],
+          })
+        }
         case "shortcuts":
           return shortcutSheet(h, Message.Hide(), { editable: studio.editable, commentable: studio.commentable, owner: snap.role === "owner" })
         case "where":

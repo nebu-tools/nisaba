@@ -170,9 +170,14 @@ impl OpenBlock {
                 {
                     return false;
                 }
-                match (&prev.path, prev.end, &path, start) {
-                    (Some(pp), Some(pe), Some(np), Some(ns)) => pp == np && pe == ns,
-                    (None, None, None, None) => true,
+                match ((&prev.path, prev.start, prev.end), (&path, start, end)) {
+                    ((Some(pp), Some(ps), Some(pe)), (Some(np), Some(ns), Some(ne))) => {
+                        pp == np
+                            && pe == ns
+                            && pe.checked_sub(ps) == Some(prev.text.encode_utf16().count())
+                            && ne.checked_sub(ns) == Some(text.encode_utf16().count())
+                    }
+                    ((None, None, None), (None, None, None)) => true,
                     _ => false,
                 }
             });
@@ -209,22 +214,43 @@ impl OpenBlock {
             last.text.pop();
             if last.text.is_empty() {
                 self.segments.pop();
+            } else if let (Some(start), Some(end)) = (last.start, last.end) {
+                let len = last.text.encode_utf16().count();
+                if end.saturating_sub(start) == len + 1 {
+                    last.end = Some(start + len);
+                }
             }
         }
     }
 
-    fn ends_with_whitespace(&self) -> bool {
+    fn last_char(&self) -> Option<char> {
         self.segments
-            .last()
-            .and_then(|s| s.text.chars().next_back())
-            .is_some_and(char::is_whitespace)
+            .iter()
+            .rev()
+            .find_map(|s| s.text.chars().next_back())
+    }
+
+    fn ends_with_whitespace(&self) -> bool {
+        self.last_char().is_some_and(char::is_whitespace)
     }
 
     fn push_separator(&mut self, sep: &str) {
-        if let Some(last) = self.segments.last_mut()
-            && !last.text.ends_with(sep)
-        {
+        let Some(last) = self.segments.last_mut() else {
+            return;
+        };
+        if last.text.ends_with(sep) {
+            return;
+        }
+        if last.path.is_none() {
             last.text.push_str(sep);
+        } else {
+            self.segments.push(ReadingSegment {
+                text: sep.to_owned(),
+                path: None,
+                start: None,
+                end: None,
+                target: None,
+            });
         }
     }
 }
@@ -834,9 +860,8 @@ impl<'a> Extractor<'a> {
             .as_ref()
             .map(|s| s.as_str().trim().to_owned())
             .filter(|s| !s.is_empty());
-        let readable = explicit_alt.clone().or_else(|| raw_source.clone());
-
         if is_block {
+            let readable = explicit_alt.or(raw_source);
             self.flush_fallback_blocks();
             self.mark_enclosing_figure_structured();
             let mut block = OpenBlock::new("equation", self.current_page, loc, BlockOrigin::Tagged);
@@ -861,11 +886,16 @@ impl<'a> Extractor<'a> {
                 },
             });
         } else {
+            let readable =
+                explicit_alt.or_else(|| raw_source.filter(|src| !is_inline_symbol_equation(src)));
             let suppressed = readable.is_some();
             if let Some(text) = readable
                 && let Some(block) = self.ensure_block_mut()
             {
-                if !block.segments.is_empty() && !block.ends_with_whitespace() {
+                if block
+                    .last_char()
+                    .is_some_and(|ch| !is_no_space_before_inline_math(ch))
+                {
                     block.push_separator(" ");
                 }
                 if let Some((path, start, end)) = span_info {
@@ -1070,7 +1100,9 @@ impl<'a> Extractor<'a> {
             let new_line = (run_y - prev.y).abs() > prev.size.max(font_size) * 0.45;
             let gap = run_x - prev.end_x;
             let word_gap = gap > font_size * 0.15;
-            if new_line || word_gap {
+            let after_opener = block.last_char().is_some_and(is_no_space_after_char);
+            let before_closer = first_char.is_some_and(is_closing_punct);
+            if (new_line && !after_opener) || (word_gap && !after_opener && !before_closer) {
                 block.push_separator(" ");
             }
         }
@@ -1285,6 +1317,48 @@ fn resolve_glyph_utf16_range(
     let start_utf16 = byte_to_utf16_cached(cache, id, src_text, byte_start);
     let end_utf16 = byte_to_utf16_cached(cache, id, src_text, byte_end.max(byte_start));
     Some((path, start_utf16, end_utf16))
+}
+
+fn is_inline_symbol_equation(src: &str) -> bool {
+    let name = src.trim();
+    let name = name.strip_prefix("sym.").unwrap_or(name);
+    matches!(
+        name,
+        "dot"
+            | "dot.c"
+            | "dot.op"
+            | "dot.basic"
+            | "middot"
+            | "bullet"
+            | "dash.en"
+            | "dash.em"
+            | "times"
+            | "ast"
+            | "minus"
+            | "plus.minus"
+            | "approx"
+            | "equiv"
+            | "tilde"
+            | "arrow.r"
+            | "arrow.l"
+            | "arrow.l.r"
+    )
+}
+
+fn is_no_space_before_inline_math(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | '[' | '{' | '-' | '–' | '—' | '/' | '“' | '‘' | '"' | '\''
+        )
+}
+
+fn is_no_space_after_char(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '-' | '–' | '—' | '“' | '‘')
+}
+
+fn is_closing_punct(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?')
 }
 
 fn extract_equation_source(world: &ProjectWorld, span: Span) -> Option<String> {
@@ -1634,5 +1708,139 @@ Body text#footnote[Footnote detail.].
                 "mismatch at byte {b}"
             );
         }
+    }
+
+    #[test]
+    fn multiline_paragraph_and_macro_arg_keep_verbatim_segment_ranges() {
+        let mut c = compiler();
+        let src = "\
+#set page(width: 240pt, margin: 20pt)
+#let paper(abstract: none, body) = {
+  block(abstract)
+  body
+}
+
+#show: paper.with(
+  abstract: [
+    First sentence of the abstract
+    continues across a second line here.
+    Third sentence ends cleanly.
+  ],
+)
+
+Regular paragraph line one
+continues on line two
+and finishes on line three.
+
+Alpha#h(1em)Beta
+";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+
+        let blocks = c.reading_blocks();
+        let paras: Vec<_> = blocks.iter().filter(|b| b.kind == "paragraph").collect();
+        assert!(paras.len() >= 2, "got blocks: {blocks:?}");
+
+        for para in &paras {
+            let ptext = text_of(para);
+            for seg in &para.segments {
+                if let (Some(path), Some(start), Some(end)) = (&seg.path, seg.start, seg.end) {
+                    assert_eq!(path, "main.typ");
+                    assert_eq!(
+                        seg.text.encode_utf16().count(),
+                        end - start,
+                        "non-verbatim segment in {ptext:?}: {seg:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            blocks
+                .iter()
+                .flat_map(|b| &b.segments)
+                .any(|s| s.path.is_none() && s.text == " "),
+            "expected at least one unanchored separator space across wrapped lines"
+        );
+    }
+
+    #[test]
+    fn inline_symbol_equations_and_inline_math_spacing() {
+        let mut c = compiler();
+        let src = "\
+WORKING PREPRINT $dot$ December 2026
+
+WORKING PREPRINT $dot.c$ December 2026
+
+We use a Student-$t$ distribution ($d <= 30$) here.
+";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+
+        let blocks = c.reading_blocks();
+        let paras: Vec<_> = blocks.iter().filter(|b| b.kind == "paragraph").collect();
+        assert_eq!(paras.len(), 3, "got blocks: {blocks:?}");
+
+        let dot_text = text_of(paras[0]);
+        assert!(
+            !dot_text.contains("dot"),
+            "expected middle dot glyph instead of 'dot', got: {dot_text:?}"
+        );
+        assert!(
+            dot_text.contains('·') || dot_text.contains('⋅'),
+            "expected '·' or '⋅' in {dot_text:?}"
+        );
+
+        let dot_c_text = text_of(paras[1]);
+        assert!(
+            !dot_c_text.contains("dot"),
+            "expected middle dot glyph instead of 'dot.c', got: {dot_c_text:?}"
+        );
+        assert!(
+            dot_c_text.contains('·') || dot_c_text.contains('⋅'),
+            "expected '·' or '⋅' in {dot_c_text:?}"
+        );
+
+        let spacing_text = text_of(paras[2]);
+        assert!(
+            spacing_text.contains("Student-t"),
+            "expected 'Student-t', got: {spacing_text:?}"
+        );
+        assert!(
+            spacing_text.contains("(d <= 30)"),
+            "expected '(d <= 30)', got: {spacing_text:?}"
+        );
+    }
+
+    #[test]
+    fn soft_hyphen_stripping_keeps_segment_end_accurate() {
+        let mut block = super::OpenBlock::new("paragraph", 0, None, super::BlockOrigin::Tagged);
+        // Literal U+00AD in source (UTF-16 length 1)
+        block.push_raw_text(
+            "in\u{00AD}",
+            Some("main.typ".into()),
+            Some(10),
+            Some(13),
+            None,
+        );
+        block.strip_trailing_soft_hyphen();
+        assert_eq!(block.segments.len(), 1);
+        assert_eq!(block.segments[0].text, "in");
+        assert_eq!(block.segments[0].start, Some(10));
+        assert_eq!(block.segments[0].end, Some(12));
+
+        // Should NOT coalesce with text starting at 13 across the stripped soft hyphen.
+        block.push_raw_text("ter", Some("main.typ".into()), Some(13), Some(16), None);
+        assert_eq!(block.segments.len(), 2);
+        assert_eq!(block.segments[1].text, "ter");
+
+        // push_separator must not mutate a source-linked segment.
+        block.push_separator(" ");
+        assert_eq!(block.segments.len(), 3);
+        assert_eq!(block.segments[1].text, "ter");
+        assert_eq!(block.segments[1].end, Some(16));
+        assert_eq!(block.segments[2].path, None);
+        assert_eq!(block.segments[2].text, " ");
     }
 }

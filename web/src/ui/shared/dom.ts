@@ -22,6 +22,49 @@ const Focus = Command.make("FocusOn", { args: { selector: Schema.String }, mode:
 /** Focuses the first visible match after the next paint. `|` separates fallbacks. */
 export const focusOn = (selector: string) => Focus.make({ selector })
 
+/** How long a view may take to settle after something in it closed: a menu fading out, a paper drawn again. */
+const SETTLE_MS = 500
+/**
+ * Where a returning focus goes next. `wanted` are the places that are there now, best first; `now` is where the focus
+ * is, or nothing when it is lost; `placed` is where it was last put. "moved" means a person took it elsewhere.
+ */
+export function returning<T>(wanted: readonly (T | undefined)[], now: T | undefined, placed: T | undefined): T | "stay" | "moved" {
+  if (placed !== undefined && now !== undefined && now !== placed) return "moved"
+  const best = wanted.find((w) => w !== undefined)
+  return best === undefined || best === now ? "stay" : best
+}
+const Hold = Command.make("HoldFocus", { args: { selector: Schema.String }, mode: "switch" }, ({ selector }) =>
+  paint.pipe(
+    Effect.andThen(
+      Effect.promise(async (signal) => {
+        let placed: HTMLElement | undefined
+        for (const end = performance.now() + SETTLE_MS; performance.now() < end && !signal.aborted; await painted()) {
+          const wanted = selector.split("|").map((one) => {
+            const node = document.querySelector<HTMLElement>(one)
+            return node?.getClientRects().length ? node : undefined
+          })
+          const active = document.activeElement
+          const now = active instanceof HTMLElement && active !== document.body ? active : undefined
+          const next = returning(wanted, now, placed)
+          if (next === "moved") break
+          if (next === "stay") {
+            placed ??= now && wanted.includes(now) ? now : undefined
+            continue
+          }
+          next.focus()
+          placed = next
+        }
+        return Component.noop
+      }),
+    ),
+  ),
+)
+/**
+ * Gives the focus back to where work began, and keeps it there while the view settles. What closes may still take the
+ * focus and vanish with it, and the best place may only come back a few frames later. `|` separates fallbacks.
+ */
+export const holdFocus = (selector: string) => Hold.make({ selector })
+
 const Lost = Command.make("FocusIfLost", { args: { selector: Schema.String }, mode: "switch" }, ({ selector }) =>
   paint.pipe(
     Effect.map(() => {

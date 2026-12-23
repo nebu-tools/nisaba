@@ -14,7 +14,7 @@ import type { MarkRect } from "../preview/overlay"
 import { Preview } from "../preview/preview"
 import type { Problem, Query } from "../compiler/protocol"
 import { Locations, type Location } from "./locations"
-import { loadPrefs, savePrefs, type Prefs } from "./prefs"
+import { editPrefs, loadPrefs, savePrefs, type PrefsEdit } from "./prefs"
 import { download, exportProject, type ExportOptions } from "./export"
 
 export type StudioEvent =
@@ -27,6 +27,7 @@ export type StudioEvent =
 export class StudioSession {
   private session: ProjectSession
   private editor: Editor | undefined
+  private editorNode: HTMLElement | undefined
   private desk: ReviewDesk | undefined
   private preview: Preview | undefined
   private listeners = new Set<(e: StudioEvent) => void>()
@@ -72,9 +73,11 @@ export class StudioSession {
         this.changed()
       }),
       s.index.subscribe((change) => {
+        // Until the next layout answers, every note that is still open keeps its place.
+        const open = new Set(this.ranges().map((m) => m.id))
+        this.paint = this.paint.filter((r) => open.has(r.id))
         if (change.tree || change.texts.length) {
           this.locations.clear()
-          this.paint = []
           this.linked = []
           this.generation++
           if (this.fileId && !s.index.get(this.fileId)) {
@@ -164,6 +167,11 @@ export class StudioSession {
   read(id: string) {
     return this.session.index.read(id)
   }
+  /** The text of a file as the paper shows it, with suggestions applied or left out. Reading blocks count in it. */
+  shown(path: string) {
+    const file = this.session.index.at(path.replace(/^\/+/, ""))
+    return file && this.session.index.project(file.id, this.projection)?.text
+  }
   /** Where each note is on the pages now: its page and height, for reading order and names. */
   private places() {
     const places = new Map<string, { page: number; y: number }>()
@@ -236,13 +244,16 @@ export class StudioSession {
     this.permissions()
     this.changed()
   }
-  configure(prefs: Prefs) {
+  /** Changes the preferences and keeps them. Returns what holds now. */
+  configure(edit: PrefsEdit) {
+    const prefs = editPrefs(this.prefs, edit)
     const modeChanged = prefs.previewMode !== this.prefs.previewMode
     this.prefs = prefs
     savePrefs(prefs)
     this.editor?.configure(prefs)
     if (modeChanged) this.desk?.setMode(prefs.previewMode).catch(this.failed)
     this.changed()
+    return prefs
   }
   run(command: EditorCommand) {
     this.editor?.run(command)
@@ -504,6 +515,7 @@ export class StudioSession {
       if (e.type === "cursor") emit(e)
     })
     editor.configure(this.prefs)
+    this.editorNode = node
     this.permissions()
     if (this.fileId) this.open(this.fileId)
     return {
@@ -511,7 +523,7 @@ export class StudioSession {
       destroy: () => {
         off()
         editor.destroy()
-        if (this.editor === editor) this.editor = undefined
+        if (this.editor === editor) this.editor = this.editorNode = undefined
       },
     }
   })
@@ -561,7 +573,10 @@ export class StudioSession {
       },
       jumpToSource: (path, offset) => {
         const file = this.session.index.at(path)
-        if (file) this.reveal(this.locations.range(file.id, offset, offset))
+        if (!file) return
+        // With the source out of sight a click on the page only lets go of the note. It does not change files unseen.
+        if (file.id === this.fileId || this.editorNode?.clientWidth) this.reveal(this.locations.range(file.id, offset, offset))
+        else this.deactivate()
       },
     }))
     preview.setEntry(this.entry)

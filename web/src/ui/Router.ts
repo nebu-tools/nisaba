@@ -13,6 +13,8 @@ export const Routes = Route.union({
   Reset: Route.make("/reset/:token", { params: { token: Schema.String } }),
   Account: Route.make("/account"),
   Admin: Route.make("/admin"),
+  /** Old links and habits lead here. Nothing lives at it: people sign in wherever they are. */
+  Login: Route.make("/login"),
   NotFound: Route.make("/*"),
 })
 export type AppRoute = typeof Routes.Type

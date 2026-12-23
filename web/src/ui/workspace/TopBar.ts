@@ -36,6 +36,7 @@ export const projectMenu = (o: { role: Project["role"]; disk: boolean; guest: bo
     ...(owner ? [{ value: "make-default", label: "Make project default", disabled: o.atDefault }] : []),
     { value: "history", label: "History", line: true },
     ...(writer && o.disk ? [{ value: "disk", label: "Reconcile from disk" }] : []),
+    { value: "appearance", label: "Appearance" },
     { value: "shortcuts", label: "All shortcuts", hint: "F1" },
     ...(owner ? [{ value: "rename-project", label: "Rename", line: true }] : []),
     ...(o.guest ? [] : [{ value: "leave", label: "Leave project", line: !owner }]),
@@ -44,8 +45,9 @@ export const projectMenu = (o: { role: Project["role"]; disk: boolean; guest: bo
 }
 export const topBar = <M>(h: Html.H<M>, o: TopBarOptions<M>): View.Content<M, any> => {
   const { snap, project, size, preset } = o
-  const focus = preset === "focus"
   const phone = size === "phone",
+    // A phone shows one pane whatever the layout, and has no other way to these controls.
+    focus = preset === "focus" && !phone,
     small = phone || size === "tablet"
   const people = peopleOf(snap)
   const role = snap.role

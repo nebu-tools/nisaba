@@ -36,9 +36,18 @@ export interface Passage {
   readonly label: string
   readonly text: string
   readonly range: SourceRange
+  /** The parts whose text is their source, letter by letter. They find the passage again after an edit before it. */
+  readonly verbatim: readonly Verbatim[]
 }
+interface Verbatim {
+  readonly start: number
+  readonly text: string
+}
+type Part = Segment & SourceRange
+const isVerbatim = (s: Part) => s.end - s.start === s.text.length
+const verbatimOf = (parts: readonly Part[]) => parts.filter(isVerbatim).map(({ start, text }): Verbatim => ({ start, text }))
 /** One stretch of source under some text, or nothing when it is generated or comes from several files. */
-function cover(parts: readonly (Segment & SourceRange)[]): SourceRange | undefined {
+function cover(parts: readonly Part[]): SourceRange | undefined {
   const path = parts[0]?.path
   if (path === undefined || parts.some((p) => p.path !== path)) return undefined
   return { path, start: Math.min(...parts.map((p) => p.start)), end: Math.max(...parts.map((p) => p.end)) }
@@ -61,7 +70,7 @@ export function passages(block: ReadingBlock, language = "en"): Passage[] {
   const whole = blockRange(block)
   if (!whole) return []
   const text = block.segments.map((s) => s.text).join("")
-  const out: Passage[] = [{ label: `Whole ${blockName(block)}`, text: blockText(block), range: whole }]
+  const out: Passage[] = [{ label: `Whole ${blockName(block)}`, text: blockText(block), range: whole, verbatim: verbatimOf(block.segments.filter(ranged)) }]
   const sentences = [...new Intl.Segmenter(language, { granularity: "sentence" }).segment(text)]
   if (sentences.length < 2) return out
   for (const { segment, index } of sentences) {
@@ -70,20 +79,63 @@ export function passages(block: ReadingBlock, language = "en"): Passage[] {
     const from = index + segment.indexOf(trimmed[0]!),
       to = index + segment.trimEnd().length
     let pos = 0
-    const parts: (Segment & SourceRange)[] = []
+    const parts: Part[] = []
     for (const s of block.segments) {
       const a = Math.max(from, pos) - pos,
         b = Math.min(to, pos + s.text.length) - pos
       pos += s.text.length
       if (a >= b || !ranged(s)) continue
       // Only verbatim text can be cut; anything else, such as a citation, is taken whole.
-      const verbatim = s.end - s.start === s.text.length
-      parts.push(verbatim ? { ...s, start: s.start + a, end: s.start + b } : s)
+      parts.push(isVerbatim(s) ? { ...s, text: s.text.slice(a, b), start: s.start + a, end: s.start + b } : s)
     }
     const range = cover(parts)
-    if (range) out.push({ label: trimmed.length > 60 ? trimmed.slice(0, 57) + "…" : trimmed, text: trimmed, range })
+    if (range) out.push({ label: trimmed.length > 60 ? trimmed.slice(0, 57) + "…" : trimmed, text: trimmed, range, verbatim: verbatimOf(parts) })
   }
   return out
+}
+
+/** How far an edit elsewhere may have moved a passage since the paper was last typeset. */
+const REACH = 2048
+/** Enough of a passage's end to know it by, when its middle was edited. */
+const PROBE = 24
+/** Spaces and quotes as typeset and as written count as the same. The length stays, so positions do too. */
+const plain = (s: string) => s.replace(/[\s~]/g, " ").replace(/[‘’‚‛]/g, "'").replace(/[“”„‟]/g, '"')
+
+/**
+ * Where a passage stands in `source` now. Its range is as old as the last typesetting, so an edit before it moves the
+ * words away from under the range. The nearest place where all verbatim parts still stand together wins; when the
+ * passage itself was edited, its two ends are looked for one by one. What cannot be found keeps its range.
+ */
+export function settle(source: string, { range, verbatim }: Pick<Passage, "range" | "verbatim">): SourceRange {
+  const parts = verbatim.map((p) => ({ start: p.start, text: plain(p.text) }))
+  const [first] = parts,
+    last = parts.at(-1)
+  if (!first || !last) return range
+  const base = Math.max(0, range.start - REACH)
+  const near = plain(source.slice(base, range.end + REACH))
+  const stands = (text: string, at: number) => at >= base && near.startsWith(text, at - base)
+  /** How far `text` moved from `start`: the least distance that `fits`. */
+  const moved = (text: string, start: number, fits: (by: number) => boolean = () => true) => {
+    let best: number | undefined
+    for (let i = near.indexOf(text); i >= 0; i = near.indexOf(text, i + 1)) {
+      const by = base + i - start
+      if ((best === undefined || Math.abs(by) < Math.abs(best)) && fits(by)) best = by
+    }
+    return best
+  }
+  const shift = (from: number, to: number): SourceRange => ({ ...range, start: range.start + from, end: range.end + to })
+
+  const longest = parts.reduce((a, b) => (b.text.length > a.text.length ? b : a))
+  const together = moved(longest.text, longest.start, (by) => parts.every((p) => stands(p.text, p.start + by)))
+  if (together !== undefined) return shift(together, together)
+
+  const head = first.text.slice(0, PROBE),
+    tail = last.text.slice(-PROBE)
+  const known = (probe: string) => probe.trim().length > 3
+  const from = known(head) ? moved(head, first.start) : undefined
+  const tailStart = last.start + last.text.length - tail.length
+  const to = known(tail) ? moved(tail, tailStart, (by) => from === undefined || range.end + by > range.start + from) : undefined
+  return shift(from ?? to ?? 0, to ?? from ?? 0)
 }
 
 export type Section =

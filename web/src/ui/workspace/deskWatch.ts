@@ -6,7 +6,17 @@ export type Paper = StudioSession["paper"]
 export type WatchEvent =
   | { readonly type: "paper"; readonly paper: Paper }
   | { readonly type: "pressed"; readonly down: boolean }
+  | { readonly type: "key"; readonly does: PaperKey }
   | { readonly type: "wheel"; readonly by: number; readonly y: number }
+
+export type PaperKey = "in" | "out" | "width" | "page"
+const paperKeys: Readonly<Record<string, PaperKey>> = { "+": "in", "=": "in", "-": "out", "0": "width", g: "page", G: "page" }
+/** Text fields and open menus take these keys themselves, and a note has keys of its own. */
+const busy = "input,textarea,select,[contenteditable=true],[data-note-id],[role=dialog],[role=alertdialog],[role=menu],[role=listbox]"
+type Press = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "isComposing" | "defaultPrevented">
+/** What a bare key does to the pages while the focus is on `at`, anywhere in the desk. */
+export const paperKeyOf = (k: Press, at: Pick<Element, "closest">): PaperKey | undefined =>
+  k.defaultPrevented || k.isComposing || k.ctrlKey || k.metaKey || k.altKey || at.closest(busy) ? undefined : paperKeys[k.key]
 
 const create = (studio: StudioSession) =>
   attachment<WatchEvent>("DeskWatch", (node, emit) => {
@@ -31,6 +41,15 @@ const create = (studio: StudioSession) =>
     document.addEventListener("pointerdown", (e) => !inside(e) && emit({ type: "pressed", down: true }), { signal, capture: true })
     for (const up of ["pointerup", "pointercancel"] as const)
       document.addEventListener(up, () => emit({ type: "pressed", down: false }), { signal, capture: true })
+    // The toolbar stands beside this node, and its buttons keep the focus after a click.
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        const does = e.target instanceof Element && node.parentElement?.contains(e.target) ? paperKeyOf(e, e.target) : undefined
+        if (does) emit({ type: "key", does })
+      },
+      { signal },
+    )
     node.addEventListener(
       "wheel",
       (e) => {

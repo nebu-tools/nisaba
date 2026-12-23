@@ -211,6 +211,7 @@ fn collect_plain_text(node: &typst::syntax::SyntaxNode, out: &mut String) {
         match node.kind() {
             SyntaxKind::Star
             | SyntaxKind::Underscore
+            | SyntaxKind::Dollar
             | SyntaxKind::LineComment
             | SyntaxKind::BlockComment
             | SyntaxKind::Label
@@ -420,6 +421,18 @@ mod tests {
         assert_eq!(headings[2].level, 3);
         assert_eq!(headings[2].title, "Deep");
         assert_eq!(headings[2].line, 9);
+    }
+
+    #[test]
+    fn outline_strips_math_dollar_delimiters() {
+        let mut c = compiler();
+        let src = "= Scale-up ($d = 100$)\n\n== Matrix-Free DPLR ($d = 100$ to $500$)\n";
+        c.write("main.typ", FileContents::Text(src.into()));
+
+        let headings = c.outline("main.typ");
+        assert_eq!(headings.len(), 2, "{headings:?}");
+        assert_eq!(headings[0].title, "Scale-up (d = 100)");
+        assert_eq!(headings[1].title, "Matrix-Free DPLR (d = 100 to 500)");
     }
 
     #[test]

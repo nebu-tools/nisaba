@@ -4,10 +4,10 @@ import { Component, Mount, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { Popover } from "effect/ui/kit"
 import type { Location } from "../../workspace/locations"
-import type { Prefs } from "../../workspace/prefs"
+import type { PrefsEdit } from "../../workspace/prefs"
 import type { StudioEvent, StudioSession } from "../../workspace/session"
 import { act } from "../shared/act"
-import { applyAppearance } from "../shared/appearance"
+import { restyle } from "../shared/appearance"
 import { button, popup } from "../shared/controls"
 import { plural } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
@@ -22,7 +22,7 @@ const Message = UiSchema.TaggedEnum({
   Format: {},
   Formatted: { changed: Schema.Boolean },
   Look: { open: Schema.Boolean },
-  Prefs: { prefs: opaque<Prefs>("Prefs") },
+  Prefs: { edit: opaque<PrefsEdit>("PrefsEdit") },
   Back: {},
   Failed: { message: Schema.String },
 })
@@ -66,18 +66,8 @@ export const EditorPane = Html.component({
     },
     Formatted: ($, { changed }) => $.evolve({ formatting: false }).run(announce(changed ? "Formatted." : "Nothing to format.")),
     Look: ($, { open }) => $.evolve({ look: open }),
-    Prefs: ($, { prefs }) =>
-      $.evolve({}).run(
-        act(
-          "Configure",
-          () => {
-            $.props.studio.configure(prefs)
-            applyAppearance(prefs)
-          },
-          () => Component.noop,
-          (message) => Message.Failed({ message }),
-        ),
-      ),
+    Prefs: ($, { edit }) =>
+      $.evolve({}).run(act("Configure", () => restyle($.props.studio, edit), () => Component.noop, (message) => Message.Failed({ message }))),
     Back: ($) => $.evolve({}).emit({ _tag: "Back" }),
     Failed: ($, { message }) => $.evolve({ formatting: false }).run(failure(message)),
   },
@@ -85,7 +75,7 @@ export const EditorPane = Html.component({
     const { studio, snap, back, bare } = h.props
     const file = snap.files.find((f) => f.id === snap.fileId)
     const path = file?.path ?? "No file open"
-    const change = (prefs: Prefs) => Message.Prefs({ prefs })
+    const change = (edit: PrefsEdit) => Message.Prefs({ edit })
     const look = Popover(h, {
       key: "look",
       props: { open: m.look, side: bare ? "top" : "bottom", align: "end", sideOffset: 4 },

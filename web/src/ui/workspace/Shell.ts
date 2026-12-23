@@ -7,10 +7,11 @@ import { Command, Component, Head, Router, Subscription, UiSchema } from "effect
 import { Html, HtmlSubscription } from "effect/ui/html"
 import type { Project } from "../../api/api.gen"
 import type { Location } from "../../workspace/locations"
-import { defaults } from "../../workspace/prefs"
+import { defaults, type PrefsEdit } from "../../workspace/prefs"
 import type { StudioSession } from "../../workspace/session"
 import { Go, Routes } from "../Router"
 import { act, followUp } from "../shared/act"
+import { looks, restyle, type Look } from "../shared/appearance"
 import { button, iconButton, waiting } from "../shared/controls"
 import { focusOn, focusWhenThere, painted, showPassage } from "../shared/dom"
 import { plural } from "../shared/format"
@@ -53,6 +54,8 @@ const Message = UiSchema.TaggedEnum({
   Width: { pane: Schema.Literals(["files", "source", "notes"]), value: Schema.Number, done: Schema.Boolean },
   Follow: { on: Schema.Boolean },
   Mode: {},
+  Look: { look: opaque<Look>("Look") },
+  Said: { words: Schema.String },
   EditorRun: { command: Schema.Literals(["find", "goto-line"]) },
   Region: { by: Schema.Literals([1, -1]) },
   Cursor: { cursor: Cursor },
@@ -196,6 +199,10 @@ export const Shell = Html.component({
       "previous-manuscript": Message.PreviousEntry(),
       jump: Message.Jump(),
       mode: Message.Mode(),
+      "theme-light": Message.Look({ look: "theme-light" }),
+      "theme-dark": Message.Look({ look: "theme-dark" }),
+      "theme-system": Message.Look({ look: "theme-system" }),
+      "dim-pages": Message.Look({ look: "dim-pages" }),
       find: Message.EditorRun({ command: "find" }),
       "goto-line": Message.EditorRun({ command: "goto-line" }),
     }),
@@ -255,20 +262,20 @@ export const Shell = Html.component({
       return $.evolve({ layout, back: null, editor: $.model.editor || pane === "source" })
     },
     ResetLayout: ($) => {
-      const { studio, snap } = $.model
+      const { studio } = $.model
       const { preset } = $.model.layout
       const layout = { ...change($.model.layout, initialLayout("editor").panes[preset]), single: "paper" as const }
       return $.evolve({ layout, back: null }).run(
-        act("ResetLayout", () => snap && studio?.configure({ ...snap.prefs, widths: { ...snap.prefs.widths, [preset]: defaults.widths[preset] } }), none, failed),
+        act("ResetLayout", () => studio?.configure((now) => ({ widths: { ...now.widths, [preset]: defaults.widths[preset] } })), none, failed),
         applyLayout(studio, layout),
         announce("Layout reset."),
       )
     },
     Width: ($, { pane, value }) => {
-      const { studio, snap, layout } = $.model
-      if (!studio || !snap) return $.model
-      const widths = { ...snap.prefs.widths, [layout.preset]: { ...snap.prefs.widths[layout.preset], [pane]: Math.round(value) } }
-      return $.evolve({ back: null }).run(act("Width", () => studio.configure({ ...snap.prefs, widths }), none, failed))
+      const { studio, layout: { preset } } = $.model
+      if (!studio) return $.model
+      const edit: PrefsEdit = ({ widths }) => ({ widths: { ...widths, [preset]: { ...widths[preset], [pane]: Math.round(value) } } })
+      return $.evolve({ back: null }).run(act("Width", () => studio.configure(edit), none, failed))
     },
     Follow: ($, { on }) => {
       const layout = change($.model.layout, { follow: on })
@@ -279,6 +286,13 @@ export const Shell = Html.component({
       if (!studio || !snap || !studio.editable) return $.model
       return $.evolve({}).run(act("Mode", () => studio.setSuggesting(!snap.suggesting), none, failed))
     },
+    Look: ($, { look }) => {
+      const { studio } = $.model
+      if (!studio) return $.model
+      const { edit, words } = looks[look]
+      return $.evolve({}).run(act("Look", () => words(restyle(studio, edit)), (words) => Message.Said({ words }), failed))
+    },
+    Said: ($, { words }) => $.evolve({}).run(announce(words)),
     EditorRun: ($, { command }) => {
       const { studio } = $.model
       if (!studio) return $.model
@@ -435,7 +449,7 @@ export const Shell = Html.component({
       const { studio, snap, layout, width } = $.model
       if (!studio || !snap) return $.model
       return $.evolve(sizeOf(width) === "phone" ? { layout: { ...layout, single: "paper" as const } } : { layout }).run(
-        act("ReadAsText", () => studio.configure({ ...studio.snapshot().prefs, previewMode: "text" }), none, failed),
+        act("ReadAsText", () => studio.configure(() => ({ previewMode: "text" })), none, failed),
         focusWhenThere(".text-view [id^='block-']"),
       )
     },
@@ -507,7 +521,7 @@ export const Shell = Html.component({
       }),
       Outline(h, {
         key: "outline",
-        props: { studio, snap, line: m.cursor?.line ?? 0 },
+        props: { studio, snap, sourceOpen: now.source, line: now.source ? (m.cursor?.line ?? 0) : 0 },
         onEmit: { Picked: ({ range, title }) => Message.Place({ range, title }) },
       }),
     ]
@@ -645,7 +659,7 @@ export const Shell = Html.component({
         : !bare && statusBar(h, { snap, pages: m.pages, cursor: now.source ? m.cursor : null, open: m.problemsOpen, onProblems: Message.Problems({ open: null }) }),
       Dialogs(h, {
         key: "dialogs",
-        props: { studio, snap, notes, project, me: visit.me, guest, names: m.names, label, recent: m.recent, cursor: m.cursor },
+        props: { studio, snap, notes, project, me: visit.me, guest, names: m.names, label, recent: m.recent, cursor: m.cursor, sourceOpen: now.source },
         onEmit: {
           OpenFile: ({ id }) => Message.OpenFile({ id, focus: true }),
           Place: ({ range }) => Message.ShowSource({ range, id: null }),
