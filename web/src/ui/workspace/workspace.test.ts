@@ -1,21 +1,31 @@
+import { Effect } from "effect"
+import { Component } from "effect/ui"
+import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
+import { Locator, Story } from "effect/ui/testing"
 import { describe, expect, it, vi } from "vitest"
 import type { Checkpoint, CheckpointDetail } from "../../api/api.gen"
 import type { ReadingBlock } from "../../compiler/protocol"
 import { exportName } from "../../workspace/export"
+import { defaults } from "../../workspace/prefs"
+import { SelectField } from "../shared/controls"
 import { narrow } from "./CommandPalette"
 import { commandOf, commands, keyLabel } from "./commands"
 import { stripOf } from "./ConnectionStrip"
 import { nextStep, zoomLabel } from "./DeskToolbar"
 import { paperKeyOf } from "./deskWatch"
 import { defaultChoices } from "./DiskReconcileModal"
-import { exportNotes, startView } from "./ExportModal"
+import { ExportModal, exportNotes, startView } from "./ExportModal"
+import { FileTree } from "./FileTree"
 import { changesBetween, versionDays } from "./HistoryDrawer"
 import { arrange, change, clamp, initialLayout, loadLayout, saveLayout, toggle } from "./layout"
 import { decisionName, neighbour, notesOf, rangeOf, type EditNote, type Snapshot } from "./notes"
 import { headingAt, outlined, type Heading } from "./Outline"
 import { lineOf, problemSummary } from "./Problems"
 import { passages, pieces, sections, settle, trimmed, type TextMark } from "./reading"
+import { ReviewDesk } from "./ReviewDesk"
 import { saveOf } from "./SaveState"
+import { Shell } from "./Shell"
+import { Divider } from "./SplitPane"
 import { peopleOf, projectMenu } from "./TopBar"
 import { after, clashes, foldersOf, freeName, keyOf, navigate, planUpload, rowsOf, typeahead } from "./tree"
 import { identityOf } from "./Workspace"
@@ -361,4 +371,179 @@ describe("people and disk", () => {
   it("reads the first character of a search as its kind", () => {
     expect([narrow(">exp"), narrow("@ intro"), narrow(" main ")]).toEqual([{ kind: "command", text: "exp" }, { kind: "heading", text: "intro" }, { kind: undefined, text: "main" }])
   })
+})
+
+describe("dividers, file tree menu, review desk, and export modal", () => {
+  const settlePending = (s: { readonly pending: ReadonlyArray<{ readonly command: unknown }>; resolve(target: any, msg: any): unknown }) => {
+    while (s.pending.length > 0) s.resolve(s.pending[0]!.command, Component.noop)
+  }
+
+  it("supports horizontal divider dragging and keyboard arrows, and skips release emit on stationary clicks", () =>
+    Effect.gen(function* () {
+      const s = yield* HtmlScene.make(Divider, {
+        orientation: "horizontal",
+        name: "Resize files and outline",
+        pane: "Outline",
+        controls: "outline-pane",
+        value: 240,
+        min: 100,
+        max: 500,
+        normal: 240,
+        total: 800,
+        after: true,
+      })
+      const sep = HtmlLocator.role("separator")
+      s.expect(sep).toHaveAttribute("aria-orientation", "horizontal")
+
+      // Dragging up (smaller y) grows the pane below (`after: true`), releasing commits once.
+      s.fire(sep, "pointerdown", { button: 0, x: 0, y: 400 })
+      s.fire(sep, "pointermove", { x: 0, y: 340 })
+      s.emitted({ _tag: "Resized", value: 300, done: false })
+      s.fire(sep, "pointerup", {})
+      s.emitted({ _tag: "Resized", value: 300, done: true })
+
+      // Stationary click (pointerdown + pointerup without pointermove) emits nothing.
+      s.fire(sep, "pointerdown", { button: 0, x: 0, y: 400 })
+      s.fire(sep, "pointerup", {})
+
+      // ArrowUp increases size when `after: true`.
+      s.keydown(sep, "ArrowUp")
+      s.emitted({ _tag: "Resized", value: 256, done: true })
+    }).pipe(Effect.scoped, Effect.runPromise))
+
+  it("opens row menu when clicking [data-more] without activating or collapsing the row", () =>
+    Effect.gen(function* () {
+      const snap = {
+        files: [
+          { id: "f1", path: "chapters/intro.typ", text: true, rev: 1 },
+          { id: "f2", path: "main.typ", text: true, rev: 1 },
+        ],
+        fileId: "f2",
+        entry: "main.typ",
+        threads: [],
+      } as unknown as Snapshot
+      const studio = { editable: true } as never
+      const s = yield* HtmlScene.make(FileTree, { studio, snap, entrypoint: "main.typ", owner: true, disk: false })
+      // Click the `...` button on the `chapters` folder row; end-check verifies no Activate/OpenFile emitted.
+      s.click(Locator.attr("data-more", "chapters/"))
+      s.expect(Locator.attr("data-row", "chapters/")).toHaveAttribute("aria-expanded", "true")
+      s.expect(Locator.attr("aria-label", "chapters")).toExist()
+    }).pipe(Effect.scoped, Effect.runPromise))
+
+  it("enables shown.edits (not shown.comments) when posting a suggested edit", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("CSS", { escape: (x: string) => x })
+      try {
+        const snap = {
+          view: "written",
+          prefs: structuredClone(defaults),
+          files: [{ id: "f1", path: "main.typ", text: true, rev: 1 }],
+          entry: "main.typ",
+          threads: [],
+          suggestions: [],
+          edits: [],
+          problems: [],
+          places: new Map(),
+          canUndoDecision: false,
+        } as unknown as Snapshot
+        const notes = { placed: [], unplaced: [], resolved: [], removed: [], comments: 0, edits: 0 } as never
+        const studio = { editable: true, commentable: true, DeskMount: () => Effect.void } as never
+        const s = yield* Story.make(ReviewDesk, {
+          studio,
+          snap,
+          notes,
+          names: {},
+          me: "u1",
+          label: "main.typ",
+          side: "lane",
+          notesWidth: 320,
+          total: 1000,
+          sourceOpen: true,
+          follow: false,
+          bare: false,
+          problemsOpen: false,
+          selected: null,
+        })
+        s.send({ _tag: "Shown", shown: { comments: false, edits: false, resolved: false } })
+        s.send({ _tag: "Posted", id: null })
+        expect(s.model.shown).toEqual({ comments: false, edits: true, resolved: false })
+        settlePending(s)
+        s.send({ _tag: "Posted", id: "t1" })
+        expect(s.model.shown).toEqual({ comments: true, edits: true, resolved: false })
+        settlePending(s)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }).pipe(Effect.scoped, Effect.runPromise))
+
+  it("gates export on errors only when exporting the same view that has errors", () =>
+    Effect.gen(function* () {
+      const snap = {
+        view: "written",
+        entry: "main.typ",
+        prefs: structuredClone(defaults),
+        problems: [{ severity: "error", message: "boom" }],
+        status: { changes: "saved", link: { kind: "live" }, access: "write", demoted: false },
+      } as unknown as Snapshot
+      const notes = { placed: [], unplaced: [], resolved: [], removed: [], comments: 0, edits: 0 } as never
+      const s = yield* HtmlScene.make(ExportModal, { snap, notes, project: "Paper", label: "main.typ", busy: false, error: null })
+      const exportBtn = HtmlLocator.role("button", { name: "Export PDF" })
+      s.expect(exportBtn).toBeDisabled(true)
+
+      // Switching export view to "applied" unblocks export since problems belong to "written".
+      s.childEmit(SelectField, "text-shown", { _tag: "Picked", value: "applied" })
+      s.expect(exportBtn).toBeDisabled(false)
+    }).pipe(Effect.scoped, Effect.runPromise))
+
+  it("defers studio.configure during live divider drags and commits only on release", () =>
+    Effect.gen(function* () {
+      const configure = vi.fn()
+      const studio = { follow: false, configure } as never
+      const snap = {
+        role: "owner",
+        status: { link: { kind: "live" }, access: "write", demoted: false, changes: "saved", pendingSince: undefined },
+        files: [{ id: "f1", path: "main.typ", text: true, rev: 1 }],
+        entrypoints: ["main.typ"],
+        entry: "main.typ",
+        view: "written",
+        fileId: "f1",
+        activeId: undefined,
+        threads: [],
+        suggestions: [],
+        edits: [],
+        canUndoDecision: false,
+        people: [],
+        problems: [],
+        places: new Map(),
+        prefs: structuredClone(defaults),
+        suggesting: false,
+        canFormat: false,
+      } as unknown as Snapshot
+      const s = yield* Story.make(Shell, {
+        visit: { project: { id: "p1", name: "Paper", role: "owner", entrypoint: "main.typ" } as never, names: {}, me: { id: "u1", name: "Me" }, entry: undefined, file: undefined },
+        guest: true,
+        route: { _tag: "Workspace", params: { id: "p1" }, search: {} } as never,
+      })
+      s.send({ _tag: "Told", told: { type: "opened", studio, snap } })
+      // Live drag (`done: false`) updates local model without touching studio.configure.
+      s.send({ _tag: "Width", pane: "source", value: 540, done: false })
+      expect(s.model.liveSizes.source).toBe(540)
+      expect(s.pending).toEqual([])
+      expect(configure).not.toHaveBeenCalled()
+
+      // Release (`done: true`) clears live override and queues studio.configure.
+      s.send({ _tag: "Width", pane: "source", value: 540, done: true })
+      expect(s.model.liveSizes.source).toBeNull()
+      expect(s.pending.length).toBe(1)
+      settlePending(s)
+
+      // Same for horizontal outline divider height.
+      s.send({ _tag: "OutlineHeight", value: 300, done: false })
+      expect(s.model.liveSizes.outline).toBe(300)
+      expect(s.pending).toEqual([])
+      s.send({ _tag: "OutlineHeight", value: 300, done: true })
+      expect(s.model.liveSizes.outline).toBeNull()
+      expect(s.pending.length).toBe(1)
+      settlePending(s)
+    }).pipe(Effect.scoped, Effect.runPromise))
 })

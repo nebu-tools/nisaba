@@ -10,7 +10,8 @@ export interface Prefs {
   textViewFontSize: number
   srMarkBoundaries: boolean
   previewMode: "pages" | "text"
-  widths: Record<"write" | "review" | "focus", { files: number; source: number; notes: number }>
+  widths: Record<"write" | "review" | "focus", { files: number; source: number | null; notes: number }>
+  outlineHeight: number
   lastExportFormat: ExportFormat
 }
 /** A change as a step from what holds now, so quick changes in a row add up instead of replacing each other. */
@@ -28,10 +29,11 @@ export const defaults: Prefs = {
   srMarkBoundaries: false,
   previewMode: "pages",
   widths: {
-    write: { files: 240, source: 540, notes: 320 },
-    review: { files: 240, source: 480, notes: 320 },
-    focus: { files: 240, source: 640, notes: 320 },
+    write: { files: 240, source: null, notes: 320 },
+    review: { files: 240, source: null, notes: 320 },
+    focus: { files: 240, source: null, notes: 320 },
   },
+  outlineHeight: 240,
   lastExportFormat: "pdf",
 }
 const key = "nisaba.prefs.v1"
@@ -53,10 +55,17 @@ export function loadPrefs(storage?: Pick<Storage, "getItem">): Prefs {
     if (["light", "dark", "system"].includes(raw.theme)) prefs.theme = raw.theme
     if (raw.previewMode === "text") prefs.previewMode = "text"
     if (["pdf", "pdf-a", "annotated", "reviewed", "archive"].includes(raw.lastExportFormat)) prefs.lastExportFormat = raw.lastExportFormat
+    if (typeof raw.outlineHeight === "number" && Number.isFinite(raw.outlineHeight) && raw.outlineHeight >= 60 && raw.outlineHeight <= 2000)
+      prefs.outlineHeight = raw.outlineHeight
     for (const mode of ["write", "review", "focus"] as const)
       for (const pane of ["files", "source", "notes"] as const) {
         const n = raw.widths?.[mode]?.[pane]
-        if (Number.isFinite(n) && n >= 0 && n <= 10000) prefs.widths[mode][pane] = n
+        if (pane === "source") {
+          if (n === null || n === 0) prefs.widths[mode].source = null
+          else if (typeof n === "number" && Number.isFinite(n) && n > 0 && n <= 10000) prefs.widths[mode].source = n
+        } else if (typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 10000) {
+          prefs.widths[mode][pane] = n
+        }
       }
   } catch {
     /* Blocked storage or a damaged record leaves usable defaults. */

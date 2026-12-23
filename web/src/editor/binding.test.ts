@@ -1,5 +1,5 @@
 import { EditorState } from "@codemirror/state"
-import { LoroDoc, LoroText } from "loro-crdt/nodejs"
+import { LoroDoc, LoroText, UndoManager } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
 import {
   applyChangesToLoro,
@@ -9,6 +9,8 @@ import {
   minimalDiff,
   stripCrlf,
 } from "./binding"
+import { linked, links } from "./decorations"
+import { remoteCursors, showCursors } from "./presence"
 import { DELETED, INSERTED, configureTextStyles, encodeMark, listSuggestions, textInView } from "../sync/review"
 
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
@@ -273,5 +275,79 @@ describe("suggesting mode edits", () => {
     const xyzDelta = text.toDelta().find((d) => d.insert === "XYZ")
     expect(xyzDelta?.attributes?.[INSERTED]).toBeTruthy()
     expect(xyzDelta?.attributes?.[DELETED]).toBeFalsy()
+  })
+
+  it("advances cursor past kept del text on forward delete so repeated Delete does not get stuck", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "Hello")
+    doc.commit()
+
+    // Forward delete 'H' (0..1): marks 'H' del and advances cursor to 1
+    let state = EditorState.create({ doc: text.toString() })
+    let tr = state.update({ changes: { from: 0, to: 1 } })
+    const cur1 = applySuggestedChangesToLoro(text, tr.changes, "u1", 10, text.toString(), true)
+    doc.commit()
+    expect(cur1).toBe(1)
+
+    // Repeated forward delete at 1 ('e', 1..2): marks 'e' del and advances cursor to 2
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 1, to: 2 } })
+    const cur2 = applySuggestedChangesToLoro(text, tr.changes, "u1", 20, text.toString(), true)
+    doc.commit()
+    expect(cur2).toBe(2)
+    expect(textInView(text, "applied")).toBe("llo")
+
+    // Backward delete at 2..3 ('l') places cursor before kept del text (at 2)
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 2, to: 3 } })
+    const curBack = applySuggestedChangesToLoro(text, tr.changes, "u1", 30, text.toString(), false)
+    doc.commit()
+    expect(curBack).toBe(2)
+  })
+})
+
+describe("decoration range clamping and per-file undo isolation", () => {
+  it("clamps out-of-bounds linked ranges and remote cursor offsets without throwing", () => {
+    let state = EditorState.create({ doc: "abc", extensions: [links, remoteCursors] })
+    const fakeView = {
+      dispatch(spec: Parameters<EditorState["update"]>[0]) {
+        state = state.update(spec).state
+      },
+    } as unknown as Parameters<typeof showCursors>[0]
+    expect(() => {
+      state = state.update({ effects: linked.of({ from: -5, to: 999 }) }).state
+      state = state.update({ effects: linked.of({ from: 50, to: 100 }) }).state
+      showCursors(fakeView, [{ name: "Ada", color: 1, anchor: -10, head: 999 }])
+    }).not.toThrow()
+    expect(state.field(links).size).toBeGreaterThan(0)
+  })
+
+  it("pausing an UndoManager isolates per-file undo history across file switches", () => {
+    const doc = new LoroDoc()
+    const a = doc.getText("a")
+    const b = doc.getText("b")
+    doc.commit()
+
+    const undoA = new UndoManager(doc, { mergeInterval: 0, maxUndoSteps: 50 })
+    a.insert(0, "alpha")
+    doc.commit({ origin: "cm:1" })
+    // Switch away from A: pause undoA and edit B
+    undoA.pause()
+    const undoB = new UndoManager(doc, { mergeInterval: 0, maxUndoSteps: 50 })
+    b.insert(0, "beta")
+    doc.commit({ origin: "cm:2" })
+    // Switch back to A: pause undoB and resume undoA
+    undoB.pause()
+    undoA.resume()
+
+    expect(undoA.canUndo()).toBe(true)
+    expect(undoA.undo()).toBe(true)
+    expect(a.toString()).toBe("")
+    // File B is untouched by undoing in file A!
+    expect(b.toString()).toBe("beta")
+    undoA.free()
+    undoB.free()
   })
 })

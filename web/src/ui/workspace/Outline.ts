@@ -33,19 +33,26 @@ export const outlineOf = <M>(studio: StudioSession, path: string, rev: number, t
   )
 export const Outline = Html.component({
   name: "Outline",
-  props: Schema.Struct({ studio: opaque<StudioSession>("Studio"), snap: opaque<Snapshot>("Snapshot"), sourceOpen: Schema.Boolean, line: Schema.Number }),
-  model: Schema.Struct({ headings: Headings, open: Schema.Boolean }),
+  props: Schema.Struct({
+    studio: opaque<StudioSession>("Studio"),
+    snap: opaque<Snapshot>("Snapshot"),
+    sourceOpen: Schema.Boolean,
+    line: Schema.Number,
+    open: Schema.Boolean,
+    height: Schema.Number,
+  }),
+  model: Schema.Struct({ headings: Headings }),
   message: Message,
-  events: UiSchema.TaggedEnum({ Picked: { range: opaque<Location>("Location"), title: Schema.String } }),
+  events: UiSchema.TaggedEnum({ Picked: { range: opaque<Location>("Location"), title: Schema.String }, Toggled: {} }),
 }).make({
-  init: () => ({ headings: [], open: true }),
+  init: () => ({ headings: [] }),
   subscriptions: ({ props }) => {
     const file = outlined(props.snap, props.sourceOpen)
     return file ? [outlineOf(props.studio, file.path, file.rev, (headings) => Message.Read({ headings }))] : []
   },
   update: {
     Read: ($, { headings }) => $.evolve({ headings }),
-    Toggled: ($) => $.evolve({ open: !$.model.open }),
+    Toggled: ($) => $.evolve({}).emit({ _tag: "Toggled" }),
     Picked: ($, { heading }) => {
       const file = outlined($.props.snap, $.props.sourceOpen)
       if (!file) return $.model
@@ -57,32 +64,38 @@ export const Outline = Html.component({
     },
   },
   view: (h, m) => {
+    const { open, height } = h.props
     const list = outlined(h.props.snap, h.props.sourceOpen) ? m.headings : []
     const here = headingAt(list, h.props.line)
     const top = Math.min(...list.map((x) => x.level))
-    return h.section.class("flex max-h-[45%] shrink-0 flex-col border-t border-line").attr("aria-label", "Outline").children(
-      h.h2.class("shrink-0").children(
-        h.button
-          .class("flex h-9 w-full items-center gap-1.5 px-2 font-bold hover:bg-sunken focus-visible:-outline-offset-2 pointer-coarse:h-11")
-          .attrs({ type: "button", "aria-expanded": m.open ? "true" : "false" })
-          .on("click", Message.Toggled())
-          .children(icon(h, m.open ? "down" : "next"), "Outline"),
-      ),
-      m.open &&
-        (list.length
-          ? h.ul.class("overflow-y-auto pb-2").children(
-              list.map((x, i) =>
-                h.li.key(`${i}`).children(
-                  h.button
-                    .class("block w-full truncate py-1 pr-2 text-left hover:bg-sunken focus-visible:-outline-offset-2 pointer-coarse:py-3", x === here && "font-bold")
-                    .style({ paddingInlineStart: `${12 + (x.level - top) * 14}px` })
-                    .attrs({ type: "button", "aria-current": x === here ? "location" : undefined, title: x.title })
-                    .on("click", Message.Picked({ heading: x }))
-                    .children(x.title || "Untitled"),
+    return h.section
+      .id("outline-pane")
+      .class("flex shrink-0 flex-col", !open && "border-t border-line")
+      .style(open ? { height: `${height}px` } : {})
+      .attr("aria-label", "Outline")
+      .children(
+        h.h2.class("shrink-0").children(
+          h.button
+            .class("flex h-9 w-full items-center gap-1.5 px-2 font-bold hover:bg-sunken focus-visible:-outline-offset-2 pointer-coarse:h-11")
+            .attrs({ type: "button", "aria-expanded": open ? "true" : "false" })
+            .on("click", Message.Toggled())
+            .children(icon(h, open ? "down" : "next"), "Outline"),
+        ),
+        open &&
+          (list.length
+            ? h.ul.class("min-h-0 flex-1 overflow-y-auto pb-2").children(
+                list.map((x, i) =>
+                  h.li.key(`${i}`).children(
+                    h.button
+                      .class("block w-full truncate py-1 pr-2 text-left hover:bg-sunken focus-visible:-outline-offset-2 pointer-coarse:py-3", x === here && "font-bold")
+                      .style({ paddingInlineStart: `${12 + (x.level - top) * 14}px` })
+                      .attrs({ type: "button", "aria-current": x === here ? "location" : undefined, title: x.title })
+                      .on("click", Message.Picked({ heading: x }))
+                      .children(x.title || "Untitled"),
+                  ),
                 ),
-              ),
-            )
-          : h.p.class("px-3 pb-3 text-note text-ink-2").children("The headings of the paper show up here. A line that starts with = makes one.")),
-    )
+              )
+            : h.p.class("min-h-0 flex-1 overflow-y-auto px-3 pb-3 text-note text-ink-2").children("The headings of the paper show up here. A line that starts with = makes one.")),
+      )
   },
 })

@@ -44,7 +44,7 @@ const Place = opaque<Location>("Location")
 const Message = UiSchema.TaggedEnum({
   Told: { told: opaque<Told>("Told") },
   Issue: { id: opaque<CommandId>("CommandId") },
-  Resized: { width: Schema.Number },
+  Resized: { width: Schema.Number, height: Schema.Number },
   Preset: { preset: opaque<Preset>("Preset") },
   Toggle: { pane: opaque<"files" | "source" | "notes">("Pane"), open: Schema.NullOr(Schema.Boolean) },
   /** A note was picked on the paper: the notes come up, the focus stays. */
@@ -52,6 +52,8 @@ const Message = UiSchema.TaggedEnum({
   Single: { pane: opaque<Pane>("Pane") },
   ResetLayout: {},
   Width: { pane: Schema.Literals(["files", "source", "notes"]), value: Schema.Number, done: Schema.Boolean },
+  OutlineHeight: { value: Schema.Number, done: Schema.Boolean },
+  ToggleOutline: {},
   Follow: { on: Schema.Boolean },
   Mode: {},
   Look: { look: opaque<Look>("Look") },
@@ -95,12 +97,16 @@ const MakeDefault = Command.make("MakeDefault", { args: { project: Schema.String
 const LoadNames = Command.make("LoadNames", { args: { project: Schema.String }, mode: "switch" }, ({ project }) =>
   request("members_list", { params: { project } }, { ok: (list) => Message.LoadedNames({ names: Object.fromEntries(list.map((m) => [m.user_id, m.name])) }), fail: () => Component.noop }),
 )
-const windowWidth = Subscription.make("window-width", null, () =>
+const windowSize = Subscription.make("window-size", null, () =>
   Stream.callback<typeof Message.Type>((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
         const stop = new AbortController()
-        const tell = () => Queue.offerUnsafe(queue, Message.Resized({ width: document.documentElement.clientWidth }))
+        const tell = () =>
+          Queue.offerUnsafe(
+            queue,
+            Message.Resized({ width: document.documentElement.clientWidth, height: document.documentElement.clientHeight }),
+          )
         window.addEventListener("resize", tell, { signal: stop.signal })
         tell()
         return stop
@@ -125,6 +131,14 @@ export const strangers = (snap: Snapshot, names: Names) => [
 export const labelOf = (snap: Pick<Snapshot, "files" | "entry">) =>
   manuscriptLabels(rankManuscripts([...snap.files.map((f) => f.path), ...(snap.files.some((f) => f.path === snap.entry) ? [] : [snap.entry])]).map((r) => r.path)).get(snap.entry) ?? snap.entry
 
+const LiveSizes = Schema.Struct({
+  files: Schema.NullOr(Schema.Number),
+  source: Schema.NullOr(Schema.Number),
+  notes: Schema.NullOr(Schema.Number),
+  outline: Schema.NullOr(Schema.Number),
+})
+const emptyLiveSizes = { files: null, source: null, notes: null, outline: null }
+
 const Model = Schema.Struct({
   studio: Schema.NullOr(opaque<StudioSession>("Studio")),
   snap: Schema.NullOr(opaque<Snapshot>("Snapshot")),
@@ -134,6 +148,10 @@ const Model = Schema.Struct({
   asked: Schema.Array(Schema.String),
   layout: LayoutSchema,
   width: Schema.Number,
+  height: Schema.Number,
+  outlineOpen: Schema.Boolean,
+  /** Live divider drag overrides; committed to prefs only on release. */
+  liveSizes: LiveSizes,
   /** The editor is made on first use and then kept. */
   editor: Schema.Boolean,
   cursor: Schema.NullOr(Cursor),
@@ -158,6 +176,7 @@ export const Shell = Html.component({
   init: ($) => {
     const { project, names, me } = $.props.visit
     const width = typeof document === "undefined" ? 1440 : document.documentElement.clientWidth
+    const height = typeof document === "undefined" ? 900 : document.documentElement.clientHeight
     const layout = $.props.guest ? initialLayout(project.role) : loadLayout(project.role)
     return {
       studio: null,
@@ -167,6 +186,9 @@ export const Shell = Html.component({
       asked: [],
       layout,
       width,
+      height,
+      outlineOpen: true,
+      liveSizes: emptyLiveSizes,
       editor: arrange(layout, width).source,
       cursor: null,
       back: null,
@@ -182,7 +204,7 @@ export const Shell = Html.component({
   head: ({ model }) => [Head.title([model.project.name, model.snap && labelOf(model.snap), "Nisaba"].filter(Boolean).join(", "))],
   subscriptions: ({ props, model }) => [
     studioOf(props.visit, (told) => Message.Told({ told })),
-    windowWidth,
+    windowSize,
     keys,
     onCommand({
       write: Message.Preset({ preset: "write" }),
@@ -237,15 +259,15 @@ export const Shell = Html.component({
       }
     },
     Issue: ($, { id }) => $.evolve({}).run(issue(id)),
-    Resized: ($, { width }) => ($.model.width === width ? $.model : $.evolve({ width })),
+    Resized: ($, { width, height }) => ($.model.width === width && $.model.height === height ? $.model : $.evolve({ width, height })),
     Preset: ($, { preset }) => {
       const layout = { ...$.model.layout, preset }
-      return $.evolve({ layout, back: null, editor: $.model.editor || arrange(layout, $.model.width).source }).run(applyLayout($.model.studio, layout))
+      return $.evolve({ layout, back: null, liveSizes: emptyLiveSizes, editor: $.model.editor || arrange(layout, $.model.width).source }).run(applyLayout($.model.studio, layout))
     },
     Toggle: ($, { pane, open }) => {
       const layout = toggle($.model.layout, pane, $.model.width, open ?? undefined)
       const now = arrange(layout, $.model.width)
-      const next = $.evolve({ layout, back: null, editor: $.model.editor || now.source }).run(applyLayout($.model.studio, layout))
+      const next = $.evolve({ layout, back: null, liveSizes: { ...$.model.liveSizes, [pane]: null }, editor: $.model.editor || now.source }).run(applyLayout($.model.studio, layout))
       const shown = pane === "files" ? now.files !== "none" : pane === "source" ? now.source : now.notes !== "none"
       // Focus never stays in a pane that is gone, and goes into one that covers the paper.
       if (pane === "source") return next.run(shown ? focusOn("#source-pane .cm-content") : focusOn("#source-toggle|[data-desk]"))
@@ -255,7 +277,7 @@ export const Shell = Html.component({
     ShowNotes: ($, { open }) => {
       if ((arrange($.model.layout, $.model.width).notes !== "none") === open) return $.model
       const layout = toggle($.model.layout, "notes", $.model.width, open)
-      return $.evolve({ layout }).run(applyLayout($.model.studio, layout))
+      return $.evolve({ layout, liveSizes: { ...$.model.liveSizes, notes: null } }).run(applyLayout($.model.studio, layout))
     },
     Single: ($, { pane }) => {
       const layout = { ...$.model.layout, single: pane }
@@ -265,18 +287,35 @@ export const Shell = Html.component({
       const { studio } = $.model
       const { preset } = $.model.layout
       const layout = { ...change($.model.layout, initialLayout("editor").panes[preset]), single: "paper" as const }
-      return $.evolve({ layout, back: null }).run(
-        act("ResetLayout", () => studio?.configure((now) => ({ widths: { ...now.widths, [preset]: defaults.widths[preset] } })), none, failed),
+      return $.evolve({ layout, back: null, liveSizes: emptyLiveSizes }).run(
+        act(
+          "ResetLayout",
+          () => studio?.configure((now) => ({ widths: { ...now.widths, [preset]: defaults.widths[preset] }, outlineHeight: defaults.outlineHeight })),
+          none,
+          failed,
+        ),
         applyLayout(studio, layout),
         announce("Layout reset."),
       )
     },
-    Width: ($, { pane, value }) => {
+    Width: ($, { pane, value, done }) => {
+      const rounded = Math.round(value)
+      if (!done) return $.evolve({ liveSizes: { ...$.model.liveSizes, [pane]: rounded } })
       const { studio, layout: { preset } } = $.model
-      if (!studio) return $.model
-      const edit: PrefsEdit = ({ widths }) => ({ widths: { ...widths, [preset]: { ...widths[preset], [pane]: Math.round(value) } } })
-      return $.evolve({ back: null }).run(act("Width", () => studio.configure(edit), none, failed))
+      const liveSizes = { ...$.model.liveSizes, [pane]: null }
+      if (!studio) return $.evolve({ liveSizes })
+      const edit: PrefsEdit = ({ widths }) => ({ widths: { ...widths, [preset]: { ...widths[preset], [pane]: rounded } } })
+      return $.evolve({ back: null, liveSizes }).run(act("Width", () => studio.configure(edit), none, failed))
     },
+    OutlineHeight: ($, { value, done }) => {
+      const rounded = Math.round(value)
+      if (!done) return $.evolve({ liveSizes: { ...$.model.liveSizes, outline: rounded } })
+      const { studio } = $.model
+      const liveSizes = { ...$.model.liveSizes, outline: null }
+      if (!studio) return $.evolve({ liveSizes })
+      return $.evolve({ liveSizes }).run(act("OutlineHeight", () => studio.configure(() => ({ outlineHeight: rounded })), none, failed))
+    },
+    ToggleOutline: ($) => $.evolve({ outlineOpen: !$.model.outlineOpen, liveSizes: { ...$.model.liveSizes, outline: null } }),
     Follow: ($, { on }) => {
       const layout = change($.model.layout, { follow: on })
       return $.evolve({ layout }).run(applyLayout($.model.studio, layout))
@@ -502,16 +541,21 @@ export const Shell = Html.component({
     const notes = notesOf(snap)
     const file = snap.files.find((f) => f.id === snap.fileId)
     const widths = snap.prefs.widths[preset]
+    const live = m.liveSizes
     const strip = stripOf(snap.status, m.late, unsent)
     const railed = !bare && !phone && now.files !== "docked"
-    const filesWidth = clamp(widths.files, limits.files.min, limits.files.max)
-    const notesWidth = size === "tablet" ? limits.notes.min : clamp(widths.notes, limits.notes.min, limits.notes.max)
+    const filesWidth = clamp(live.files ?? widths.files, limits.files.min, limits.files.max)
+    const notesWidth = size === "tablet" ? limits.notes.min : clamp(live.notes ?? widths.notes, limits.notes.min, limits.notes.max)
     const main = width - (railed ? 40 : 0) - (now.files === "docked" && !phone ? filesWidth + 1 : 0)
     const paperMin = limits.paper.min + (now.notes === "lane" ? notesWidth : 0)
     // Untouched, source and paper share the room equally.
     const half = (main - (now.notes === "lane" ? notesWidth : 0)) / 2
     const sourceMax = Math.max(limits.source.min, main - paperMin)
-    const sourceWidth = clamp(widths.source === defaults.widths[preset].source ? half : widths.source, Math.min(limits.source.min, half), sourceMax)
+    const rawSource = live.source ?? widths.source
+    const sourceWidth = clamp(rawSource === null ? half : rawSource, Math.min(limits.source.min, half), sourceMax)
+    const paneHeight = Math.max(240, m.height - 80)
+    const outlineMax = Math.max(limits.outline.min, Math.round(paneHeight * 0.7))
+    const outlineHeight = clamp(live.outline ?? snap.prefs.outlineHeight, limits.outline.min, outlineMax)
     const resized = (pane: "files" | "source" | "notes") => ({ value, done }: { value: number; done: boolean }) => Message.Width({ pane, value, done })
     const files = () => [
       FileTree(h, {
@@ -519,10 +563,27 @@ export const Shell = Html.component({
         props: { studio, snap, entrypoint: project.entrypoint, owner: snap.role === "owner", disk: project.disk_status?.linked ?? false },
         onEmit: { Closed: () => Message.Toggle({ pane: "files", open: false }), OpenFile: ({ id, focus }) => Message.OpenFile({ id, focus }), Entry: ({ path, asDefault }) => Message.Entry({ path, asDefault }) },
       }),
+      m.outlineOpen &&
+        Divider(h, {
+          key: "outline-divider",
+          props: {
+            orientation: "horizontal",
+            name: "Resize files and outline",
+            pane: "Outline",
+            controls: "outline-pane",
+            value: outlineHeight,
+            min: limits.outline.min,
+            max: outlineMax,
+            normal: Math.min(limits.outline.normal, outlineMax),
+            total: paneHeight,
+            after: true,
+          },
+          onEmit: { Resized: ({ value, done }) => Message.OutlineHeight({ value, done }), Collapsed: () => Message.ToggleOutline() },
+        }),
       Outline(h, {
         key: "outline",
-        props: { studio, snap, sourceOpen: now.source, line: now.source ? (m.cursor?.line ?? 0) : 0 },
-        onEmit: { Picked: ({ range, title }) => Message.Place({ range, title }) },
+        props: { studio, snap, sourceOpen: now.source, line: now.source ? (m.cursor?.line ?? 0) : 0, open: m.outlineOpen, height: outlineHeight },
+        onEmit: { Picked: ({ range, title }) => Message.Place({ range, title }), Toggled: () => Message.ToggleOutline() },
       }),
     ]
     const side = (id: "files" | "history", name: string, i: Icon, onPress: typeof Message.Type) => iconButton(h, { icon: i, label: name, id: id + "-button", onPress })

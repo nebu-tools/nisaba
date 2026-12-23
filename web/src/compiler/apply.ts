@@ -35,6 +35,21 @@ export function untilMidnight(now = new Date()): number {
   return next.getTime() - now.getTime()
 }
 
+/** Queues a worker message, coalescing duplicate queued `render` requests for the same page index. */
+export function enqueueWorkerMessage(queue: ToWorker[], msg: ToWorker): void {
+  if (msg.type === "render") {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      const queued = queue[i]!
+      if (queued.type === "compile" || queued.type === "set-entry") break
+      if (queued.type === "render" && queued.index === msg.index) {
+        queue[i] = msg
+        return
+      }
+    }
+  }
+  queue.push(msg)
+}
+
 /** Fetches a URL and fails unless the server answers 200. */
 export async function fetchOk(url: string, signal?: AbortSignal): Promise<Response> {
   const response = await fetch(url, signal ? { signal } : {})

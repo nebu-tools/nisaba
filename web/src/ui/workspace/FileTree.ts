@@ -377,7 +377,7 @@ export const FileTree = Html.component({
           h.button
             .class("absolute top-0.5 right-1 grid size-6 shrink-0 place-items-center rounded-control bg-raised text-ink-2 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 hover:text-ink pointer-coarse:static pointer-coarse:size-11 pointer-coarse:bg-transparent pointer-coarse:opacity-100")
             .attrs({ type: "button", tabindex: "-1", "aria-hidden": "true", "data-more": key })
-            .on("click", Message.Menu({ row: r }))
+            .on("click", Message.Menu({ row: r }), { preventDefault: true })
             .children(icon(h, "more")),
       )
     }

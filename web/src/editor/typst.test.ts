@@ -49,6 +49,22 @@ describe("Typst colours", () => {
     }
   })
 
+  it("matches http/https URLs before // comments", () => {
+    const pieces = styled("Visit https://example.com/a/b and (http://foo.org/x) // real comment\n")
+    expect(pieces).toContain("https://example.com/a/b")
+    expect(pieces).toContain("http://foo.org/x")
+    expect(pieces).toContain("// real comment")
+    expect(pieces.some((p) => p.startsWith("//example.com"))).toBe(false)
+    expect(pieces.some((p) => p.includes("and (http"))).toBe(false)
+  })
+
+  it("requires word boundaries around _ emphasis so snake_case does not italicize", () => {
+    const snake = styled("Use snake_case and foo_bar_baz here.\n")
+    expect(snake).toEqual([])
+    const emph = styled("This is _emphasized_ and (_snake_case_).\n")
+    expect(emph.join("")).toBe("_emphasized__snake_case_")
+  })
+
   it("applies to .typ files only", () => {
     expect(isTypst("chapters/Tides.TYP")).toBe(true)
     expect(isTypst("refs.bib")).toBe(false)

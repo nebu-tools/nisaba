@@ -83,4 +83,14 @@ describe("contrast", () => {
     it.each(text.flatMap(([a, on]) => on.map((b) => [a, b] as const)))(`${name}: %s on %s is readable`, (a, b) => expect(ratio(a, b, theme)).toBeGreaterThanOrEqual(4.5))
     it.each([["line-strong", "surface"], ["line-strong", "raised"], ["accent", "surface"], ["accent", "desk"], ["ok", "surface"]])(`${name}: %s against %s can be seen`, (a, b) => expect(ratio(a, b, theme)).toBeGreaterThanOrEqual(3))
   }
+
+  it("scopes paper light-mode mark colours to .page-marks, keeps divider hit area on hover, and preserves editor scroll-past-end padding", () => {
+    expect(css).not.toMatch(/^\s*\[data-kind="(?:ins|del|comment|linked)"\]/m)
+    expect(css).toMatch(/\.page-marks \[data-kind="ins"\]/)
+    expect(css).toMatch(/\.page-marks \[data-kind="del"\]/)
+    expect(css).toMatch(/\.source-pane \.cm-content\s*\{\s*padding:\s*16px 0 40vh;\s*\}/)
+    expect(css).toMatch(/\.divider:is\(:hover, :focus-visible, \[data-dragging\]\)::before\s*\{\s*background:\s*linear-gradient/)
+    expect(css).not.toMatch(/\.divider:is\(:hover, :focus-visible, \[data-dragging\]\)::before\s*\{[^}]*inset:/)
+    expect(css).toMatch(/\.divider-h\s*\{/)
+  })
 })

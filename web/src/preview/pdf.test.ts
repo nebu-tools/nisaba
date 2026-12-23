@@ -81,11 +81,26 @@ describe("Preview worker routing and PDF revision consistency", () => {
     vi.unstubAllGlobals()
   })
 
-  function stubDom(): HTMLElement {
+  function stubDom(opts: { clientWidth?: number; dpr?: number; desk?: object | null } = {}): HTMLElement & {
+    triggerResize: () => void
+    triggerIntersect: (index: number, isIntersecting: boolean) => void
+    observerRoots: (Element | null | undefined)[]
+    pages: Record<string, unknown>[]
+  } {
+    const observerRoots: (Element | null | undefined)[] = []
+    let ioCallback: ((entries: IntersectionObserverEntry[]) => void) | undefined
+    let roCallback: (() => void) | undefined
+    const pages: Record<string, unknown>[] = []
+    let currentDesk: object | null = opts.desk ?? null
+
     vi.stubGlobal("Worker", FakeWorker)
     vi.stubGlobal(
       "IntersectionObserver",
       class {
+        constructor(cb: (entries: IntersectionObserverEntry[]) => void, init?: IntersectionObserverInit) {
+          ioCallback = cb
+          observerRoots.push((init?.root as Element | null | undefined) ?? null)
+        }
         observe(): void {}
         unobserve(): void {}
         disconnect(): void {}
@@ -94,28 +109,55 @@ describe("Preview worker routing and PDF revision consistency", () => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
+        constructor(cb: () => void) {
+          roCallback = cb
+        }
         observe(): void {}
         disconnect(): void {}
       },
     )
-    vi.stubGlobal("devicePixelRatio", 1)
+    vi.stubGlobal("devicePixelRatio", opts.dpr ?? 1)
     vi.stubGlobal("requestAnimationFrame", (fn: () => void) => setTimeout(fn, 0))
     vi.stubGlobal("window", { addEventListener: () => {}, removeEventListener: () => {} })
-    const makeEl = () => ({
-      className: "",
-      textContent: "",
-      hidden: false,
-      dataset: {} as Record<string, string>,
-      style: {} as Record<string, string>,
-      clientWidth: 600,
-      classList: { toggle: () => {} },
-      setAttribute: () => {},
-      append: () => {},
-      remove: () => {},
-      querySelector: () => null,
-    })
+    const makeEl = () => {
+      const style: Record<string, unknown> = { setProperty: vi.fn() }
+      const el = {
+        className: "",
+        textContent: "",
+        hidden: false,
+        dataset: {} as Record<string, string>,
+        style,
+        clientWidth: opts.clientWidth ?? 600,
+        classList: { toggle: () => {} },
+        setAttribute: () => {},
+        closest: (selector: string) => (selector === "[data-desk]" ? currentDesk : null),
+        append: (child: Record<string, unknown>) => {
+          if (child.className === "page") pages.push(child)
+        },
+        remove: () => {},
+        querySelector: () => null,
+      }
+      return el
+    }
     vi.stubGlobal("document", { createElement: makeEl })
-    return makeEl() as unknown as HTMLElement
+    const pane = makeEl()
+    return Object.assign(pane, {
+      setDesk(desk: object | null) {
+        currentDesk = desk
+      },
+      triggerResize: () => roCallback?.(),
+      triggerIntersect: (index: number, isIntersecting: boolean) => {
+        const target = pages[index] ?? { dataset: { index: String(index) } }
+        ioCallback?.([{ target, isIntersecting } as unknown as IntersectionObserverEntry])
+      },
+      observerRoots,
+      pages,
+    }) as unknown as HTMLElement & {
+      triggerResize: () => void
+      triggerIntersect: (index: number, isIntersecting: boolean) => void
+      observerRoots: (Element | null | undefined)[]
+      pages: Record<string, unknown>[]
+    }
   }
 
   const outline = { type: "ide-outline", path: "main.typ" } as const
@@ -253,6 +295,90 @@ describe("Preview worker routing and PDF revision consistency", () => {
 
     // Requesting PDF must reject rather than returning the stale "good" PDF.
     await expect(preview.pdf()).rejects.toThrow(/errors/i)
+    preview.destroy()
+    index.destroy()
+  })
+
+  it("computes crisp scale without subtracting 32px, uses actual page width, and allows up to 6x on HiDPI", async () => {
+    const pane = stubDom({ clientWidth: 595, dpr: 2 })
+    const { Preview } = await import("./preview")
+    const doc = new LoroDoc()
+    createTextFile(doc, "main.typ", "hello")
+    const index = new FileIndex(doc)
+    const preview = new Preview(pane, index, "p1", { problems: () => {}, failed: () => {}, loading: () => {}, pages: () => {} })
+    await preview.pdf()
+    const worker = FakeWorker.instances[0]!
+    const compileMsg = worker.posted.find((m) => m.type === "compile")
+    // 595px / 595pt * dpr 2 = 2.0 (previously (595 - 32)/595 * 2 = 1.89)
+    expect(compileMsg).toMatchObject({ type: "compile", scale: 2 })
+
+    // Mark page 0 visible and simulate high-zoom page width (3x of 595 = 1785px at dpr 2 -> 6.0 cap)
+    pane.triggerIntersect(0, true)
+    ;(pane.pages[0] as { clientWidth: number }).clientWidth = 1785
+    preview.setZoom(3)
+    await new Promise((r) => setTimeout(r, 150))
+    const renders = worker.posted.filter((m) => m.type === "render")
+    expect(renders.at(-1)).toMatchObject({ type: "render", index: 0, scale: 6 })
+
+    // Minimum scale is clamped to 0.5
+    ;(pane.pages[0] as { clientWidth: number }).clientWidth = 50
+    preview.setZoom(0.1)
+    await new Promise((r) => setTimeout(r, 150))
+    const lowRenders = worker.posted.filter((m) => m.type === "render")
+    expect(lowRenders.at(-1)).toMatchObject({ type: "render", index: 0, scale: 0.5 })
+
+    preview.destroy()
+    index.destroy()
+  })
+
+  it("re-renders on ResizeObserver when width goes from 0 to non-zero or changes by >= 4px, and debounces setZoom renders", async () => {
+    const desk = { tag: "desk" }
+    const pane = stubDom({ clientWidth: 0, dpr: 1, desk: null }) as ReturnType<typeof stubDom> & { setDesk: (d: object | null) => void }
+    const { Preview } = await import("./preview")
+    const doc = new LoroDoc()
+    createTextFile(doc, "main.typ", "hello")
+    const index = new FileIndex(doc)
+    const preview = new Preview(pane, index, "p1", { problems: () => {}, failed: () => {}, loading: () => {}, pages: () => {} })
+    await preview.pdf()
+    const worker = FakeWorker.instances[0]!
+    pane.triggerIntersect(0, true)
+
+    // Attach to [data-desk] and give it a real width: observer rebinds to desk root and settles a render.
+    const beforeAttach = worker.posted.filter((m) => m.type === "render").length
+    pane.setDesk(desk)
+    ;(pane as unknown as { clientWidth: number }).clientWidth = 595
+    ;(pane.pages[0] as { clientWidth: number }).clientWidth = 595
+    pane.triggerResize()
+    expect(pane.observerRoots.at(-1)).toBe(desk)
+    await new Promise((r) => setTimeout(r, 180))
+    const afterAttach = worker.posted.filter((m) => m.type === "render").length
+    expect(afterAttach).toBe(beforeAttach + 1)
+
+    // Small 2px change (< 4px) does not re-render; 6px change (>= 4px) does.
+    ;(pane as unknown as { clientWidth: number }).clientWidth = 597
+    pane.triggerResize()
+    await new Promise((r) => setTimeout(r, 180))
+    expect(worker.posted.filter((m) => m.type === "render").length).toBe(afterAttach)
+
+    ;(pane as unknown as { clientWidth: number }).clientWidth = 603
+    ;(pane.pages[0] as { clientWidth: number }).clientWidth = 603
+    pane.triggerResize()
+    await new Promise((r) => setTimeout(r, 180))
+    expect(worker.posted.filter((m) => m.type === "render").length).toBe(afterAttach + 1)
+
+    // Rapid zoom calls immediately update CSS width and debounce to a single render message.
+    const beforeZoom = worker.posted.filter((m) => m.type === "render").length
+    ;(pane.pages[0] as { clientWidth: number }).clientWidth = 0
+    preview.setZoom(1.2)
+    preview.setZoom(1.5)
+    preview.setZoom(2.0)
+    expect((pane.pages[0] as { style: Record<string, string> }).style.width).toBe("200%")
+    expect(worker.posted.filter((m) => m.type === "render").length).toBe(beforeZoom)
+    await new Promise((r) => setTimeout(r, 150))
+    const afterZoom = worker.posted.filter((m) => m.type === "render")
+    expect(afterZoom.length).toBe(beforeZoom + 1)
+    expect(afterZoom.at(-1)).toMatchObject({ type: "render", index: 0, scale: (603 * 2) / 595 })
+
     preview.destroy()
     index.destroy()
   })

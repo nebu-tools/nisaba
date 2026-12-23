@@ -33,6 +33,31 @@ use crate::store::{Store, hex, new_id};
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".nisaba"];
 const IGNORED_FILES: &[&str] = &[".DS_Store", "Thumbs.db"];
 
+fn is_ignored_file(name: &str) -> bool {
+    IGNORED_FILES.contains(&name) || name.starts_with(".nisaba-tmp-")
+}
+
+fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", target.display()))?;
+    let name = format!(
+        ".nisaba-tmp-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let tmp = parent.join(name);
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", target.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace {}: {e}", target.display()));
+    }
+    Ok(())
+}
+
 const TEXT_EXTENSIONS: &[&str] = &[
     "typ", "bib", "yml", "yaml", "toml", "json", "csv", "txt", "md", "tex", "cls", "sty", "xml",
     "html", "css", "js", "ts", "py", "r", "sh", "csl",
@@ -129,7 +154,7 @@ fn write_manifest(
         std::fs::create_dir_all(parent).map_err(|e| format!("create manifest dir: {e}"))?;
     }
     let bytes = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
-    std::fs::write(&path, bytes).map_err(|e| format!("write manifest: {e}"))
+    atomic_write(&path, &bytes).map_err(|e| format!("write manifest: {e}"))
 }
 
 /// Validates a user-supplied `disk_path` against the optional `projects_root`.
@@ -310,14 +335,35 @@ fn ensure_canonical_project_dir(
 }
 
 /// Mirrors `files` (and their asset bytes) into the project's workspace directory,
-/// skipping writes whose bytes already match on disk and pruning files that Nisaba
-/// previously wrote and later deleted.
+/// skipping writes whose bytes already match on disk, preserving files that were
+/// modified externally since the last manifest, and pruning files that Nisaba
+/// previously wrote and later deleted (unless modified externally on disk).
 pub fn materialize(
     store: &Store,
     projects_root: Option<&Path>,
     project_id: &str,
     disk_path: Option<&str>,
     files: &[FileEntry],
+) -> Result<PathBuf, String> {
+    materialize_with_force(
+        store,
+        projects_root,
+        project_id,
+        disk_path,
+        files,
+        &BTreeSet::new(),
+    )
+}
+
+/// Like [`materialize`], but paths listed in `force_paths` overwrite externally
+/// edited files on disk (used by disk reconciliation for `keep_nisaba`).
+pub fn materialize_with_force(
+    store: &Store,
+    projects_root: Option<&Path>,
+    project_id: &str,
+    disk_path: Option<&str>,
+    files: &[FileEntry],
+    force_paths: &BTreeSet<String>,
 ) -> Result<PathBuf, String> {
     let (dir, linked) = resolve_project_dir(store.dir(), projects_root, project_id, disk_path)?;
     let dir_canon = ensure_canonical_project_dir(&dir, projects_root, linked, true)?
@@ -346,19 +392,44 @@ pub fn materialize(
         let digest = sha256_hex(&bytes);
         written_paths.insert(file.path.clone());
 
-        let unchanged = std::fs::symlink_metadata(&target)
+        let existing_hash = std::fs::symlink_metadata(&target)
             .ok()
             .filter(std::fs::Metadata::is_file)
-            .is_some()
-            && std::fs::read(&target)
-                .ok()
-                .is_some_and(|existing| sha256_hex(&existing) == digest);
-        if !unchanged {
-            create_parent_dirs_no_symlink(&dir_canon, &file.path)?;
-            let target = checked_no_symlink_path(&dir_canon, &file.path)?;
-            std::fs::write(&target, &bytes)
-                .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+            .and_then(|_| std::fs::read(&target).ok())
+            .map(|existing| sha256_hex(&existing));
+
+        let force = force_paths.contains(&file.path);
+        if let Some(ref disk_hash) = existing_hash {
+            if disk_hash == &digest {
+                let stat = std::fs::symlink_metadata(&target)
+                    .ok()
+                    .and_then(|m| file_stat(&m));
+                next.insert(
+                    file.path.clone(),
+                    ManifestEntry {
+                        hash: digest,
+                        size: stat.map(|s| s.0),
+                        mtime_secs: stat.map(|s| s.1),
+                        mtime_nanos: stat.map(|s| s.2),
+                    },
+                );
+                continue;
+            }
+            let prev_entry = prev.get(&file.path);
+            let matches_manifest = prev_entry.is_some_and(|e| e.hash == *disk_hash);
+            if !force && !matches_manifest {
+                // File exists on disk and differs from both manifest and Nisaba:
+                // preserve the external edit for explicit reconciliation.
+                if let Some(prev_e) = prev_entry {
+                    next.insert(file.path.clone(), prev_e.clone());
+                }
+                continue;
+            }
         }
+
+        create_parent_dirs_no_symlink(&dir_canon, &file.path)?;
+        let target = checked_no_symlink_path(&dir_canon, &file.path)?;
+        atomic_write(&target, &bytes)?;
         let stat = std::fs::symlink_metadata(&target)
             .ok()
             .and_then(|m| file_stat(&m));
@@ -373,16 +444,22 @@ pub fn materialize(
         );
     }
 
-    // Remove files previously materialized by Nisaba that are no longer in the document.
-    for old_rel in prev.keys() {
+    // Remove files previously materialized by Nisaba that are no longer in the document,
+    // unless they were externally modified on disk since the last manifest.
+    for (old_rel, prev_entry) in &prev {
         if !written_paths.contains(old_rel) && project::check_path(old_rel).is_ok() {
             let old_path = checked_no_symlink_path(&dir_canon, old_rel)?;
             if std::fs::symlink_metadata(&old_path)
                 .ok()
                 .is_some_and(|m| m.is_file())
             {
-                let _ = std::fs::remove_file(&old_path);
-                clean_empty_parents(&old_path, &dir_canon);
+                let matches_manifest = std::fs::read(&old_path)
+                    .ok()
+                    .is_some_and(|b| sha256_hex(&b) == prev_entry.hash);
+                if matches_manifest || force_paths.contains(old_rel) {
+                    let _ = std::fs::remove_file(&old_path);
+                    clean_empty_parents(&old_path, &dir_canon);
+                }
             }
         }
     }
@@ -484,7 +561,7 @@ fn scan_dir_bounded(
                 out,
             )?;
         } else if file_type.is_file() {
-            if IGNORED_FILES.contains(&name_str.as_ref()) {
+            if is_ignored_file(name_str.as_ref()) {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(root) else {
@@ -563,7 +640,7 @@ fn scan_dir_stats(root: &Path, current: &Path, out: &mut DiskStatMap) {
             }
             scan_dir_stats(root, &path, out);
         } else if file_type.is_file() {
-            if IGNORED_FILES.contains(&name_str.as_ref()) {
+            if is_ignored_file(name_str.as_ref()) {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(root) else {
@@ -609,7 +686,7 @@ fn scan_dir(root: &Path, current: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
             }
             scan_dir(root, &path, out);
         } else if file_type.is_file() {
-            if IGNORED_FILES.contains(&name_str.as_ref()) {
+            if is_ignored_file(name_str.as_ref()) {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(root) else {
@@ -1133,5 +1210,77 @@ mod tests {
         assert!(materialize(&store, None, "p1", Some(path_str), &[]).is_err());
         assert!(status(&store, None, "p1", Some(path_str), &[]).is_err());
         assert!(build_reconcile_update(&store, None, "p1", Some(path_str), &[], &[]).is_err());
+    }
+
+    #[test]
+    fn materialize_preserves_external_disk_edits_and_force_paths_overwrites_for_keep_nisaba() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pid = "proj-preserve-external";
+
+        let initial = vec![
+            FileEntry {
+                id: "f1".into(),
+                path: "main.typ".into(),
+                text: Some("= V1\n".into()),
+                hash: None,
+            },
+            FileEntry {
+                id: "f2".into(),
+                path: "notes.typ".into(),
+                text: Some("= Notes V1\n".into()),
+                hash: None,
+            },
+        ];
+        let mat_dir = materialize(&store, None, pid, None, &initial).unwrap();
+
+        // External edits on disk: modify both files.
+        std::fs::write(mat_dir.join("main.typ"), "= External main\n").unwrap();
+        std::fs::write(mat_dir.join("notes.typ"), "= External notes\n").unwrap();
+
+        // Nisaba updates main.typ and deletes notes.typ; normal materialize must preserve BOTH external edits!
+        let nisaba_v2 = vec![FileEntry {
+            id: "f1".into(),
+            path: "main.typ".into(),
+            text: Some("= Nisaba V2\n".into()),
+            hash: None,
+        }];
+        materialize(&store, None, pid, None, &nisaba_v2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mat_dir.join("main.typ")).unwrap(),
+            "= External main\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mat_dir.join("notes.typ")).unwrap(),
+            "= External notes\n"
+        );
+
+        // Status accurately reports main.typ as modified_in_both (base hash preserved) and notes.typ as added_on_disk.
+        let st = status(&store, None, pid, None, &nisaba_v2).unwrap();
+        assert!(
+            st.changes
+                .iter()
+                .any(|c| c.path == "main.typ" && c.status == DiskChangeKind::ModifiedInBoth)
+        );
+        assert!(
+            st.changes
+                .iter()
+                .any(|c| c.path == "notes.typ" && c.status == DiskChangeKind::AddedOnDisk)
+        );
+
+        // Explicit reconcile (`keep_nisaba`) passes force_paths, overwriting main.typ atomically with no temp files left.
+        let mut force = BTreeSet::new();
+        force.insert("main.typ".to_owned());
+        materialize_with_force(&store, None, pid, None, &nisaba_v2, &force).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mat_dir.join("main.typ")).unwrap(),
+            "= Nisaba V2\n"
+        );
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(&mat_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".nisaba-tmp-"))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
     }
 }

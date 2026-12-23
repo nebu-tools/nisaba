@@ -20,7 +20,7 @@
 import init, { JsLiveCompiler } from "../wasm-generated/nisaba_compile_wasm.js"
 import wasmUrl from "../wasm-generated/nisaba_compile_wasm_bg.wasm?url"
 import { answer } from "./wasm"
-import { applyFile, fetchOk } from "./apply"
+import { applyFile, enqueueWorkerMessage, fetchOk } from "./apply"
 import type { Compiled, FromWorker, PreviewLocation, SourceLocation, TextRun, ToWorker } from "./protocol"
 import { compileWithDeps, memoryPackageCache } from "./packages"
 
@@ -70,7 +70,7 @@ let broken = false
 const post = (msg: FromWorker, transfer: Transferable[] = []): void => self.postMessage(msg, { transfer })
 
 self.onmessage = (event: MessageEvent<ToWorker>) => {
-  queue.push(event.data)
+  enqueueWorkerMessage(queue, event.data)
   void drain()
 }
 

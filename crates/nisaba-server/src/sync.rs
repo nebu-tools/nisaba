@@ -71,6 +71,7 @@ struct Entry {
     activity: Activity,
     materialized_edits: u64,
     last_edit: Option<Instant>,
+    materializer_running: bool,
 }
 
 /// The open rooms, one per project.
@@ -80,6 +81,7 @@ pub struct Rooms {
     projects_root: Option<std::path::PathBuf>,
     open: Arc<Mutex<HashMap<String, Entry>>>,
     auto_checkpoint_interval: Duration,
+    materialize_debounce: Duration,
     /// Bytes that unfinished multi-part frames may hold across all sockets.
     transfers: Arc<Semaphore>,
     /// Set when the server stops; sockets close with 1012.
@@ -107,6 +109,7 @@ impl Rooms {
             projects_root: None,
             open: Arc::default(),
             auto_checkpoint_interval,
+            materialize_debounce: crate::limits::MATERIALIZE_DEBOUNCE,
             transfers: Arc::new(Semaphore::new(transfer_bytes.min(Semaphore::MAX_PERMITS))),
             stopping: Arc::new(watch::channel(false).0),
         }
@@ -115,6 +118,13 @@ impl Rooms {
     #[must_use]
     pub fn with_projects_root(mut self, projects_root: Option<std::path::PathBuf>) -> Self {
         self.projects_root = projects_root;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_materialize_debounce(mut self, debounce: Duration) -> Self {
+        self.materialize_debounce = debounce;
         self
     }
 
@@ -220,35 +230,67 @@ impl Rooms {
             if edits > entry.activity.checkpointed_edits && entry.activity.first_edit.is_none() {
                 entry.activity.first_edit = Some(Instant::now());
             }
-            let was_pending = entry.last_edit.is_some();
             if edits > entry.materialized_edits {
                 entry.last_edit = Some(Instant::now());
+                if entry.materializer_running {
+                    false
+                } else {
+                    entry.materializer_running = true;
+                    true
+                }
+            } else {
+                false
             }
-            !was_pending && edits > entry.materialized_edits
         };
         if should_schedule {
             let rooms = self.clone();
             let project_id = project.to_owned();
             tokio::spawn(async move {
                 loop {
-                    let wait = {
-                        let open = rooms.lock();
-                        let Some(entry) = open.get(&project_id) else {
+                    loop {
+                        let wait = {
+                            let mut open = rooms.lock();
+                            let Some(entry) = open.get_mut(&project_id) else {
+                                return;
+                            };
+                            let Some(last) = entry.last_edit else {
+                                entry.materializer_running = false;
+                                return;
+                            };
+                            let elapsed = last.elapsed();
+                            rooms.materialize_debounce.checked_sub(elapsed)
+                        };
+                        if let Some(delay) = wait {
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            break;
+                        }
+                    }
+                    let ok = rooms.materialize_if_dirty_once(&project_id).await;
+                    let keep_going = {
+                        let mut open = rooms.lock();
+                        let Some(entry) = open.get_mut(&project_id) else {
                             return;
                         };
-                        let Some(last) = entry.last_edit else {
-                            return;
-                        };
-                        let elapsed = last.elapsed();
-                        crate::limits::MATERIALIZE_DEBOUNCE.checked_sub(elapsed)
+                        let dirty = ok
+                            && entry
+                                .slot
+                                .get()
+                                .is_some_and(|room| room.edits() > entry.materialized_edits);
+                        if dirty {
+                            if entry.last_edit.is_none() {
+                                entry.last_edit = Some(Instant::now());
+                            }
+                            true
+                        } else {
+                            entry.materializer_running = false;
+                            false
+                        }
                     };
-                    if let Some(delay) = wait {
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        break;
+                    if !keep_going {
+                        return;
                     }
                 }
-                rooms.materialize_if_dirty(&project_id).await;
             });
         }
     }
@@ -256,22 +298,26 @@ impl Rooms {
     /// Writes the project's live files to its workspace directory if edits
     /// occurred since the last materialization.
     pub async fn materialize_if_dirty(&self, project: &str) {
+        let _ = self.materialize_if_dirty_once(project).await;
+    }
+
+    async fn materialize_if_dirty_once(&self, project: &str) -> bool {
         let (room, edits) = {
             let open = self.lock();
             let Some(entry) = open.get(project) else {
-                return;
+                return false;
             };
             let Some(room) = entry.slot.get().cloned() else {
-                return;
+                return false;
             };
             let edits = room.edits();
             if edits <= entry.materialized_edits {
-                return;
+                return true;
             }
             (room, edits)
         };
         let Ok(Some((_, disk_path))) = self.store.project_location(project) else {
-            return;
+            return false;
         };
         let files = room.read(crate::project::files);
         let store = Arc::clone(&self.store);
@@ -298,6 +344,7 @@ impl Rooms {
                         entry.last_edit = None;
                     }
                 }
+                true
             }
             Ok(Err(e)) => {
                 tracing::warn!(project, error = %e, "failed to materialize project to disk");
@@ -305,6 +352,7 @@ impl Rooms {
                 if let Some(entry) = open.get_mut(project) {
                     entry.last_edit = None;
                 }
+                false
             }
             Err(e) => {
                 tracing::warn!(project, error = %e, "materialization task failed");
@@ -312,6 +360,7 @@ impl Rooms {
                 if let Some(entry) = open.get_mut(project) {
                     entry.last_edit = None;
                 }
+                false
             }
         }
     }
@@ -1218,6 +1267,80 @@ mod tests {
         assert_eq!(
             fresh_room.read(|d| d.get_text("main").to_string()),
             "replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn note_edit_does_not_stall_when_edits_arrive_during_materialization() {
+        let s = setup(BUDGET);
+        let rooms = Rooms::new(s.store.clone(), BUDGET)
+            .with_materialize_debounce(Duration::from_millis(15));
+        let room = rooms.get("p").await.unwrap();
+
+        let make_file_update = |content: &str| {
+            let doc = LoroDoc::new();
+            let files = doc.get_map(crate::project::FILES);
+            let f = files.insert_container("f1", loro::LoroMap::new()).unwrap();
+            f.insert("path", "main.typ").unwrap();
+            let t = f.insert_container("text", loro::LoroText::new()).unwrap();
+            t.insert(0, content).unwrap();
+            doc.commit();
+            doc.export(ExportMode::Snapshot).unwrap()
+        };
+
+        // First edit creates main.typ and schedules debounced materialization.
+        room.apply(
+            &make_file_update("= First\n"),
+            &nisaba_sync::always(nisaba_sync::Role::Editor),
+        )
+        .await
+        .unwrap();
+        rooms.note_edit("p", room.edits());
+
+        // Simulate the exact race: another edit arrives while `last_edit` is already Some
+        // (and even right as the first materialization runs).
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        room.apply(
+            &make_file_update("= Second\n"),
+            &nisaba_sync::always(nisaba_sync::Role::Editor),
+        )
+        .await
+        .unwrap();
+        rooms.note_edit("p", room.edits());
+
+        // Wait for the debounced loop to finish, then issue a third edit after a brief pause
+        // to prove the materializer re-arms and never stalls permanently.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let materialized_path = s.store.dir().join("projects").join("p").join("main.typ");
+        assert!(materialized_path.is_file());
+
+        // Update the existing LoroText with a third edit.
+        let update3 = room.read(|doc| {
+            let clone = LoroDoc::new();
+            clone
+                .import(&doc.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+            let vv = clone.oplog_vv();
+            if let Some(loro::ValueOrContainer::Container(loro::Container::Map(f))) =
+                clone.get_map(crate::project::FILES).get("f1")
+                && let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) =
+                    f.get("text")
+            {
+                t.insert(0, "// final\n").unwrap();
+            }
+            clone.commit();
+            clone.export(ExportMode::updates(&vv)).unwrap()
+        });
+        room.apply(&update3, &nisaba_sync::always(nisaba_sync::Role::Editor))
+            .await
+            .unwrap();
+        rooms.note_edit("p", room.edits());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let on_disk = std::fs::read_to_string(&materialized_path).unwrap();
+        assert!(
+            on_disk.starts_with("// final\n"),
+            "expected third edit to materialize without stalling, got: {on_disk:?}"
         );
     }
 }

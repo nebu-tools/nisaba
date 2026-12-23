@@ -677,6 +677,9 @@ fn redact_log_path(path: &str) -> String {
     if path.starts_with("/share/") {
         return "/share/<redacted>".into();
     }
+    if path.starts_with("/s/") {
+        return "/s/<redacted>".into();
+    }
     if path.starts_with("/reset/") {
         return "/reset/<redacted>".into();
     }
@@ -693,5 +696,27 @@ mod tests {
         let mut described: Vec<_> = crate::api::routes::ROUTES.iter().map(|r| r.id).collect();
         described.sort_unstable();
         assert_eq!(registered, described);
+    }
+
+    #[test]
+    fn redact_log_path_hides_short_share_and_secret_tokens() {
+        assert_eq!(super::redact_log_path("/s/secret-tok-123"), "/s/<redacted>");
+        assert_eq!(
+            super::redact_log_path("/share/secret-tok-123"),
+            "/share/<redacted>"
+        );
+        assert_eq!(
+            super::redact_log_path("/api/share/secret-tok-123/join"),
+            "/api/share/<redacted>/join"
+        );
+        assert_eq!(
+            super::redact_log_path("/invite/secret-inv"),
+            "/invite/<redacted>"
+        );
+        assert_eq!(
+            super::redact_log_path("/reset/secret-rst"),
+            "/reset/<redacted>"
+        );
+        assert_eq!(super::redact_log_path("/api/projects"), "/api/projects");
     }
 }

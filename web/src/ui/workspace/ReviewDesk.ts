@@ -353,7 +353,7 @@ export const ReviewDesk = Html.component({
       const block = c?.block ? $.model.blocks.find((b) => b.id === c.block) : undefined
       const { notes } = $.props
       const words = id ? `Comment added${block ? ` to ${blockName(block)}` : ""}. ${notes.comments + 1} open.` : `Edit suggested. ${notes.edits + 1} open.`
-      return $.evolve({ composer: null, posting: false, shown: { ...$.model.shown, comments: true } }).run(
+      return $.evolve({ composer: null, posting: false, shown: { ...$.model.shown, ...(id ? { comments: true } : { edits: true }) } }).run(
         announce(words),
         !c?.block && id ? focusWhenThere(`#note-${CSS.escape(id)}`) : returnTo(c?.block ?? null),
       )
@@ -497,177 +497,185 @@ export const ReviewDesk = Html.component({
     const looseCount = visible(notes.unplaced, m.shown).length + (m.shown.comments ? notes.removed.length : 0) + (m.shown.resolved ? notes.resolved.length : 0)
     return h.div.class("flex h-full min-w-0 flex-col").children(
       h.h2.id("paper-heading").class("sr-only").attr("tabindex", "-1").children(`Paper, ${h.props.label}`),
-      h.div
-        .class("shrink-0 border-b border-line", bare && !lane && "hidden")
-        .style({ display: "grid", gridTemplateColumns: lane ? `minmax(0,1fr) auto ${h.props.notesWidth}px` : "minmax(0,1fr)" })
-        .children(
-          deskToolbar(h, {
-            label: h.props.label,
-            sourceOpen: h.props.sourceOpen,
-            text,
-            view: snap.view,
-            paper: m.paper,
-            zoom: m.zoom,
-            follow: h.props.follow,
-            draft: c !== null && !c.open,
-            onSource: Message.Issue({ id: "source" }),
-            onTypeset: Message.Issue({ id: "typeset" }),
-            onMode: (mode) => Message.Mode({ mode }),
-            onView: (view) => Message.View({ view }),
-            onPage: (page) => Message.Page({ page }),
-            onZoom: (value) => Message.Zoom({ value }),
-            onFollow: (on) => Message.Follow({ on }),
-            onDraft: Message.Reopen(),
-          }),
-          lane &&
-            Divider(h, {
-              key: "notes-divider",
-              props: {
-                name: "Resize paper and notes",
-                pane: "Notes",
-                controls: "notes",
-                value: h.props.notesWidth,
-                min: limits.notes.min,
-                max: limits.notes.max,
-                normal: limits.notes.normal,
-                total: h.props.total,
-                after: true,
-                collapsible: true,
-              },
-              onEmit: { Resized: ({ value, done }) => Message.Width({ value, done }), Collapsed: () => Message.CloseNotes() },
-            }),
-          lane && header(false),
-        ),
-      studio.commentable &&
-        m.hint &&
-        !text &&
-        !bare &&
+      h.div.class("relative flex min-h-0 flex-1 flex-col").children(
         h.div
-          .class("flex shrink-0 items-center gap-2 border-b border-line bg-accent-soft py-0.5 pr-1 pl-3 text-note")
+          .class("shrink-0 border-b border-line", bare && !lane && "hidden")
+          .style({ display: "grid", gridTemplateColumns: lane ? `minmax(0,1fr) ${h.props.notesWidth}px` : "minmax(0,1fr)" })
           .children(
-            h.p.class("flex-1").children("Select any text to comment, or switch to Text to comment by paragraph."),
-            iconButton(h, { icon: "close", label: "Dismiss this hint", onPress: Message.DismissHint() }),
+            deskToolbar(h, {
+              label: h.props.label,
+              sourceOpen: h.props.sourceOpen,
+              text,
+              view: snap.view,
+              paper: m.paper,
+              zoom: m.zoom,
+              follow: h.props.follow,
+              draft: c !== null && !c.open,
+              onSource: Message.Issue({ id: "source" }),
+              onTypeset: Message.Issue({ id: "typeset" }),
+              onMode: (mode) => Message.Mode({ mode }),
+              onView: (view) => Message.View({ view }),
+              onPage: (page) => Message.Page({ page }),
+              onZoom: (value) => Message.Zoom({ value }),
+              onFollow: (on) => Message.Follow({ on }),
+              onDraft: Message.Reopen(),
+            }),
+            lane && header(false),
           ),
-      missing &&
-        h.div
-          .class("flex shrink-0 items-center gap-3 border-b border-line bg-warn-soft px-3 py-1.5")
-          .attr("role", "status")
-          .children(h.p.class("flex-1").children("This manuscript was deleted, or never existed."), button(h, { label: "Choose another", small: true, onPress: Message.Issue({ id: "typeset" }) })),
-      c?.open && !inBlock && !onPage && h.div.class("shrink-0 border-b border-line bg-base p-3").children(h.div.class("mx-auto max-w-xl").children(composer())),
-      h.div
-        .class("relative flex min-h-0 flex-1")
-        .onMount(deskWatch(studio)({ revision: 0 }).pipe(Mount.map((event) => Message.Watch({ event }))))
-        .children(
-          stale &&
-            h.div
-              .class("pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center px-2")
-              .style({ paddingInlineEnd: lane ? `${h.props.notesWidth}px` : "0" })
-              .children(
-                h.p
-                  .class("pointer-events-auto flex min-h-7 items-center gap-2 rounded-note border border-warn bg-warn-soft px-2.5 py-0.5 text-note text-ink")
-                  .children("Showing the last version without errors.", !h.props.problemsOpen && button(h, { label: "Show errors", small: true, onPress: Message.ShowProblems() })),
-              ),
+        studio.commentable &&
+          m.hint &&
+          !text &&
+          !bare &&
           h.div
-            .class("[container-type:size] min-w-0 flex-1 scroll-py-4 bg-desk focus-visible:-outline-offset-2", stale && "dimmed", snap.places.size > 0 && "has-marks")
-            .attrs({ tabindex: "0", role: "region", "aria-label": lane ? "Pages and notes" : text ? "Paper as text" : "Pages" })
-            .onMount(studio.DeskMount({ revision: 0 }).pipe(Mount.map((event) => Message.Desk({ event }))))
+            .class("relative z-4 flex shrink-0 items-center gap-2 border-b border-line bg-accent-soft py-0.5 pr-1 pl-3 text-note")
             .children(
-              h.div
-                .class("min-h-full")
-                .attr("data-scene", "")
-                .children(
-                  h.div.key("paper-lane").class("px-6 py-6 max-tablet:px-2").attrs({ "data-paper-lane": "", tabindex: "0" }),
-                  text &&
-                    h.div
-                      .key("text-lane")
-                      .class("min-w-0 flex-1 self-stretch bg-surface")
-                      .style({ "--text-view-size": `${snap.prefs.textViewFontSize}px` })
-                      .children(
-                        textView(h, {
-                          blocks: m.blocks,
-                          marks,
-                          authors,
-                          names,
-                          active: snap.activeId,
-                          boundaries: snap.prefs.srMarkBoundaries,
-                          commentable: studio.commentable,
-                          editable: studio.editable,
-                          shownNotes: side === "none" ? new Set() : new Set([...notes.placed, ...notes.unplaced].map((n) => n.id)),
-                          locate: (r) => studio.original(r),
-                          sourceOf: (r) => {
-                            const at = studio.original(r)
-                            return at && studio.read(at.fileId)?.slice(at.from, at.to)
-                          },
-                          onNote: (id) => Message.Note({ id }),
-                          onComment: (block) => Message.ComposeBlock({ block }),
-                          composing: inBlock ? c.block! : undefined,
-                          composer,
-                        }),
-                      ),
-                  h.section
-                    .key("note-lane")
-                    .id("notes")
-                    .class(lane ? "shrink-0 self-stretch border-l border-line bg-base" : "hidden", lane && text && "sticky top-0 h-[100cqh] self-start overflow-y-auto")
-                    .attrs({ "data-note-lane": "", "aria-label": "Notes" })
-                    .style({ width: `${h.props.notesWidth}px` })
-                    .children(
-                      lane &&
-                        h.div.class("relative mx-3", text && "py-3").children(
-                          looseCount > 0 && h.div.attr("data-loose-notes", "").class("flow-root pt-1").children(rail("loose")),
-                          h.div.attr("data-placed-notes", "").children(rail("placed")),
-                        ),
-                      lane &&
-                        !visible(notes.placed, m.shown).length &&
-                        looseCount === 0 &&
-                        h.p
-                          .class("p-4 text-ink-2")
-                          .children(
-                            notes.resolved.length && !m.shown.resolved
-                              ? "Every comment is resolved."
-                              : studio.commentable
-                                ? "No comments yet. Select text on the page, or switch to Text and choose Comment beside a paragraph."
-                                : "No comments yet.",
-                          ),
-                    ),
-                  h.svg.key("tie").attrs({ "data-tie": "", "aria-hidden": "true" }),
-                  m.selection &&
-                    !m.pressing &&
-                    !text &&
-                    h.div
-                      .key("selection")
-                      .class("absolute z-3")
-                      .style({ left: `${m.selection.x}px`, top: `${m.selection.y}px` })
-                      .children(
-                        selectionBar(h, {
-                          error: m.selection.error,
-                          commentable: studio.commentable,
-                          onComment: Message.Compose({ kind: "comment" }),
-                          onEdit: Message.Compose({ kind: "edit" }),
-                          onSource: Message.SelectionSource(),
-                          onClose: Message.Escape(),
-                        }),
-                      ),
-                  onPage && h.div.key("composer").class("absolute z-3 w-90 max-w-[calc(100%-1rem)]").style({ left: `${c.at!.x}px`, top: `${c.at!.y}px` }).children(composer()),
-                ),
+              h.p.class("flex-1").children("Select any text to comment, or switch to Text to comment by paragraph."),
+              iconButton(h, { icon: "close", label: "Dismiss this hint", onPress: Message.DismissHint() }),
             ),
-          m.paper.count === 0 &&
-            !missing &&
+        missing &&
+          h.div
+            .class("relative z-4 flex shrink-0 items-center gap-3 border-b border-line bg-warn-soft px-3 py-1.5")
+            .attr("role", "status")
+            .children(h.p.class("flex-1").children("This manuscript was deleted, or never existed."), button(h, { label: "Choose another", small: true, onPress: Message.Issue({ id: "typeset" }) })),
+        c?.open && !inBlock && !onPage && h.div.class("relative z-4 shrink-0 border-b border-line bg-base p-3").children(h.div.class("mx-auto max-w-xl").children(composer())),
+        h.div
+          .class("relative flex min-h-0 flex-1")
+          .onMount(deskWatch(studio)({ revision: 0 }).pipe(Mount.map((event) => Message.Watch({ event }))))
+          .children(
+            stale &&
+              h.div
+                .class("pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center px-2")
+                .style({ paddingInlineEnd: lane ? `${h.props.notesWidth}px` : "0" })
+                .children(
+                  h.p
+                    .class("pointer-events-auto flex min-h-7 items-center gap-2 rounded-note border border-warn bg-warn-soft px-2.5 py-0.5 text-note text-ink")
+                    .children("Showing the last version without errors.", !h.props.problemsOpen && button(h, { label: "Show errors", small: true, onPress: Message.ShowProblems() })),
+                ),
             h.div
-              .class("pointer-events-none absolute inset-x-0 top-10 flex justify-center")
-              .attr("role", "status")
+              .class("[container-type:size] min-w-0 flex-1 scroll-py-4 bg-desk focus-visible:-outline-offset-2", stale && "dimmed", snap.places.size > 0 && "has-marks")
+              .attrs({ tabindex: "0", role: "region", "aria-label": lane ? "Pages and notes" : text ? "Paper as text" : "Pages" })
+              .onMount(studio.DeskMount({ revision: 0 }).pipe(Mount.map((event) => Message.Desk({ event }))))
               .children(
-                errorsOf(snap) > 0
-                  ? h.p.class("rounded-note border border-line bg-surface px-4 py-2").children("The paper has an error, so there are no pages yet.")
-                  : waiting(h, m.loading ? `Loading the typesetter, ${bytes(m.loading)}` : "Typesetting…"),
+                h.div
+                  .class("min-h-full")
+                  .attr("data-scene", "")
+                  .children(
+                    h.div.key("paper-lane").class("px-6 py-6 max-tablet:px-2").attrs({ "data-paper-lane": "", tabindex: "0" }),
+                    text &&
+                      h.div
+                        .key("text-lane")
+                        .class("min-w-0 flex-1 self-stretch bg-surface")
+                        .style({ "--text-view-size": `${snap.prefs.textViewFontSize}px` })
+                        .children(
+                          textView(h, {
+                            blocks: m.blocks,
+                            marks,
+                            authors,
+                            names,
+                            active: snap.activeId,
+                            boundaries: snap.prefs.srMarkBoundaries,
+                            commentable: studio.commentable,
+                            editable: studio.editable,
+                            shownNotes: side === "none" ? new Set() : new Set([...notes.placed, ...notes.unplaced].map((n) => n.id)),
+                            locate: (r) => studio.original(r),
+                            sourceOf: (r) => {
+                              const at = studio.original(r)
+                              return at && studio.read(at.fileId)?.slice(at.from, at.to)
+                            },
+                            onNote: (id) => Message.Note({ id }),
+                            onComment: (block) => Message.ComposeBlock({ block }),
+                            composing: inBlock ? c.block! : undefined,
+                            composer,
+                          }),
+                        ),
+                    h.section
+                      .key("note-lane")
+                      .id("notes")
+                      .class(lane ? "shrink-0 self-stretch border-l border-line bg-base" : "hidden", lane && text && "sticky top-0 h-[100cqh] self-start overflow-y-auto")
+                      .attrs({ "data-note-lane": "", "aria-label": "Notes" })
+                      .style({ width: `${h.props.notesWidth}px` })
+                      .children(
+                        lane &&
+                          h.div.class("relative mx-3", text && "py-3").children(
+                            looseCount > 0 && h.div.attr("data-loose-notes", "").class("flow-root pt-1").children(rail("loose")),
+                            h.div.attr("data-placed-notes", "").children(rail("placed")),
+                          ),
+                        lane &&
+                          !visible(notes.placed, m.shown).length &&
+                          looseCount === 0 &&
+                          h.p
+                            .class("p-4 text-ink-2")
+                            .children(
+                              notes.resolved.length && !m.shown.resolved
+                                ? "Every comment is resolved."
+                                : studio.commentable
+                                  ? "No comments yet. Select text on the page, or switch to Text and choose Comment beside a paragraph."
+                                  : "No comments yet.",
+                            ),
+                      ),
+                    h.svg.key("tie").attrs({ "data-tie": "", "aria-hidden": "true" }),
+                    m.selection &&
+                      !m.pressing &&
+                      !text &&
+                      h.div
+                        .key("selection")
+                        .class("absolute z-3")
+                        .style({ left: `${m.selection.x}px`, top: `${m.selection.y}px` })
+                        .children(
+                          selectionBar(h, {
+                            error: m.selection.error,
+                            commentable: studio.commentable,
+                            onComment: Message.Compose({ kind: "comment" }),
+                            onEdit: Message.Compose({ kind: "edit" }),
+                            onSource: Message.SelectionSource(),
+                            onClose: Message.Escape(),
+                          }),
+                        ),
+                    onPage && h.div.key("composer").class("absolute z-3 w-90 max-w-[calc(100%-1rem)]").style({ left: `${c.at!.x}px`, top: `${c.at!.y}px` }).children(composer()),
+                  ),
               ),
-          side === "over" &&
-            h.section
-              .key("notes-over")
-              .id("notes-list")
-              .class("absolute inset-y-0 right-0 z-4 flex w-88 max-w-full flex-col border-l border-line bg-base shadow-float max-tablet:w-full")
-              .attr("aria-label", "Notes")
-              .children(h.div.class("border-b border-line bg-surface").children(header(true)), h.div.class("min-h-0 flex-1 overflow-y-auto p-3").attrs({ tabindex: "0", role: "group", "aria-label": "List of notes" }).children(rail("all"))),
-        ),
+            m.paper.count === 0 &&
+              !missing &&
+              h.div
+                .class("pointer-events-none absolute inset-x-0 top-10 flex justify-center")
+                .attr("role", "status")
+                .children(
+                  errorsOf(snap) > 0
+                    ? h.p.class("rounded-note border border-line bg-surface px-4 py-2").children("The paper has an error, so there are no pages yet.")
+                    : waiting(h, m.loading ? `Loading the typesetter, ${bytes(m.loading)}` : "Typesetting…"),
+                ),
+            side === "over" &&
+              h.section
+                .key("notes-over")
+                .id("notes-list")
+                .class("absolute inset-y-0 right-0 z-4 flex w-88 max-w-full flex-col border-l border-line bg-base shadow-float max-tablet:w-full")
+                .attr("aria-label", "Notes")
+                .children(h.div.class("border-b border-line bg-surface").children(header(true)), h.div.class("min-h-0 flex-1 overflow-y-auto p-3").attrs({ tabindex: "0", role: "group", "aria-label": "List of notes" }).children(rail("all"))),
+          ),
+        lane &&
+          h.div
+            .key("notes-divider-wrap")
+            .class("absolute inset-y-0 z-3 flex")
+            .style({ right: `${h.props.notesWidth - 1}px` })
+            .children(
+              Divider(h, {
+                key: "notes-divider",
+                props: {
+                  name: "Resize paper and notes",
+                  pane: "Notes",
+                  controls: "notes",
+                  value: h.props.notesWidth,
+                  min: limits.notes.min,
+                  max: limits.notes.max,
+                  normal: limits.notes.normal,
+                  total: h.props.total,
+                  after: true,
+                  collapsible: true,
+                },
+                onEmit: { Resized: ({ value, done }) => Message.Width({ value, done }), Collapsed: () => Message.CloseNotes() },
+              }),
+            ),
+      ),
       h.props.problemsOpen && snap.problems.length > 0 && problemList(h, { studio, snap, onPick: (index) => Message.PickProblem({ index }), onClose: Message.CloseProblems() }),
       m.deciding &&
         decideAll(h, {

@@ -120,7 +120,8 @@ export async function exportProject(s: ProjectSession, entry: string, view: View
     worker = new CompilerBridge((m) => {
       if (m.type === "page") m.bitmap.close()
       if (m.type === "failed") reject(Error(m.message))
-      if (m.type === "layout" && !m.ok) reject(Error(m.problems[0]?.message ?? "Compilation failed"))
+      if (m.type === "layout" && !m.ok)
+        reject(Error(m.problems.find((p) => p.severity === "error")?.message ?? m.problems[0]?.message ?? "Compilation failed"))
       if (m.type === "done") resolve()
     }, entry)
     deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })

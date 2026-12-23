@@ -42,10 +42,13 @@ const field = StateField.define<DecorationSet>({
   update(value, tr) {
     for (const effect of tr.effects) {
       if (!effect.is(setCursors)) continue
+      const len = tr.state.doc.length
       const marks = effect.value.flatMap((c) => {
-        const from = Math.min(c.anchor, c.head)
-        const to = Math.max(c.anchor, c.head)
-        const caret = Decoration.widget({ widget: new Caret(c.name, c.color, c.head), side: 1 }).range(c.head)
+        const anchor = Math.min(Math.max(0, c.anchor), len)
+        const head = Math.min(Math.max(0, c.head), len)
+        const from = Math.min(anchor, head)
+        const to = Math.max(anchor, head)
+        const caret = Decoration.widget({ widget: new Caret(c.name, c.color, head), side: 1 }).range(head)
         return from === to ? [caret] : [Decoration.mark({ class: `cm-remote-selection who-${c.color}` }).range(from, to), caret]
       })
       return Decoration.set(marks, true)

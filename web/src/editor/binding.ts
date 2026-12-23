@@ -121,7 +121,14 @@ function textRuns(text: LoroText): TextRun[] {
  * Returns the desired cursor offset in Loro UTF-16 coordinates if the editor text
  * needs reconciliation (e.g. when deleted text was kept as a `del` mark).
  */
-export function applySuggestedChangesToLoro(text: LoroText, changes: ChangeSet, author: string, now = Date.now(), loroBefore = text.toString()): number | undefined {
+export function applySuggestedChangesToLoro(
+  text: LoroText,
+  changes: ChangeSet,
+  author: string,
+  now = Date.now(),
+  loroBefore = text.toString(),
+  forwardDelete = false,
+): number | undefined {
   const useCrlf = loroBefore.includes("\r\n")
   let shift = 0
   let desiredCursor: number | undefined
@@ -165,9 +172,11 @@ export function applySuggestedChangesToLoro(text: LoroText, changes: ChangeSet, 
         }
       }
       if (keptAfterFrom > 0) {
-        // Place replacement insertion after the kept `del` text; for pure deletion, put cursor before it.
+        // Place replacement insertion after the kept `del` text; for pure deletion,
+        // advance past kept `del` text on forward delete so the caret doesn't get stuck,
+        // and place it before the kept `del` text on backward delete.
         insertAt = loroFrom + keptAfterFrom
-        desiredCursor = insert.length > 0 ? insertAt + insert.length : loroFrom
+        desiredCursor = insert.length > 0 ? insertAt + insert.length : forwardDelete ? insertAt : loroFrom
       }
     }
 
@@ -201,6 +210,8 @@ export function applySuggestedChangesToLoro(text: LoroText, changes: ChangeSet, 
 let bindings = 0
 
 export interface BindingOptions {
+  /** Existing UndoManager to reuse (resumed on bind, paused on destroy instead of freed). */
+  undoManager?: UndoManager
   /** Returns the author ID when suggesting mode is active, or undefined for direct editing. */
   suggesting?: () => string | undefined
   /** Called whenever Loro text or marks change for this file. */
@@ -232,12 +243,16 @@ function changesFor(batch: LoroEventBatch, text: LoroText): ChangeSpec[] {
 
 export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Binding {
   const origin = `cm:${++bindings}`
+  const ownedManager = !options?.undoManager
   // File tree changes are not undone from the editor.
-  const manager = new UndoManager(doc, {
-    mergeInterval: 600,
-    maxUndoSteps: 500,
-    excludeOriginPrefixes: [TREE_ORIGIN, "decision", "comment", "boundary"],
-  })
+  const manager =
+    options?.undoManager ??
+    new UndoManager(doc, {
+      mergeInterval: 600,
+      maxUndoSteps: 500,
+      excludeOriginPrefixes: [TREE_ORIGIN, "decision", "comment", "boundary"],
+    })
+  if (manager.isPaused()) manager.resume()
   let view: EditorView | undefined
   let selection: { anchor: Cursor | undefined; head: Cursor | undefined } = { anchor: undefined, head: undefined }
 
@@ -286,7 +301,7 @@ export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Bi
           for (const tr of update.transactions) {
             if (!tr.docChanged || tr.annotation(fromLoro)) continue
             if (suggestAuthor) {
-              desiredCursor = applySuggestedChangesToLoro(text, tr.changes, suggestAuthor, Date.now(), loroNow)
+              desiredCursor = applySuggestedChangesToLoro(text, tr.changes, suggestAuthor, Date.now(), loroNow, tr.isUserEvent("delete.forward"))
             } else {
               applyChangesToLoro(text, tr.changes, loroNow)
             }
@@ -325,7 +340,8 @@ export function bind(doc: LoroDoc, text: LoroText, options?: BindingOptions): Bi
       },
       destroy(): void {
         unsubscribe()
-        manager.free()
+        if (ownedManager) manager.free()
+        else manager.pause()
         view = undefined
       },
     }
