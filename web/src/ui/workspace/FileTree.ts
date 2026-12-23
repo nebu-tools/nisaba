@@ -33,6 +33,7 @@ const Message = UiSchema.TaggedEnum({
   Activate: { row: RowSchema },
   Menu: { row: Schema.NullOr(RowSchema) },
   Picked: { value: Schema.String },
+  Close: {},
   Header: { value: Schema.String },
   Rename: { row: RowSchema },
   RenameTyped: { value: Schema.String },
@@ -107,7 +108,7 @@ export const FileTree = Html.component({
     over: Schema.Boolean,
   }),
   message: Message,
-  events: UiSchema.TaggedEnum({ OpenFile: { id: Schema.String, focus: Schema.Boolean }, Entry: { path: Schema.String, asDefault: Schema.Boolean } }),
+  events: UiSchema.TaggedEnum({ Closed: {}, OpenFile: { id: Schema.String, focus: Schema.Boolean }, Entry: { path: Schema.String, asDefault: Schema.Boolean } }),
 }).make({
   init: () => ({ closed: [], focused: "", typed: { text: "", at: 0 }, menu: null, renaming: null, open: null, error: null, busy: false, over: false }),
   subscriptions: ({ props, model }) =>
@@ -182,6 +183,7 @@ export const FileTree = Html.component({
       }
       return next
     },
+    Close: ($) => $.evolve({}).emit({ _tag: "Closed" }),
     Header: ($, { value }) => {
       const folder = targetFolder($.props.snap, $.model.focused)
       const next = $.evolve({ error: null })
@@ -397,6 +399,7 @@ export const FileTree = Html.component({
             },
             onEmit: { Picked: ({ value }) => Message.Header({ value }) },
           }),
+          iconButton(h, { icon: "close", label: "Close files", shortcut: "Mod+B", onPress: Message.Close() }),
         ),
       (m.over || m.busy) &&
         h.p

@@ -159,7 +159,7 @@
   [data-scene] { position: relative; display: flex; align-items: flex-start; }
   [data-paper-lane] { min-width: 0; flex: 1; overflow-x: auto; }
   [data-note-lane] { position: relative; }
-  [data-desk]:has([data-paper-lane]:not([hidden])) [data-note-id] {
+  [data-desk]:has([data-paper-lane]:not([hidden])) [data-placed-notes] [data-note-id] {
     position: absolute; inset-inline: 0; top: var(--note-y, 0);
   }
   [data-tie] { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
@@ -168,6 +168,8 @@
   .page-text { color: transparent; user-select: text; cursor: text; }
   .page-text span { position: absolute; white-space: pre; transform-origin: 0 0; }
   .page-text ::selection { background: rgb(42 63 152 / 25%); }
+  .cm-remote-caret, .cm-remote-name { user-select: none; }
+  .cm-remote-name::before { content: attr(data-name); }
   .cm-remote-caret { position: relative; border-inline-start: 2px solid var(--color-accent); }
   .cm-remote-name { position: absolute; bottom: 100%; left: 0; white-space: nowrap; background: var(--color-accent); color: var(--color-accent-ink); }
   .cm-remote-name-left { right: 0; left: auto; }
@@ -192,12 +194,14 @@
   @keyframes jump { to { opacity: 0; } }
   [data-tie] path { stroke-width: 1.5; stroke-linejoin: round; }
 
-  .page-marks [data-mark] { position: absolute; }
+  .page-marks [data-mark] { position: absolute; box-sizing: border-box; }
   [data-kind="comment"] { background: rgb(251 235 184 / 0.75); border-bottom: 2px dotted #A87A0C; }
   [data-kind="ins"] { background: rgb(211 238 234 / 0.8); border-bottom: 2px solid #0B5F5A; }
-  [data-kind="del"] { background: linear-gradient(#9E2438, #9E2438) center / 100% 1.5px no-repeat, rgb(249 223 226 / 0.8); }
+  [data-kind="del"] { background: rgb(249 223 226 / 0.8); }
+  .text-view [data-kind="del"] { text-decoration: line-through #9E2438; }
+  .page-marks [data-kind="del"] { border-bottom: 2px dashed #9E2438; }
   [data-kind="linked"] { background: rgb(211 220 250 / 0.8); }
-  .page-marks [data-mark][data-active] { background-color: #FBD96B; border-bottom: 2px solid #A87A0C; }
+  .page-marks [data-mark][data-active] { background-color: #FBD96B; }
 }
 @media (prefers-color-scheme: dark) { :root[data-dim-pages]:not([data-theme]) .page { filter: brightness(0.88); } }
 :root[data-dim-pages][data-theme="dark"] .page { filter: brightness(0.88); }

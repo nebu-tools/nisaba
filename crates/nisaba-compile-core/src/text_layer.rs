@@ -615,6 +615,27 @@ pub(crate) fn range_rects(
     merge_line_rects(raw)
 }
 
+/// Extra bottom padding in pt added to highlight rectangles so underlines
+/// and bottom borders sit cleanly below the baseline and glyph descenders.
+const HIGHLIGHT_BOTTOM_PAD_PT: f64 = 0.5;
+
+/// Returns the local vertical `(top, bottom)` highlight box relative to a
+/// `TextItem`'s baseline (`0.0`, Y-down), covering the full typographic box
+/// from `-ascender` to `-descender` (using the deeper of typographic and
+/// `hhea` descenders, clamped `<= 0` so `bottom >= baseline`) plus a small
+/// bottom pad so bottom borders never slice through glyphs.
+fn highlight_vertical_bounds(text: &typst::text::TextItem) -> (f64, f64) {
+    let metrics = text.font.metrics();
+    let ascender = metrics.ascender.at(text.size);
+    let typ_desc = metrics.descender.at(text.size);
+    let hhea_desc = text.font.to_em(text.font.ttf().descender()).at(text.size);
+    let descender = typ_desc.min(hhea_desc).min(Abs::zero());
+    let raw_height = (ascender - descender).max(text.size);
+    let top = -ascender.to_pt();
+    let bottom = (top + raw_height.to_pt()).max(-descender.to_pt()) + HIGHLIGHT_BOTTOM_PAD_PT;
+    (top, bottom)
+}
+
 fn search_caret_rect(
     world: &ProjectWorld,
     target_id: FileId,
@@ -639,12 +660,7 @@ fn search_caret_rect(
                 );
             }
             FrameItem::Text(text) => {
-                let metrics = text.font.metrics();
-                let ascender = metrics.ascender.at(text.size);
-                let descender = metrics.descender.at(text.size);
-                let raw_height = (ascender - descender).max(text.size);
-                let top = -ascender.to_pt();
-                let bottom = top + raw_height.to_pt();
+                let (base_top, base_bottom) = highlight_vertical_bounds(text);
                 let mut cursor_x = 0.0_f64;
 
                 for glyph in &text.glyphs {
@@ -662,11 +678,12 @@ fn search_caret_rect(
                             .as_ref()
                             .is_none_or(|(bd, sl, gd, _)| key < (*bd, *sl, *gd))
                         {
+                            let dy = -glyph.y_offset.at(text.size).to_pt();
                             let (x0, y0, x1, y1) = transformed_bbox(
                                 cursor_x,
-                                top,
+                                base_top + dy,
                                 cursor_x + adv.max(1.5),
-                                bottom,
+                                base_bottom + dy,
                                 item_ts,
                             );
                             *best = Some((
@@ -729,15 +746,10 @@ fn collect_range_rects(
                 if text.glyphs.is_empty() {
                     continue;
                 }
-                let metrics = text.font.metrics();
-                let ascender = metrics.ascender.at(text.size);
-                let descender = metrics.descender.at(text.size);
-                let raw_height = (ascender - descender).max(text.size);
-                let top = -ascender.to_pt();
-                let bottom = top + raw_height.to_pt();
+                let (base_top, base_bottom) = highlight_vertical_bounds(text);
 
                 let mut cursor_x = 0.0_f64;
-                let mut active: Option<(f64, f64)> = None;
+                let mut active: Option<(f64, f64, f64, f64)> = None;
                 for glyph in &text.glyphs {
                     let adv = glyph.x_advance.at(text.size).to_pt();
                     let span = glyph.span.0;
@@ -748,17 +760,26 @@ fn collect_range_rects(
                             glyph_byte >= start_byte && glyph_byte < end_byte
                         });
                     if matches {
+                        let dy = -glyph.y_offset.at(text.size).to_pt();
+                        let g_top = base_top + dy;
+                        let g_bottom = base_bottom + dy;
                         match &mut active {
-                            Some((_, gx1)) => *gx1 = cursor_x + adv,
-                            None => active = Some((cursor_x, cursor_x + adv)),
+                            Some((_, gx1, min_t, max_b)) => {
+                                *gx1 = cursor_x + adv;
+                                *min_t = min_t.min(g_top);
+                                *max_b = max_b.max(g_bottom);
+                            }
+                            None => active = Some((cursor_x, cursor_x + adv, g_top, g_bottom)),
                         }
-                    } else if let Some((gx0, gx1)) = active.take() {
-                        push_transformed_rect(page_index, gx0, top, gx1, bottom, item_ts, text_out);
+                    } else if let Some((gx0, gx1, min_t, max_b)) = active.take() {
+                        push_transformed_rect(
+                            page_index, gx0, min_t, gx1, max_b, item_ts, text_out,
+                        );
                     }
                     cursor_x += adv;
                 }
-                if let Some((gx0, gx1)) = active {
-                    push_transformed_rect(page_index, gx0, top, gx1, bottom, item_ts, text_out);
+                if let Some((gx0, gx1, min_t, max_b)) = active {
+                    push_transformed_rect(page_index, gx0, min_t, gx1, max_b, item_ts, text_out);
                 }
             }
             FrameItem::Image(_, size, span) => {
@@ -1314,5 +1335,57 @@ mod tests {
         assert_eq!(span.path, "main.typ");
         assert!(span.start <= para_u16_s + 1, "{span:?}");
         assert!(span.end >= last_u16_e - 1, "{span:?}");
+    }
+
+    #[test]
+    fn range_rects_covers_page_text_vertical_bounds_across_styles() {
+        let mut c = compiler();
+        let src = "\
+#text(font: \"Libertinus Serif\", size: 11pt)[RegularWord _ItalicWord_]
+
+#text(font: \"New Computer Modern\", size: 10pt)[Modernpqgy _ModItalicpqgy_]
+
+#text(font: \"DejaVu Sans Mono\", size: 10pt)[Monopqgy]
+";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let compiled = c.compile();
+        assert!(compiled.ok, "{:?}", compiled.problems);
+
+        let runs = c.page_text(0);
+        for needle in [
+            "RegularWord",
+            "ItalicWord",
+            "Modernpqgy",
+            "ModItalicpqgy",
+            "Monopqgy",
+        ] {
+            let start_b = src.find(needle).unwrap();
+            let start_u16 = src[..start_b].encode_utf16().count();
+            let end_u16 = src[..start_b + needle.len()].encode_utf16().count();
+            let rects = c.range_rects("main.typ", start_u16, end_u16);
+            assert_eq!(rects.len(), 1, "expected 1 rect for {needle}: {rects:?}");
+            let rect = &rects[0];
+            let run = runs
+                .iter()
+                .find(|r| r.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing page_text run for {needle}: {runs:?}"));
+
+            assert!(
+                (rect.y - run.y).abs() < 1e-2,
+                "{needle}: rect.y ({}) should match run.y ({})",
+                rect.y,
+                run.y
+            );
+            let rect_bottom = rect.y + rect.height;
+            let run_bottom = run.y + run.height;
+            assert!(
+                rect_bottom >= run_bottom + 0.4,
+                "{needle}: rect bottom ({rect_bottom}) should clear run bottom ({run_bottom}) below baseline"
+            );
+            assert!(
+                rect_bottom <= run_bottom + 3.0,
+                "{needle}: rect bottom ({rect_bottom}) should stay tight relative to run bottom ({run_bottom})"
+            );
+        }
     }
 }

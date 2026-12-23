@@ -428,10 +428,15 @@ export const MenuButton = Html.component({
             m.popup(h.div.class(popup, "min-w-44 max-w-80 max-h-[min(24rem,var(--available-height))] overflow-y-auto")).children(
               p.items.flatMap((i) => [
                 i.line && m.separator(h.div.key("line-" + i.value).class("my-1 border-t border-line")),
-                m.item({ element: h.div.class(row, i.danger && "text-bad"), value: i.value }).children(
+                m.item({
+                  element: h.div.class(row, i.danger && "text-bad").attrs({
+                    "aria-label": i.label,
+                    "aria-description": [i.on && "On", i.hint].filter(Boolean).join(". ") || undefined,
+                  }),
+                  value: i.value,
+                }).children(
                   i.on !== undefined && h.span.class("w-4 shrink-0").children(i.on && icon(h, "check")),
                   h.span.class("min-w-0 flex-1 break-words").children(i.label),
-                  i.on && h.span.class("sr-only").children(", on"),
                   i.hint && h.span.class("shrink-0 pl-4 text-note text-ink-3").children(i.hint),
                 ),
               ]),

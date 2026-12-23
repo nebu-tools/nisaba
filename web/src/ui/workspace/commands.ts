@@ -41,12 +41,12 @@ const table = [
   { id: "comment", label: "Comment on the selection", group: "Review", keys: "Alt+Shift+C", needs: "comment" },
   { id: "next-note", label: "Next note", group: "Review", keys: "Alt+Shift+N" },
   { id: "previous-note", label: "Previous note", group: "Review", keys: "Alt+Shift+B" },
-  { id: "undo-decision", label: "Undo the last decision", group: "Review", keys: "Alt+Shift+Z", needs: "comment" },
+  { id: "undo-decision", label: "Undo the last decision", group: "Review", keys: "Alt+Shift+Z", needs: "edit" },
   { id: "mode", label: "Switch between Editing and Suggesting", group: "Write", keys: "Alt+Shift+S", needs: "edit" },
   { id: "format", label: "Format the file", group: "Write", keys: "Alt+Shift+F", needs: "edit" },
   { id: "find", label: "Find in the file", group: "Write" },
   { id: "goto-line", label: "Go to line", group: "Write" },
-  { id: "save-state", label: "Say whether everything is saved", group: "Project", keys: "Mod+S" },
+  { id: "save-state", label: "Check save status", group: "Project", keys: "Mod+S" },
   { id: "export", label: "Export", group: "Project", keys: "Mod+Shift+D" },
   { id: "share", label: "Share", group: "Project" },
   { id: "history", label: "History", group: "Project" },
@@ -60,17 +60,24 @@ const table = [
 export type CommandId = (typeof table)[number]["id"]
 export const commands: readonly (Row & { readonly id: CommandId })[] = table
 
+export interface CommandAccess {
+  editable: boolean
+  commentable: boolean
+  owner: boolean
+}
+export const availableCommands = (access: CommandAccess) =>
+  commands.filter(({ needs }) => needs === "edit" ? access.editable : needs === "comment" ? access.commentable : needs === "own" ? access.owner : true)
+
 /** Keys that work while a note has the focus, outside a text field. */
-export const noteKeys = [
+export const noteKeys = ({ editable, commentable }: CommandAccess): readonly (readonly [string, string])[] => [
   ["J", "Next note"],
   ["K", "Previous note"],
   ["Enter", "Go to the passage"],
-  ["R", "Reply"],
-  ["E", "Resolve or reopen"],
-  ["A", "Accept"],
-  ["X", "Reject"],
+  ...(commentable ? [["R", "Reply"], ["E", "Resolve or reopen"]] as const : []),
+  ...(editable ? [["A", "Accept"]] as const : []),
+  ...(commentable ? [["X", editable ? "Reject or withdraw" : "Withdraw"]] as const : []),
   ["S", "Show source"],
-] as const
+]
 export const paperKeys = [
   ["+", "Larger"],
   ["-", "Smaller"],

@@ -106,6 +106,7 @@ export class StudioSession {
   }
   private changed = () => this.emit({ type: "changed" })
   private failed = (e: unknown) => {
+    if (/^(?:Error: )*(?:Cancelled|Stale layout)$/.test(String(e))) return
     if (!this.lifetime.signal.aborted) this.emit({ type: "error", message: String(e) })
   }
   get status() {

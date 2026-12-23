@@ -1355,6 +1355,10 @@ pub(crate) fn reading_blocks(
         extractor.finish_frame(frame);
     }
     extractor.resolve_links();
+    // Floating figures/tables placed at the top of page N+1 can close before a
+    // paragraph that started on page N finishes; stably sort by page so page
+    // markers stay monotonically non-decreasing while preserving intra-page order.
+    extractor.blocks.sort_by_key(|b| b.page);
     extractor.blocks
 }
 
@@ -1557,6 +1561,64 @@ Body text#footnote[Footnote detail.].
     fn returns_empty_before_first_compile() {
         let c = compiler();
         assert!(c.reading_blocks().is_empty());
+    }
+
+    #[test]
+    fn floating_figures_keep_reading_blocks_in_monotonic_page_order() {
+        let mut c = compiler();
+        let filler =
+            "Spatial kernel estimation balances variance and bias across irregular observations. ";
+        let long_para = filler.repeat(32);
+        let src = format!(
+            "\
+#set page(width: 320pt, height: 260pt, margin: 24pt)
+#set figure(placement: auto)
+
+= Floating Layout Test
+
+{long_para}
+
+#figure(
+  rect(width: 180pt, height: 80pt, fill: luma(220)),
+  placement: top,
+  caption: [Floating top figure one],
+)
+
+{long_para}
+
+#figure(
+  table(
+    columns: 2,
+    table.header([Metric], [Score]),
+    [Accuracy], [0.95],
+  ),
+  placement: auto,
+  caption: [Floating table two],
+)
+
+{long_para}
+"
+        );
+        c.write("main.typ", FileContents::Text(src));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+        assert!(
+            res.pages.len() >= 3,
+            "expected multi-page document, got {} pages",
+            res.pages.len()
+        );
+
+        let blocks = c.reading_blocks();
+        assert!(!blocks.is_empty());
+        assert!(
+            blocks.windows(2).all(|w| w[0].page <= w[1].page),
+            "reading block pages jumped backwards: {:?}",
+            blocks.iter().map(|b| (&b.kind, b.page)).collect::<Vec<_>>()
+        );
+        let all_text: String = blocks.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(all_text.contains("Floating top figure one"));
+        assert!(all_text.contains("Floating table two"));
+        assert!(blocks.iter().any(|b| b.kind == "table"));
     }
 
     #[test]

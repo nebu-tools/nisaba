@@ -551,3 +551,127 @@ async fn symlink_inside_linked_dir_is_rejected_on_reconcile_and_materialize() {
     .expect_err("linked disk_path must be refused when projects_root is None");
     assert!(none_err.contains("projects-root"), "{none_err}");
 }
+
+#[tokio::test]
+async fn creating_project_with_existing_disk_path_seeds_from_disk_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let papers_root = tempfile::tempdir().unwrap();
+    let linked_dir = papers_root.path().join("papers");
+    let manuscript_dir = linked_dir.join("01-jet-sheaf-atlas/manuscript");
+    std::fs::create_dir_all(&manuscript_dir).unwrap();
+    std::fs::create_dir_all(linked_dir.join(".git")).unwrap();
+
+    let real_text = "= Jet Sheaf Atlas\n\nReal manuscript content that must never be clobbered.\n";
+    let main_file = manuscript_dir.join("main.typ");
+    std::fs::write(&main_file, real_text).unwrap();
+    std::fs::write(manuscript_dir.join("fig.png"), DOT).unwrap();
+    std::fs::write(linked_dir.join(".DS_Store"), b"junk").unwrap();
+    std::fs::write(linked_dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+    let server = Server::start_with(
+        dir.path(),
+        &["--projects-root", papers_root.path().to_str().unwrap()],
+    );
+    let base = &server.base;
+    let (client, _cookie) = sign_up(base).await;
+
+    // Create a project linked to the pre-populated directory without supplying `files`.
+    let res = client
+        .post(format!("{base}/api/projects"))
+        .json(&json!({
+            "name": "Jet Sheaf Atlas",
+            "entrypoint": "01-jet-sheaf-atlas/manuscript/main.typ",
+            "disk_path": "papers"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "{}", res.text().await.unwrap());
+    let created: Value = res.json().await.unwrap();
+    let project_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created["entrypoint"],
+        "01-jet-sheaf-atlas/manuscript/main.typ"
+    );
+    assert_eq!(created["disk_status"]["linked"], true);
+    assert_eq!(created["disk_status"]["in_sync"], true);
+    assert_eq!(created["disk_status"]["change_count"], 0);
+
+    // Disk file must remain intact (never overwritten with "= Untitled").
+    assert_eq!(std::fs::read_to_string(&main_file).unwrap(), real_text);
+
+    // Loro document must be seeded directly from the existing disk files, ignoring .git/.DS_Store.
+    let files: Vec<Value> = client
+        .get(format!("{base}/api/projects/{project_id}/files"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seeded_main = files
+        .iter()
+        .find(|f| f["path"] == "01-jet-sheaf-atlas/manuscript/main.typ")
+        .expect("seeded main.typ missing from Loro doc");
+    assert_eq!(seeded_main["text"], real_text);
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"] == "01-jet-sheaf-atlas/manuscript/fig.png" && f["hash"].is_string())
+    );
+    assert!(!files.iter().any(|f| f["path"] == ".DS_Store"));
+    assert!(
+        !files
+            .iter()
+            .any(|f| f["path"].as_str().unwrap().starts_with(".git"))
+    );
+
+    let status: Value = client
+        .get(format!("{base}/api/projects/{project_id}/disk/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["in_sync"], true);
+
+    // Default entrypoint selection prefers main.typ when present, otherwise first .typ file.
+    let with_main = papers_root.path().join("with-main");
+    std::fs::create_dir_all(&with_main).unwrap();
+    std::fs::write(with_main.join("alpha.typ"), "= Alpha\n").unwrap();
+    std::fs::write(with_main.join("main.typ"), "= Main\n").unwrap();
+    let res_main: Value = client
+        .post(format!("{base}/api/projects"))
+        .json(&json!({"name": "With Main", "disk_path": "with-main"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_main["entrypoint"], "main.typ");
+    assert_eq!(
+        std::fs::read_to_string(with_main.join("main.typ")).unwrap(),
+        "= Main\n"
+    );
+
+    let no_main = papers_root.path().join("no-main");
+    std::fs::create_dir_all(&no_main).unwrap();
+    std::fs::write(no_main.join("beta.typ"), "= Beta\n").unwrap();
+    std::fs::write(no_main.join("alpha.typ"), "= Alpha\n").unwrap();
+    let res_first: Value = client
+        .post(format!("{base}/api/projects"))
+        .json(&json!({"name": "No Main", "disk_path": "no-main"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_first["entrypoint"], "alpha.typ");
+    assert_eq!(
+        std::fs::read_to_string(no_main.join("alpha.typ")).unwrap(),
+        "= Alpha\n"
+    );
+}

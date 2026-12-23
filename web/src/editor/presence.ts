@@ -18,7 +18,8 @@ class Caret extends WidgetType {
     caret.setAttribute("aria-hidden", "true")
     const label = document.createElement("span")
     label.className = "cm-remote-name"
-    label.textContent = this.name
+    label.setAttribute("aria-hidden", "true")
+    label.dataset.name = this.name
     caret.append(label)
     // A name that would run past the right edge of the text hangs to the left of its caret.
     view.requestMeasure({

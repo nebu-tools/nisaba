@@ -27,7 +27,7 @@ use crate::api::{
     DiskChangeKind, DiskFileChange, DiskResolution, DiskResolutionAction, DiskStatus, DiskSummary,
     FileEntry,
 };
-use crate::project::{self, FILES};
+use crate::project::{self, FILES, NewFile};
 use crate::store::{Store, hex, new_id};
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".nisaba"];
@@ -527,6 +527,73 @@ fn scan_dir(root: &Path, current: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
             }
         }
     }
+}
+
+/// Initial files discovered in an existing linked directory on disk.
+pub struct ScannedWorkspace {
+    pub files: Vec<NewFile>,
+    pub assets: Vec<Vec<u8>>,
+    pub default_entrypoint: Option<String>,
+}
+
+/// Scans an existing validated `disk_path` directory (symlink-safe, ignoring
+/// `.git`, `target`, `node_modules`, `.nisaba`, `.DS_Store`, `Thumbs.db`) to
+/// seed a newly created project without overwriting existing files on disk.
+pub fn scan_existing_files(
+    projects_root: Option<&Path>,
+    disk_path: &str,
+) -> Result<ScannedWorkspace, String> {
+    let Some(dir_canon) =
+        ensure_canonical_project_dir(Path::new(disk_path), projects_root, true, false)?
+    else {
+        return Ok(ScannedWorkspace {
+            files: Vec::new(),
+            assets: Vec::new(),
+            default_entrypoint: None,
+        });
+    };
+    if !dir_canon.is_dir() {
+        return Err("disk_path exists and is not a directory".into());
+    }
+    let disk_files = scan_disk(&dir_canon);
+    let mut files = Vec::with_capacity(disk_files.len());
+    let mut assets = Vec::new();
+    let mut has_main_typ = false;
+    let mut first_typ: Option<String> = None;
+
+    for (path, bytes) in disk_files {
+        if path == "main.typ" {
+            has_main_typ = true;
+        }
+        if first_typ.is_none()
+            && Path::new(&path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+        {
+            first_typ = Some(path.clone());
+        }
+        let treat_as_text = is_text_extension(&path) && std::str::from_utf8(&bytes).is_ok();
+        if treat_as_text {
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            files.push(NewFile::Text { path, text });
+        } else {
+            let hash = sha256_hex(&bytes);
+            files.push(NewFile::Asset { path, hash });
+            assets.push(bytes);
+        }
+    }
+
+    let default_entrypoint = if has_main_typ {
+        Some("main.typ".into())
+    } else {
+        first_typ
+    };
+
+    Ok(ScannedWorkspace {
+        files,
+        assets,
+        default_entrypoint,
+    })
 }
 
 /// Compares live Loro files with the project's workspace directory on disk.

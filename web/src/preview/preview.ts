@@ -134,6 +134,7 @@ export class Preview {
     this.label.className = "last-good note"
     this.label.textContent = "Showing the last version without errors."
     this.label.hidden = true
+    this.label.setAttribute("aria-hidden", "true")
     pane.append(this.label)
     // A pane that changed its width shows pages drawn for the old width: draw the visible ones again.
 
@@ -166,6 +167,7 @@ export class Preview {
     const dimmed = this.pages.length > 0 && (this.compileFailed || this.previewFailed)
     this.pane.classList.toggle("dimmed", dimmed)
     this.label.hidden = !dimmed
+    this.label.setAttribute("aria-hidden", String(!dimmed))
   }
 
   /** Call after any change to the document. */

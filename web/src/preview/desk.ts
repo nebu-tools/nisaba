@@ -4,15 +4,15 @@ import { delegateMarks, selectionPoints, SelectionAnchor } from "./selection"
 import type { Preview } from "./preview"
 import type { ReadingBlock, SourceRange } from "../compiler/protocol"
 
-export function placeNotes(notes: readonly { anchor: number; height: number }[], active = -1) {
+export function placeNotes(notes: readonly { anchor: number; height: number }[], active = -1, minTop = 0) {
   if (!notes.length) return []
   const y: number[] = []
   let k = active >= 0 && active < notes.length ? active : 0
   y[k] = notes[k]!.anchor
   for (let i = k - 1; i >= 0; i--) y[i] = Math.min(notes[i]!.anchor, y[i + 1]! - 8 - notes[i]!.height)
-  if (y[0]! < 0) {
+  if (y[0]! < minTop) {
     k = 0
-    y[0] = 0
+    y[0] = minTop
   }
   for (let i = k + 1; i < notes.length; i++) y[i] = Math.max(notes[i]!.anchor, y[i - 1]! + notes[i - 1]!.height + 8)
   return y
@@ -39,7 +39,8 @@ export class ReviewDesk {
   private zoom = 1
   private lastRects: MarkRect[] = []
   private mode = "pages"
-  private cards = new Set<HTMLElement>()
+  private membership = new MutationObserver(() => this.schedule())
+  private observed = new Set<HTMLElement>()
   private previous: { id: string; top: number } | undefined
   private hit = (event: MouseEvent) => {
     const el = (event.target as Element)?.closest<HTMLElement>(".page")
@@ -59,6 +60,7 @@ export class ReviewDesk {
     this.gesture = delegateMarks(paperLane, this.hit, (ids) => emit({ type: "marks", ids }))
     this.resize.observe(paperLane)
     this.resize.observe(noteLane)
+    this.membership.observe(noteLane, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-note-id"] })
     paperLane.addEventListener("scroll", this.schedule, { signal })
     window.addEventListener(
       "resize",
@@ -136,10 +138,15 @@ export class ReviewDesk {
     const first = new Map<string, DOMRect>()
     for (const mark of paperLane.querySelectorAll<HTMLElement>("[data-mark]"))
       if (!first.has(mark.dataset.mark!)) first.set(mark.dataset.mark!, mark.getBoundingClientRect())
-    const cards = new Set(noteLane.querySelectorAll<HTMLElement>("[data-note-id]"))
-    for (const old of this.cards) if (!cards.has(old)) this.resize.unobserve(old)
+    const loose = noteLane.querySelector<HTMLElement>("[data-loose-notes]")
+    const cards = noteLane.querySelectorAll<HTMLElement>("[data-placed-notes] [data-note-id]")
+    const observed = new Set(cards)
+    if (loose) observed.add(loose)
+    for (const old of this.observed) if (!observed.has(old)) this.resize.unobserve(old)
+    for (const node of observed) if (!this.observed.has(node)) this.resize.observe(node, { box: "border-box" })
+    this.observed = observed
+    const minTop = loose ? loose.getBoundingClientRect().bottom - origin.top + 8 : 0
     const list = Array.from(cards, (card) => {
-      if (!this.cards.has(card)) this.resize.observe(card)
       const id = card.dataset.noteId!,
         rect = first.get(id)
       return {
@@ -150,10 +157,9 @@ export class ReviewDesk {
         anchor: rect ? rect.top - origin.top - 4 : paper.bottom - origin.top,
       }
     }).sort((a, b) => a.anchor - b.anchor || (a.rect?.left ?? 0) - (b.rect?.left ?? 0) || a.id.localeCompare(b.id))
-    this.cards = cards
     const k = list.findIndex((n) => n.id === this.active)
-    const y = placeNotes(list, k)
-    const h = Math.max(paper.bottom - origin.top, list.length ? y.at(-1)! + list.at(-1)!.height + 24 : 0)
+    const y = placeNotes(list, k, minTop)
+    const h = Math.max(minTop, paper.bottom - origin.top, list.length ? y.at(-1)! + list.at(-1)!.height + 24 : 0)
     const before = scroll.scrollTop
     scene.style.height = this.mode === "pages" ? h + "px" : ""
     list.forEach(({ card }, i) => card.style.setProperty("--note-y", this.mode === "pages" ? y[i] + "px" : "0px"))
@@ -161,14 +167,15 @@ export class ReviewDesk {
     const r = list[k]?.rect
     if (this.mode === "pages" && r) {
       const edge = paper.right - origin.left,
-        mid = r.top + r.height / 2 - origin.top
-      for (const [d, color] of [
-        [`M${r.right - origin.left} ${mid}H${edge}`, "#2A3F98"],
-        [`M${edge} ${mid}L${notes.left - origin.left} ${y[k]! + 14}`, "var(--color-accent)"],
+        bottom = r.bottom - origin.top + 1
+      for (const [d, color, opacity] of [
+        [`M${r.right - origin.left} ${bottom}H${edge}`, "#2A3F98", "0.25"],
+        [`M${edge} ${bottom}L${notes.left - origin.left} ${y[k]! + 14}`, "var(--color-accent)", "1"],
       ] as const) {
         const path = document.createElementNS("http://www.w3.org/2000/svg", "path")
         path.setAttribute("d", d)
         path.setAttribute("stroke", color)
+        path.setAttribute("stroke-opacity", opacity)
         path.setAttribute("fill", "none")
         tie.append(path)
       }
@@ -179,6 +186,7 @@ export class ReviewDesk {
   destroy() {
     this.cleanup.abort()
     this.gesture.destroy()
+    this.membership.disconnect()
     this.resize.disconnect()
     cancelAnimationFrame(this.frame)
   }

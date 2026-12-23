@@ -528,6 +528,7 @@ export const ReviewDesk = Html.component({
         ),
       studio.commentable &&
         m.hint &&
+        !text &&
         !bare &&
         h.div
           .class("flex shrink-0 items-center gap-2 border-b border-line bg-accent-soft py-0.5 pr-1 pl-3 text-note")
@@ -541,7 +542,6 @@ export const ReviewDesk = Html.component({
           .attr("role", "status")
           .children(h.p.class("flex-1").children("This manuscript was deleted, or never existed."), button(h, { label: "Choose another", small: true, onPress: Message.Issue({ id: "typeset" }) })),
       c?.open && !inBlock && !onPage && h.div.class("shrink-0 border-b border-line bg-base p-3").children(h.div.class("mx-auto max-w-xl").children(composer())),
-      lane && looseCount > 0 && h.div.class("flex shrink-0 justify-end border-b border-line bg-base").children(h.div.class("max-h-56 overflow-y-auto px-3 pt-1").style({ width: `${h.props.notesWidth}px` }).children(rail("loose"))),
       h.div
         .class("relative flex min-h-0 flex-1")
         .onMount(deskWatch(studio)({ revision: 0 }).pipe(Mount.map((event) => Message.Watch({ event }))))
@@ -563,7 +563,7 @@ export const ReviewDesk = Html.component({
                 .class("min-h-full")
                 .attr("data-scene", "")
                 .children(
-                  h.div.key("paper-lane").class("self-stretch px-6 py-6 max-tablet:px-2").attrs({ "data-paper-lane": "", tabindex: "0" }),
+                  h.div.key("paper-lane").class("px-6 py-6 max-tablet:px-2").attrs({ "data-paper-lane": "", tabindex: "0" }),
                   text &&
                     h.div
                       .key("text-lane")
@@ -599,9 +599,10 @@ export const ReviewDesk = Html.component({
                     .style({ width: `${h.props.notesWidth}px` })
                     .children(
                       lane &&
-                        (text
-                          ? h.div.class("p-3").children(rail("placed"))
-                          : h.div.class("relative mx-3 h-full").children(rail("placed"))),
+                        h.div.class("relative mx-3", text && "py-3").children(
+                          looseCount > 0 && h.div.attr("data-loose-notes", "").class("flow-root pt-1").children(rail("loose")),
+                          h.div.attr("data-placed-notes", "").children(rail("placed")),
+                        ),
                       lane &&
                         !visible(notes.placed, m.shown).length &&
                         looseCount === 0 &&

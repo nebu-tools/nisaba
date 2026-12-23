@@ -125,16 +125,34 @@ pub async fn create(
             }
         }
     }
-    let entrypoint = match body.entrypoint {
-        Some(raw) => project::check_path(&raw).map_err(|why| Fail::field("entrypoint", why))?,
-        None => first_typ.unwrap_or_else(|| "main.typ".into()),
-    };
     let disk_path = match body.disk_path {
         Some(raw) if !raw.trim().is_empty() => Some(
             workspace_disk::validate_disk_path(app.projects_root(), &raw)
                 .map_err(|why| Fail::field("disk_path", why))?,
         ),
         _ => None,
+    };
+    let mut scanned_entrypoint: Option<String> = None;
+    if files.is_empty()
+        && let Some(ref dp) = disk_path
+    {
+        let projects_root = app.projects_root().map(std::path::Path::to_path_buf);
+        let dp_owned = dp.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
+            workspace_disk::scan_existing_files(projects_root.as_deref(), &dp_owned)
+        })
+        .await
+        .map_err(Fail::internal)?
+        .map_err(|why| Fail::field("disk_path", why))?;
+        files = scanned.files;
+        assets = scanned.assets;
+        scanned_entrypoint = scanned.default_entrypoint;
+    }
+    let entrypoint = match body.entrypoint {
+        Some(raw) => project::check_path(&raw).map_err(|why| Fail::field("entrypoint", why))?,
+        None => first_typ
+            .or(scanned_entrypoint)
+            .unwrap_or_else(|| "main.typ".into()),
     };
     if files.is_empty() {
         files.push(NewFile::Text {

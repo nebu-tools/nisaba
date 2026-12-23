@@ -223,8 +223,8 @@ export const HistoryDrawer = Html.component({
                     label: "Show the changes",
                     value: m.against,
                     items: [
-                      { value: "now", label: "From it to now" },
-                      { value: "before", label: "From the version before" },
+                      { value: "now", label: "Compare with current" },
+                      { value: "before", label: "Compare with previous" },
                     ],
                     onPick: (side) => Message.Against({ side }),
                   }),

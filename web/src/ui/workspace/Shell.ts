@@ -242,7 +242,7 @@ export const Shell = Html.component({
       const shown = pane === "files" ? now.files !== "none" : pane === "source" ? now.source : now.notes !== "none"
       // Focus never stays in a pane that is gone, and goes into one that covers the paper.
       if (pane === "source") return next.run(shown ? focusOn("#source-pane .cm-content") : focusOn("#source-toggle|[data-desk]"))
-      if (pane === "files") return next.run(shown ? focusOn("#files-pane [role=treeitem][tabindex='0']|#files-pane button") : focusOn("#files-button|#source-toggle"))
+      if (pane === "files") return next.run(shown ? focusOn("#files-pane [role=treeitem][tabindex='0']|#files-pane button") : focusOn("#files-button|#source-toggle|[data-desk]"))
       return next.run(shown ? focusOn("#notes-heading") : focusOn("[data-desk]"))
     },
     ShowNotes: ($, { open }) => {
@@ -503,7 +503,7 @@ export const Shell = Html.component({
       FileTree(h, {
         key: "tree",
         props: { studio, snap, entrypoint: project.entrypoint, owner: snap.role === "owner", disk: project.disk_status?.linked ?? false },
-        onEmit: { OpenFile: ({ id, focus }) => Message.OpenFile({ id, focus }), Entry: ({ path, asDefault }) => Message.Entry({ path, asDefault }) },
+        onEmit: { Closed: () => Message.Toggle({ pane: "files", open: false }), OpenFile: ({ id, focus }) => Message.OpenFile({ id, focus }), Entry: ({ path, asDefault }) => Message.Entry({ path, asDefault }) },
       }),
       Outline(h, {
         key: "outline",

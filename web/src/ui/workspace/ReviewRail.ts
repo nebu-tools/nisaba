@@ -163,7 +163,7 @@ export const ReviewRail = Html.component({
     const card = (note: Note, o: { quiet?: string } = {}) => {
       const isActive = holds(note, active)
       const own = note.author === me
-      const tab = isActive || note === current
+      const tab = !!o.quiet || isActive || note === current
       const name = nameOf(names, note.author)
       const editing = draft?.id === note.id
       const where = note.place ? `, page ${note.place.page + 1}` : ""
@@ -171,7 +171,7 @@ export const ReviewRail = Html.component({
         button(h, { label, onPress, small: true, variant: more.variant ?? "quiet", ...(more.name ? { name: more.name } : {}) })
           .attr("tabindex", tab ? "0" : "-1")
       const decisions =
-        note.kind !== "comment" && !o.quiet
+        note.kind !== "comment"
           ? own
             ? studio.commentable && [small("Withdraw", Message.Decide({ note, action: "withdraw" }), { name: decisionName("Withdraw", note), variant: "secondary" })]
             : studio.editable && [
@@ -286,7 +286,7 @@ export const ReviewRail = Html.component({
                 small(note.thread.resolved ? "Reopen" : "Resolve", Message.Resolve({ note, resolved: !note.thread.resolved }), {
                   name: `${note.thread.resolved ? "Reopen" : "Resolve"}: ${firstWords(note.thread.quote)}`,
                 }),
-              isActive && !(note.kind === "comment" && note.thread.removed) && small("Show source", Message.ShowSource({ note })),
+              (isActive || o.quiet) && !(note.kind === "comment" && note.thread.removed) && small("Show source", Message.ShowSource({ note })),
               isActive && note.place && small("Back to passage", Message.Activated({ note, scroll: true })),
             ),
         )

@@ -189,7 +189,7 @@ export const Dialogs = Html.component({
         case "disk":
           return DiskReconcileModal(h, { key: "disk", props: { project: { ...project, role: snap.role } }, onEmit: { ...hide, Applied: () => Message.Hide() } })
         case "shortcuts":
-          return shortcutSheet(h, Message.Hide())
+          return shortcutSheet(h, Message.Hide(), { editable: studio.editable, commentable: studio.commentable, owner: snap.role === "owner" })
         case "where":
           return WhereAmI(h, { key: "where", props: { studio, snap, notes, names, cursor, paper: label }, onEmit: { ...hide, Note: ({ id }) => Message.Note({ id }) } })
         case "rename":

@@ -41,7 +41,7 @@ export class CompilerBridge {
     return new Promise((resolve, reject) => {
       if (this.closed || signal?.aborted) return reject(Error("Cancelled"))
       const abort = () => this.pending.get(request)?.(Error("Cancelled"))
-      const timer = setTimeout(abort, 30000)
+      const timer = setTimeout(() => this.pending.get(request)?.(Error("Compiler query timed out")), 30000)
       this.pending.set(request, (r) => {
         clearTimeout(timer)
         signal?.removeEventListener("abort", abort)

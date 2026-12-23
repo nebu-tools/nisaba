@@ -68,15 +68,15 @@ export const liveRegions = <M>(h: Html.H<M>) =>
       h.div.id("live-assertive").attrs({ role: "alert", "aria-live": "assertive", "aria-atomic": "true" }),
     )
 
-/** The one toast stack, bottom left and clear of the notes. */
+/** The one toast stack, bottom right above the status bar. */
 export const withToasts = <M, C extends View.Children<M>>(h: Html.H<M>, content: C) =>
   ToastProvider(h, {
-    props: { limit: 2, swipeDirections: ["left"] },
+    props: { limit: 2, swipeDirections: ["right"] },
     view: (t) =>
       h.div.class("contents").children(
         ...content,
         ToasterRelay(h, {}),
-        t.viewport(h.div.class("fixed bottom-10 left-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 border-0 bg-transparent p-0")).children(
+        t.viewport(h.div.class("fixed bottom-9 right-4 z-50 top-auto left-auto m-0 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 border-0 bg-transparent p-0")).children(
           t.toasts.map((toast) =>
             t
               .root({ element: h.div.class("toast flex items-start gap-2 rounded-note bg-ink px-3 py-2 text-surface shadow-float"), toast })

@@ -8,7 +8,7 @@ import { dialog } from "../shared/controls"
 import { firstWords, visibleText } from "../shared/format"
 import { opaque } from "../shared/opaque"
 import { Picker, search, type Entry } from "../shared/picker"
-import { commands, keyLabel, type CommandId } from "./commands"
+import { availableCommands, keyLabel, type CommandId } from "./commands"
 import { deleted, editVerb, inserted, type Notes, type Snapshot } from "./notes"
 import { outlineOf, type Heading } from "./Outline"
 import { nameOf, NamesSchema } from "./ReviewRail"
@@ -22,9 +22,8 @@ const Message = UiSchema.TaggedEnum({
 })
 /** Commands a person can use now. */
 export function commandEntries(o: { editable: boolean; commentable: boolean; owner: boolean; guest: boolean }): Entry[] {
-  return commands
+  return availableCommands(o)
     .filter((c) => !c.hidden)
-    .filter((c) => (c.needs === "edit" ? o.editable : c.needs === "comment" ? o.commentable : c.needs === "own" ? o.owner : true))
     .filter((c) => !(o.guest && (c.id === "share" || c.id === "leave")))
     .map((c) => ({ value: "command:" + c.id, label: c.label, group: c.group, ...(c.keys ? { hint: keyLabel(c.keys) } : {}) }))
 }
