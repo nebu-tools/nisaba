@@ -77,7 +77,14 @@ impl Store {
     pub fn delete_expired_sessions(&self) -> StoreResult<()> {
         let now = now_secs();
         self.write(|c| {
-            c.execute("DELETE FROM tower_sessions WHERE expiry_date <= ?1", [now])?;
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM tower_sessions WHERE expiry_date <= ?1", [now])?;
+            tx.execute(
+                "DELETE FROM share_guests
+                 WHERE session_id NOT IN (SELECT id FROM tower_sessions)",
+                [],
+            )?;
+            tx.commit()?;
             Ok(())
         })
     }

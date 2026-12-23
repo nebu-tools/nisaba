@@ -675,3 +675,68 @@ async fn creating_project_with_existing_disk_path_seeds_from_disk_without_overwr
         "= Alpha\n"
     );
 }
+
+#[tokio::test]
+async fn disk_path_requires_admin_and_must_be_strict_subdirectory() {
+    let dir = tempfile::tempdir().unwrap();
+    let papers_root = tempfile::tempdir().unwrap();
+    let linked_dir = papers_root.path().join("secret-paper");
+    std::fs::create_dir_all(&linked_dir).unwrap();
+    std::fs::write(linked_dir.join("main.typ"), "= Confidential\n").unwrap();
+
+    let server = Server::start_with(
+        dir.path(),
+        &["--projects-root", papers_root.path().to_str().unwrap()],
+    );
+    let base = &server.base;
+    let (admin, _) = sign_up(base).await;
+
+    // Even an admin cannot link the projects_root directory itself.
+    let root_res = admin
+        .post(format!("{base}/api/projects"))
+        .json(&json!({"name": "Whole Root", "disk_path": "."}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_res.status(), 400);
+    let root_body: Value = root_res.json().await.unwrap();
+    assert_eq!(root_body["code"], "invalid_field");
+    assert_eq!(root_body["field"], "disk_path");
+
+    // Create a regular (non-admin) user.
+    let create_user = admin
+        .post(format!("{base}/api/admin/users"))
+        .json(&json!({
+            "email": "collab@example.org",
+            "name": "Collaborator",
+            "password": PASSWORD
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_user.status(), 201);
+    let (collab, _) = log_in_as(base, "collab@example.org").await;
+
+    // Non-admin cannot link a host directory on project create.
+    let create_res = collab
+        .post(format!("{base}/api/projects"))
+        .json(&json!({"name": "Sneaky", "disk_path": "secret-paper"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), 403);
+    let create_body: Value = create_res.json().await.unwrap();
+    assert_eq!(create_body["code"], "forbidden");
+
+    // Non-admin can create a normal project, but cannot link it to disk_path on update.
+    let proj_id = new_project(&collab, base).await;
+    let patch_res = collab
+        .patch(format!("{base}/api/projects/{proj_id}"))
+        .json(&json!({"disk_path": "secret-paper"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), 403);
+    let patch_body: Value = patch_res.json().await.unwrap();
+    assert_eq!(patch_body["code"], "forbidden");
+}

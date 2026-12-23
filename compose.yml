@@ -4,14 +4,16 @@ services:
     image: nisaba:local
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # Bound to loopback so a VPS reverse proxy (Caddy/nginx/Traefik) is the
+      # only public entry point. Configure your proxy to forward WebSockets on
+      # /sync/ (read timeout >= 60s), allow bodies >= 64M, and rate-limit
+      # /api/login and /api/setup by client IP.
+      - "127.0.0.1:8080:8080"
     environment:
-      # Local development defaults. For production behind a TLS reverse proxy,
-      # replace NISABA_PUBLIC_URL with your https:// origin and remove
-      # NISABA_ALLOW_INSECURE_HTTP.
+      # Local loopback default. For production behind a TLS reverse proxy, set
+      # NISABA_PUBLIC_URL to your https:// origin.
       NISABA_PUBLIC_URL: "http://localhost:8080"
-      NISABA_ALLOW_INSECURE_HTTP: "true"
-      # Uncomment to enable direct host-directory linking for projects:
+      # Uncomment to enable direct host-directory linking for projects (admin-only):
       # NISABA_PROJECTS_ROOT: "/papers"
     volumes:
       - nisaba_data:/data

@@ -1261,7 +1261,7 @@ export interface Routes {
     query: never
     body: NewProject
     reply: { 201: Project }
-    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "payload_too_large" | "project_full" | "internal" | "storage_full"
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "payload_too_large" | "project_full" | "internal" | "storage_full"
   }
   /**
    * Imports a project archive (`.zip`) into a new project owned by the caller.

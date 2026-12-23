@@ -37,7 +37,7 @@ A Typst document is a program that can consume unbounded memory or CPU. Server P
 
 ### Disk-linked projects, packages, logs, and backups
 
-- **Disk links**: linking a project to a host directory (`disk_path`) is disabled unless `--projects-root` / `NISABA_PROJECTS_ROOT` is configured. Paths are canonicalized and validated to stay strictly inside `projects_root` without `..` traversal.
-- **Packages**: on-demand Typst package downloads (default `https://packages.typst.org`; disable with `--no-package-downloads`) require an authenticated user and enforce archive size, unpacked size, file count, and path-traversal limits.
+- **Disk links**: linking a project to a host directory (`disk_path`) is disabled unless `--projects-root` / `NISABA_PROJECTS_ROOT` is configured, and requires a server administrator. Paths are canonicalized and validated to stay strictly inside a subdirectory of `projects_root` without `..` traversal or symlinks.
+- **Packages**: on-demand Typst package downloads (default `https://packages.typst.org`; disable with `--no-package-downloads`) require a signed-in user (share-link guests may only read already-cached packages) and enforce archive size, unpacked size, file count, total cache size (1 GiB), and path-traversal limits.
 - **Logs**: request logs record method, path (without query string), and account IDs; passwords, session tokens, email addresses, and document contents are never logged.
 - **Data and backups**: a single server holds an exclusive lock on `DATA/nisaba.lock`. `nisaba backup` copies the SQLite database and files while verifying asset hashes; treat backups with the same confidentiality as the data directory.

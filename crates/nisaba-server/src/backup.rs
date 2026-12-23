@@ -160,11 +160,44 @@ pub fn restore(backup: &Path, data: &Path) -> Result<Report, String> {
         }
     };
     if data.exists() {
-        std::fs::remove_dir(data).map_err(io("replace", data))?;
+        if std::fs::remove_dir(data)
+            .and_then(|()| std::fs::rename(&staging, data))
+            .is_ok()
+        {
+            sync_dir(parent)?;
+        } else {
+            // `data` may be an empty mount point (e.g. Docker `/data`) or on
+            // another filesystem; move the staged contents into it directly.
+            move_dir_contents(&staging, data)?;
+            let _ = std::fs::remove_dir_all(&staging);
+            sync_dir(data)?;
+        }
+    } else {
+        std::fs::rename(&staging, data).map_err(io("move the restored data to", data))?;
+        sync_dir(parent)?;
     }
-    std::fs::rename(&staging, data).map_err(io("move the restored data to", data))?;
-    sync_dir(parent)?;
     Ok(report)
+}
+
+fn move_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(io("make", to))?;
+    for entry in std::fs::read_dir(from).map_err(io("read", from))? {
+        let entry = entry.map_err(io("read", from))?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if std::fs::rename(&src, &dst).is_ok() {
+            continue;
+        }
+        let kind = entry.file_type().map_err(io("read", &src))?;
+        if kind.is_dir() {
+            move_dir_contents(&src, &dst)?;
+            let _ = std::fs::remove_dir(&src);
+        } else if kind.is_file() {
+            copy_file(&src, &dst)?;
+            std::fs::remove_file(&src).map_err(io("remove", &src))?;
+        }
+    }
+    Ok(())
 }
 
 /// Every project's document loads: its snapshot and log import into Loro.

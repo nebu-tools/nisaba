@@ -1,6 +1,6 @@
-<img align="right" src="assets/branding/nisaba-logo.webp" alt="Nisaba logo: two mice write with quills on one long scroll under a stalk of grain" width="144" height="144">
-
 # Nisaba
+
+<img align="right" src="assets/branding/nisaba-logo.webp" alt="Nisaba logo: two mice write with quills on one long scroll under a stalk of grain" width="144" height="144">
 
 Nisaba is a self-hosted collaborative Typst editor and paper review studio. It combines real-time multi-user editing, bidirectional code↔preview reviewing with tracked changes and comments, an accessible Text view alongside rendered pages, revocable share links, disk-synced project folders, and annotated/reviewed PDF export in a single binary.
 

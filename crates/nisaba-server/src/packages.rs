@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use nisaba_compile_core::FileContents;
 
 use crate::config;
-use crate::limits::{PACKAGE_DOWNLOAD, PACKAGE_MAX, PACKAGES_PER_EXPORT};
+use crate::limits::{PACKAGE_CACHE_MAX, PACKAGE_DOWNLOAD, PACKAGE_MAX, PACKAGES_PER_EXPORT};
 use crate::store::StoreError;
 
 /// A package: namespace, name and version.
@@ -104,6 +104,7 @@ pub enum PackageError {
 pub struct Packages {
     dir: PathBuf,
     settings: config::Packages,
+    max_cache_bytes: u64,
     client: std::sync::OnceLock<reqwest::Client>,
     downloads: Mutex<HashMap<Spec, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -117,9 +118,16 @@ impl Packages {
         Self {
             dir,
             settings,
+            max_cache_bytes: PACKAGE_CACHE_MAX,
             client: std::sync::OnceLock::new(),
             downloads: Mutex::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_max_cache_bytes(mut self, max_cache_bytes: u64) -> Self {
+        self.max_cache_bytes = max_cache_bytes;
+        self
     }
 
     #[must_use]
@@ -186,16 +194,32 @@ impl Packages {
         }
     }
 
-    /// The archive of `spec`, from the cache or downloaded into it.
+    /// Total size of all cached package archives on disk, in bytes.
+    pub fn cache_size(&self) -> Result<u64, StoreError> {
+        Ok(self.list()?.into_iter().map(|p| p.size).sum())
+    }
+
+    /// The archive of `spec`, from the cache or downloaded into it when server
+    /// settings allow downloads.
     pub async fn archive(&self, spec: &Spec) -> Result<Vec<u8>, PackageError> {
+        self.archive_with_download(spec, self.settings.download)
+            .await
+    }
+
+    /// The archive of `spec`, from the cache or downloaded into it when
+    /// `allow_download` is true.
+    pub async fn archive_with_download(
+        &self,
+        spec: &Spec,
+        allow_download: bool,
+    ) -> Result<Vec<u8>, PackageError> {
         let path = self.dir.join(spec.file());
         if let Some(bytes) = read(&path).await? {
             return Ok(bytes);
         }
-        if !self.settings.download {
+        if !allow_download {
             return Err(PackageError::NotFound(format!(
-                "{spec} is not in this server's package cache, and this server does not \
-                 download packages"
+                "{spec} is not in this server's package cache"
             )));
         }
         let gate = Arc::clone(
@@ -214,6 +238,14 @@ impl Packages {
             unpack(&bytes).map_err(|why| {
                 PackageError::Unavailable(format!("the registry's {spec} is unusable: {why}"))
             })?;
+            let current_size = self.cache_size().map_err(PackageError::Store)?;
+            if current_size.saturating_add(bytes.len() as u64) > self.max_cache_bytes {
+                return Err(PackageError::Unavailable(format!(
+                    "the server's package cache is full (limit {} MiB); an administrator can \
+                     remove unused packages",
+                    self.max_cache_bytes >> 20
+                )));
+            }
             let store = path.clone();
             let stored = bytes.clone();
             tokio::task::spawn_blocking(move || write_atomically(&store, &stored))
@@ -274,7 +306,11 @@ impl Packages {
     /// The packages `files` import, and the packages those import, at most
     /// [`PACKAGES_PER_EXPORT`], unpacked. A package that cannot be had is
     /// left out, and the compiler names it.
-    pub async fn for_files(&self, files: &[(String, FileContents)]) -> Vec<Unpacked> {
+    pub async fn for_files(
+        &self,
+        files: &[(String, FileContents)],
+        allow_download: bool,
+    ) -> Vec<Unpacked> {
         let mut queue: VecDeque<Spec> = files
             .iter()
             .filter(|(path, _)| is_typst(path))
@@ -290,7 +326,7 @@ impl Packages {
             if seen.len() >= PACKAGES_PER_EXPORT || !seen.insert(spec.clone()) {
                 continue;
             }
-            let Ok(bytes) = self.archive(&spec).await else {
+            let Ok(bytes) = self.archive_with_download(&spec, allow_download).await else {
                 continue;
             };
             let Ok(files) = unpack(&bytes) else { continue };
@@ -460,5 +496,55 @@ pub mod tests {
         let big = vec![b'a'; usize::try_from(PACKAGE_UNPACKED_MAX).unwrap() + 1];
         let err = unpack(&archive(&[("typst.toml", b""), ("big.txt", &big)])).unwrap_err();
         assert!(err.contains("more than"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn cache_size_limit_refuses_new_downloads() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let body = archive(&[
+            (
+                "typst.toml",
+                b"[package]\nname = \"shells\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\n",
+            ),
+            ("lib.typ", b"#let x = 1"),
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body_clone = body.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let body = body_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Packages::new(
+            dir.path().to_path_buf(),
+            config::Packages {
+                download: true,
+                registry: url,
+            },
+        )
+        .with_max_cache_bytes((body.len() as u64).saturating_sub(1));
+
+        let spec = Spec::parse("@preview/shells:0.1.0").unwrap();
+        let err = cache.archive(&spec).await.unwrap_err();
+        assert!(
+            matches!(err, PackageError::Unavailable(ref msg) if msg.contains("package cache is full")),
+            "{err:?}"
+        );
+        assert!(cache.list().unwrap().is_empty());
+        server.abort();
     }
 }
