@@ -16,6 +16,7 @@ import { paperKeyOf } from "./deskWatch"
 import { defaultChoices } from "./DiskReconcileModal"
 import { ExportModal, exportNotes, startView } from "./ExportModal"
 import { FileTree } from "./FileTree"
+import { GitSyncModal, shortCommit } from "./GitSyncModal"
 import { changesBetween, versionDays } from "./HistoryDrawer"
 import { arrange, change, clamp, initialLayout, loadLayout, saveLayout, toggle } from "./layout"
 import { decisionName, neighbour, notesOf, rangeOf, type EditNote, type Snapshot } from "./notes"
@@ -351,10 +352,54 @@ describe("people and disk", () => {
   it("shows a person with two windows once", () => expect(peopleOf({ people: [{ user: "a" }, { user: "b" }, { user: "a" }] as Snapshot["people"] })).toHaveLength(2))
   it("offers each role only what the server allows it", () => {
     const menu = (role: "owner" | "editor" | "viewer", guest = false) => projectMenu({ role, guest, disk: true, atDefault: false }).map((i) => i.value)
-    expect(menu("owner")).toEqual(expect.arrayContaining(["make-default", "rename-project", "delete-project", "disk"]))
+    expect(menu("owner")).toEqual(expect.arrayContaining(["make-default", "rename-project", "delete-project", "disk", "github"]))
     expect(menu("editor")).not.toContain("make-default")
-    expect(menu("viewer", true)).not.toEqual(expect.arrayContaining(["leave"]))
+    expect(menu("editor")).toContain("github")
+    expect(menu("viewer")).toContain("github")
+    expect(menu("viewer", true)).not.toEqual(expect.arrayContaining(["leave", "github"]))
   })
+  it("shortens git commit hashes and models GitSyncModal states", () =>
+    Effect.gen(function* () {
+      expect([shortCommit("abcdef1234567890"), shortCommit(null)]).toEqual(["abcdef1", null])
+      const s = yield* Story.make(GitSyncModal, {
+        project: { id: "p1", name: "Paper", role: "owner", entrypoint: "main.typ" } as never,
+      })
+      // Initial load command is pending; resolve it with a connected status.
+      expect(s.pending.length).toBe(1)
+      s.resolve(s.pending[0]!.command as never, {
+        _tag: "Loaded",
+        status: {
+          connected: true,
+          repo_url: "https://github.com/owner/repo",
+          branch: "main",
+          has_token: true,
+          last_commit: "1234567890abcdef",
+          last_synced_at: 1700000000,
+          in_sync: true,
+          changes: [],
+        },
+      } as never)
+      expect(s.model.status?.connected).toBe(true)
+      // Pull returning conflicts enters conflict resolution state with no default for modified_in_both.
+      s.send({ _tag: "Pull" })
+      expect(s.pending.length).toBe(1)
+      s.resolve(s.pending[0]!.command as never, {
+        _tag: "Pulled",
+        result: {
+          applied: 0,
+          checkpoint_id: null,
+          commit: "fedcba9876543210",
+          conflicts: [
+            { path: "main.typ", status: "modified_in_both", is_binary: false, nisaba_text: "A", disk_text: "B" },
+            { path: "refs.bib", status: "modified_on_disk", is_binary: false, nisaba_text: "1", disk_text: "2" },
+          ],
+        },
+      } as never)
+      expect(s.model.conflicts).toHaveLength(2)
+      expect(s.model.choices).toEqual({ "refs.bib": "use_disk" })
+      s.send({ _tag: "Chose", path: "main.typ", action: "keep_nisaba" })
+      expect(s.model.choices).toEqual({ "refs.bib": "use_disk", "main.typ": "keep_nisaba" })
+    }).pipe(Effect.scoped, Effect.runPromise))
   it("offers Appearance to everyone", () => {
     for (const role of ["owner", "editor", "commenter", "viewer"] as const)
       for (const guest of [true, false]) expect(projectMenu({ role, guest, disk: false, atDefault: true })).toContainEqual({ value: "appearance", label: "Appearance" })

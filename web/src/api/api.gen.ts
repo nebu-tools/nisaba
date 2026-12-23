@@ -268,7 +268,7 @@ export type DiskSummary = {
 /**
  * The stable error codes.
  */
-export type ErrorCode = "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "wrong_setup_code" | "cross_origin" | "forbidden" | "not_found" | "method_not_allowed" | "setup_done" | "email_taken" | "already_member" | "last_owner" | "sole_owner" | "last_admin" | "project_replaced" | "invitation_expired" | "invitation_used" | "reset_expired" | "reset_used" | "payload_too_large" | "project_full" | "range_not_satisfiable" | "compile_failed" | "export_out_of_memory" | "export_out_of_time" | "too_many_attempts" | "internal" | "package_unavailable" | "busy" | "try_again" | "export_busy" | "exports_off" | "stopping" | "web_client_missing" | "storage_full"
+export type ErrorCode = "invalid_request" | "invalid_field" | "not_signed_in" | "wrong_credentials" | "wrong_setup_code" | "cross_origin" | "forbidden" | "not_found" | "method_not_allowed" | "setup_done" | "email_taken" | "already_member" | "last_owner" | "sole_owner" | "last_admin" | "project_replaced" | "git_behind" | "invitation_expired" | "invitation_used" | "reset_expired" | "reset_used" | "payload_too_large" | "project_full" | "range_not_satisfiable" | "compile_failed" | "export_out_of_memory" | "export_out_of_time" | "too_many_attempts" | "internal" | "package_unavailable" | "git_failed" | "busy" | "try_again" | "export_busy" | "exports_off" | "stopping" | "web_client_missing" | "storage_full"
 
 export type ExportMode = "ready" | "off"
 
@@ -315,6 +315,68 @@ export type FontCatalogueEntry = {
    * Typst's description of the face: family, variant, coverage.
    */
   info: unknown
+}
+
+/**
+ * `POST /api/projects/{project}/git`: connects a project to a GitHub repository.
+ */
+export type GitConnectRequest = {
+  /**
+   * Branch name (defaults to `main`).
+   */
+  branch?: string | null
+  repo_url: string
+  /**
+   * Optional subdirectory inside the repository.
+   */
+  subdir?: string | null
+  /**
+   * Optional personal access token for private repositories or pushing.
+   */
+  token?: string | null
+}
+
+/**
+ * Answer of `POST /api/projects/{project}/git/pull`.
+ */
+export type GitPullResult = {
+  applied: number
+  checkpoint_id?: string | null
+  commit: string
+  conflicts: Array<DiskFileChange>
+}
+
+/**
+ * `POST /api/projects/{project}/git/push`.
+ */
+export type GitPushRequest = {
+  /**
+   * Commit message.
+   */
+  message: string
+}
+
+/**
+ * Answer of `POST /api/projects/{project}/git/push`.
+ */
+export type GitPushResult = {
+  commit: string
+  pushed: boolean
+}
+
+/**
+ * `GET /api/projects/{project}/git`: GitHub repository connection and sync status.
+ */
+export type GitStatus = {
+  branch?: string | null
+  changes?: Array<DiskFileChange>
+  connected: boolean
+  has_token: boolean
+  in_sync?: boolean | null
+  last_commit?: string | null
+  last_synced_at?: number | null
+  repo_url?: string | null
+  subdir?: string | null
 }
 
 /**
@@ -795,6 +857,10 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
    */
   project_replaced: 409,
   /**
+   * The remote Git branch has new commits; pull before pushing.
+   */
+  git_behind: 409,
+  /**
    * This invitation has expired.
    */
   invitation_expired: 410,
@@ -846,6 +912,10 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
    * The package registry could not be reached or sent something unusable.
    */
   package_unavailable: 502,
+  /**
+   * A Git operation failed while talking to the remote repository.
+   */
+  git_failed: 502,
   /**
    * All password workers are busy; try again after `retry_after`.
    */
@@ -1444,6 +1514,78 @@ export interface Routes {
     errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
   }
   /**
+   * Disconnects the project from GitHub and removes its isolated local Git clone.
+   */
+  git_disconnect: {
+    method: "DELETE"
+    path: "/api/projects/{project}/git"
+    auth: "owner"
+    query: never
+    body: never
+    reply: { 204: void }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "internal"
+  }
+  /**
+   * GitHub repository connection details and local working-tree sync status.
+   */
+  git_status: {
+    method: "GET"
+    path: "/api/projects/{project}/git"
+    auth: "member"
+    query: never
+    body: never
+    reply: { 200: GitStatus }
+    errors: "invalid_request" | "not_signed_in" | "not_found" | "internal"
+  }
+  /**
+   * Connects a project to a GitHub repository and clones the selected branch.
+   */
+  git_connect: {
+    method: "POST"
+    path: "/api/projects/{project}/git"
+    auth: "owner"
+    query: never
+    body: GitConnectRequest
+    reply: { 200: GitStatus }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal" | "git_failed" | "storage_full"
+  }
+  /**
+   * Fetches the connected Git branch and merges non-conflicting remote changes into Nisaba, or returns conflicts for resolution.
+   */
+  git_pull: {
+    method: "POST"
+    path: "/api/projects/{project}/git/pull"
+    auth: "editor"
+    query: never
+    body: never
+    reply: { 200: GitPullResult }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_replaced" | "project_full" | "internal" | "git_failed" | "try_again" | "storage_full"
+  }
+  /**
+   * Commits current Nisaba files to the isolated clone and pushes them to the connected Git branch.
+   */
+  git_push: {
+    method: "POST"
+    path: "/api/projects/{project}/git/push"
+    auth: "editor"
+    query: never
+    body: GitPushRequest
+    reply: { 200: GitPushResult }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "git_behind" | "payload_too_large" | "internal" | "git_failed"
+  }
+  /**
+   * Creates a safety checkpoint and applies per-file Git conflict resolutions.
+   */
+  git_reconcile: {
+    method: "POST"
+    path: "/api/projects/{project}/git/reconcile"
+    auth: "editor"
+    query: never
+    body: DiskReconcileRequest
+    reply: { 200: DiskReconcileResult }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_replaced" | "payload_too_large" | "project_full" | "internal" | "try_again" | "storage_full"
+  }
+  /**
    * Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint.
    */
   project_replace_import: {
@@ -1711,6 +1853,12 @@ export const ROUTES = {
   disk_status: { method: "GET", path: "/api/projects/{project}/disk/status" },
   export: { method: "GET", path: "/api/projects/{project}/export.pdf" },
   files: { method: "GET", path: "/api/projects/{project}/files" },
+  git_disconnect: { method: "DELETE", path: "/api/projects/{project}/git" },
+  git_status: { method: "GET", path: "/api/projects/{project}/git" },
+  git_connect: { method: "POST", path: "/api/projects/{project}/git" },
+  git_pull: { method: "POST", path: "/api/projects/{project}/git/pull" },
+  git_push: { method: "POST", path: "/api/projects/{project}/git/push" },
+  git_reconcile: { method: "POST", path: "/api/projects/{project}/git/reconcile" },
   project_replace_import: { method: "POST", path: "/api/projects/{project}/import" },
   invitations_list: { method: "GET", path: "/api/projects/{project}/invitations" },
   invitation_create: { method: "POST", path: "/api/projects/{project}/invitations" },

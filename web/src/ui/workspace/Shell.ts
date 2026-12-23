@@ -560,7 +560,7 @@ export const Shell = Html.component({
     const files = () => [
       FileTree(h, {
         key: "tree",
-        props: { studio, snap, entrypoint: project.entrypoint, owner: snap.role === "owner", disk: project.disk_status?.linked ?? false },
+        props: { studio, snap, entrypoint: project.entrypoint, owner: snap.role === "owner", disk: project.disk_status?.linked ?? false, guest },
         onEmit: { Closed: () => Message.Toggle({ pane: "files", open: false }), OpenFile: ({ id, focus }) => Message.OpenFile({ id, focus }), Entry: ({ path, asDefault }) => Message.Entry({ path, asDefault }) },
       }),
       m.outlineOpen &&

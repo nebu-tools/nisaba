@@ -157,6 +157,41 @@ fn write_manifest(
     atomic_write(&path, &bytes).map_err(|e| format!("write manifest: {e}"))
 }
 
+/// Removes a stored manifest file if it exists (best-effort cleanup).
+pub fn remove_manifest(data_dir: &Path, manifest_key: &str) {
+    let _ = std::fs::remove_file(manifest_path(data_dir, manifest_key));
+}
+
+/// Records the exact SHA-256 and file stat of every non-ignored file in `dir`
+/// into the manifest under `manifest_key`. Used by Git sync to record the tree
+/// baseline at the last synced commit.
+pub fn snapshot_dir_manifest(
+    data_dir: &Path,
+    manifest_key: &str,
+    dir: &Path,
+) -> Result<(), String> {
+    let mut entries = BTreeMap::new();
+    if dir.is_dir() {
+        let dir_canon = std::fs::canonicalize(dir)
+            .map_err(|e| format!("cannot resolve dir {}: {e}", dir.display()))?;
+        let stats = scan_disk_stats(&dir_canon);
+        for (rel, (abs_path, stat)) in stats {
+            if let Ok(bytes) = std::fs::read(&abs_path) {
+                entries.insert(
+                    rel,
+                    ManifestEntry {
+                        hash: sha256_hex(&bytes),
+                        size: stat.map(|s| s.0),
+                        mtime_secs: stat.map(|s| s.1),
+                        mtime_nanos: stat.map(|s| s.2),
+                    },
+                );
+            }
+        }
+    }
+    write_manifest(data_dir, manifest_key, &entries)
+}
+
 /// Validates a user-supplied `disk_path` against the optional `projects_root`.
 /// Returns the normalized canonical path string to store in `SQLite`.
 pub fn validate_disk_path(projects_root: Option<&Path>, raw: &str) -> Result<String, String> {
@@ -368,8 +403,80 @@ pub fn materialize_with_force(
     let (dir, linked) = resolve_project_dir(store.dir(), projects_root, project_id, disk_path)?;
     let dir_canon = ensure_canonical_project_dir(&dir, projects_root, linked, true)?
         .ok_or_else(|| format!("workspace dir {} missing after creation", dir.display()))?;
+    materialize_into_canonical_dir(
+        store,
+        project_id,
+        project_id,
+        &dir_canon,
+        files,
+        force_paths,
+        true,
+    )?;
+    Ok(dir_canon)
+}
 
-    let prev = read_manifest(store.dir(), project_id);
+/// Mirrors `files` directly into `dir` using `manifest_key` for manifest tracking.
+/// When `update_manifest` is `false`, files are written/pruned against the existing
+/// manifest without replacing it on disk.
+pub fn materialize_in_dir(
+    store: &Store,
+    project_id: &str,
+    manifest_key: &str,
+    dir: &Path,
+    files: &[FileEntry],
+    force_paths: &BTreeSet<String>,
+    update_manifest: bool,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create workspace dir {}: {e}", dir.display()))?;
+    let dir_canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("cannot resolve workspace dir {}: {e}", dir.display()))?;
+    materialize_into_canonical_dir(
+        store,
+        project_id,
+        manifest_key,
+        &dir_canon,
+        files,
+        force_paths,
+        update_manifest,
+    )?;
+    Ok(dir_canon)
+}
+
+/// Mirrors every file in `files` into `dir`, forcing overwrites for all current
+/// project paths and pruning any previously tracked manifest paths deleted in Nisaba.
+pub fn materialize_all_in_dir(
+    store: &Store,
+    project_id: &str,
+    manifest_key: &str,
+    dir: &Path,
+    files: &[FileEntry],
+) -> Result<PathBuf, String> {
+    let mut force_paths: BTreeSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    for old in read_manifest(store.dir(), manifest_key).into_keys() {
+        force_paths.insert(old);
+    }
+    materialize_in_dir(
+        store,
+        project_id,
+        manifest_key,
+        dir,
+        files,
+        &force_paths,
+        true,
+    )
+}
+
+fn materialize_into_canonical_dir(
+    store: &Store,
+    project_id: &str,
+    manifest_key: &str,
+    dir_canon: &Path,
+    files: &[FileEntry],
+    force_paths: &BTreeSet<String>,
+    update_manifest: bool,
+) -> Result<(), String> {
+    let prev = read_manifest(store.dir(), manifest_key);
     let mut next: BTreeMap<String, ManifestEntry> = BTreeMap::new();
     let mut written_paths: BTreeSet<String> = BTreeSet::new();
 
@@ -377,7 +484,7 @@ pub fn materialize_with_force(
         if project::check_path(&file.path).is_err() {
             continue;
         }
-        let target = checked_no_symlink_path(&dir_canon, &file.path)?;
+        let target = checked_no_symlink_path(dir_canon, &file.path)?;
         let bytes = match (&file.text, &file.hash) {
             (Some(text), _) => text.as_bytes().to_vec(),
             (None, Some(hash)) => match store
@@ -427,8 +534,8 @@ pub fn materialize_with_force(
             }
         }
 
-        create_parent_dirs_no_symlink(&dir_canon, &file.path)?;
-        let target = checked_no_symlink_path(&dir_canon, &file.path)?;
+        create_parent_dirs_no_symlink(dir_canon, &file.path)?;
+        let target = checked_no_symlink_path(dir_canon, &file.path)?;
         atomic_write(&target, &bytes)?;
         let stat = std::fs::symlink_metadata(&target)
             .ok()
@@ -448,7 +555,7 @@ pub fn materialize_with_force(
     // unless they were externally modified on disk since the last manifest.
     for (old_rel, prev_entry) in &prev {
         if !written_paths.contains(old_rel) && project::check_path(old_rel).is_ok() {
-            let old_path = checked_no_symlink_path(&dir_canon, old_rel)?;
+            let old_path = checked_no_symlink_path(dir_canon, old_rel)?;
             if std::fs::symlink_metadata(&old_path)
                 .ok()
                 .is_some_and(|m| m.is_file())
@@ -458,14 +565,16 @@ pub fn materialize_with_force(
                     .is_some_and(|b| sha256_hex(&b) == prev_entry.hash);
                 if matches_manifest || force_paths.contains(old_rel) {
                     let _ = std::fs::remove_file(&old_path);
-                    clean_empty_parents(&old_path, &dir_canon);
+                    clean_empty_parents(&old_path, dir_canon);
                 }
             }
         }
     }
 
-    write_manifest(store.dir(), project_id, &next)?;
-    Ok(dir_canon)
+    if update_manifest {
+        write_manifest(store.dir(), manifest_key, &next)?;
+    }
+    Ok(())
 }
 
 fn clean_empty_parents(file: &Path, stop_at: &Path) {
@@ -792,8 +901,56 @@ pub fn status(
 ) -> Result<DiskStatus, String> {
     let (dir, linked) = resolve_project_dir(store.dir(), projects_root, project_id, disk_path)?;
     let dir_for_scan = ensure_canonical_project_dir(&dir, projects_root, linked, false)?;
-    let manifest = read_manifest(store.dir(), project_id);
-    let disk_files = dir_for_scan.as_deref().map(scan_disk).unwrap_or_default();
+    status_with_canonical_dir(
+        store,
+        project_id,
+        project_id,
+        &dir,
+        dir_for_scan.as_deref(),
+        linked,
+        files,
+    )
+}
+
+/// Compares live Loro files with an explicit directory using `manifest_key`.
+pub fn status_in_dir(
+    store: &Store,
+    project_id: &str,
+    manifest_key: &str,
+    dir: &Path,
+    linked: bool,
+    files: &[FileEntry],
+) -> Result<DiskStatus, String> {
+    let dir_for_scan = if std::fs::symlink_metadata(dir).is_ok() {
+        Some(
+            std::fs::canonicalize(dir)
+                .map_err(|e| format!("cannot resolve dir {}: {e}", dir.display()))?,
+        )
+    } else {
+        None
+    };
+    status_with_canonical_dir(
+        store,
+        project_id,
+        manifest_key,
+        dir,
+        dir_for_scan.as_deref(),
+        linked,
+        files,
+    )
+}
+
+fn status_with_canonical_dir(
+    store: &Store,
+    project_id: &str,
+    manifest_key: &str,
+    dir: &Path,
+    dir_for_scan: Option<&Path>,
+    linked: bool,
+    files: &[FileEntry],
+) -> Result<DiskStatus, String> {
+    let manifest = read_manifest(store.dir(), manifest_key);
+    let disk_files = dir_for_scan.map(scan_disk).unwrap_or_default();
 
     let mut nisaba_by_path: BTreeMap<String, &FileEntry> = BTreeMap::new();
     for f in files {
@@ -883,6 +1040,161 @@ pub fn status(
     })
 }
 
+/// Three-way merge plan for pulling a Git working tree into a Nisaba project.
+pub struct GitPullPlan {
+    pub changes: Vec<DiskFileChange>,
+    pub has_conflicts: bool,
+}
+
+/// Computes a 3-way merge plan between the last synced Git manifest, live Loro
+/// files, and the freshly fetched Git working tree at `dir`.
+///
+/// Local unpushed Nisaba edits (`remote == base` or newly added in Nisaba with
+/// no base) are preserved and omitted from `changes`.
+#[expect(clippy::too_many_lines, reason = "3-way file classification matrix")]
+pub fn plan_git_pull(
+    store: &Store,
+    project_id: &str,
+    manifest_key: &str,
+    dir: &Path,
+    files: &[FileEntry],
+) -> Result<GitPullPlan, String> {
+    let manifest = read_manifest(store.dir(), manifest_key);
+    let is_initial = manifest.is_empty();
+    let dir_for_scan = if std::fs::symlink_metadata(dir).is_ok() {
+        Some(
+            std::fs::canonicalize(dir)
+                .map_err(|e| format!("cannot resolve git dir {}: {e}", dir.display()))?,
+        )
+    } else {
+        None
+    };
+    let disk_files = dir_for_scan.as_deref().map(scan_disk).unwrap_or_default();
+
+    let mut nisaba_by_path: BTreeMap<String, &FileEntry> = BTreeMap::new();
+    for f in files {
+        nisaba_by_path.insert(f.path.clone(), f);
+    }
+
+    let all_paths: BTreeSet<String> = nisaba_by_path
+        .keys()
+        .chain(disk_files.keys())
+        .cloned()
+        .collect();
+
+    let mut changes = Vec::new();
+    let mut has_conflicts = false;
+
+    for path in all_paths {
+        let nisaba = nisaba_by_path.get(&path).copied();
+        let disk = disk_files.get(&path);
+        let base_hash = manifest.get(&path).map(|m| m.hash.as_str());
+
+        match (nisaba, disk) {
+            (None, Some(disk_bytes)) => {
+                let disk_hash = sha256_hex(disk_bytes);
+                if base_hash == Some(disk_hash.as_str()) {
+                    // Remote did not change this file; Nisaba deleted it locally.
+                    continue;
+                }
+                let status = if base_hash.is_some() {
+                    // Remote modified a file that Nisaba deleted locally.
+                    has_conflicts = true;
+                    DiskChangeKind::ModifiedInBoth
+                } else {
+                    DiskChangeKind::AddedOnDisk
+                };
+                let is_binary =
+                    !is_text_extension(&path) || std::str::from_utf8(disk_bytes).is_err();
+                let disk_text = if is_binary {
+                    None
+                } else {
+                    String::from_utf8(disk_bytes.clone()).ok()
+                };
+                changes.push(DiskFileChange {
+                    path,
+                    status,
+                    is_binary,
+                    nisaba_text: None,
+                    disk_text,
+                });
+            }
+            (Some(entry), None) => {
+                let Some(base) = base_hash else {
+                    // File never existed at last synced Git commit (unpushed local file).
+                    continue;
+                };
+                let nisaba_bytes = match (&entry.text, &entry.hash) {
+                    (Some(t), _) => Some(t.as_bytes().to_vec()),
+                    (None, Some(h)) => store
+                        .project_asset(project_id, h)
+                        .map_err(|e| e.to_string())?,
+                    (None, None) => None,
+                };
+                let nisaba_hash = nisaba_bytes.as_deref().map(sha256_hex);
+                let status = if nisaba_hash.as_deref() == Some(base) {
+                    DiskChangeKind::DeletedOnDisk
+                } else {
+                    // Nisaba modified a file that remote deleted.
+                    has_conflicts = true;
+                    DiskChangeKind::ModifiedInBoth
+                };
+                changes.push(DiskFileChange {
+                    path,
+                    status,
+                    is_binary: entry.text.is_none(),
+                    nisaba_text: entry.text.clone(),
+                    disk_text: None,
+                });
+            }
+            (Some(entry), Some(disk_bytes)) => {
+                let nisaba_bytes = match (&entry.text, &entry.hash) {
+                    (Some(t), _) => Some(t.as_bytes().to_vec()),
+                    (None, Some(h)) => store
+                        .project_asset(project_id, h)
+                        .map_err(|e| e.to_string())?,
+                    (None, None) => None,
+                };
+                let disk_hash = sha256_hex(disk_bytes);
+                let nisaba_hash = nisaba_bytes.as_deref().map(sha256_hex);
+                if nisaba_hash.as_deref() == Some(disk_hash.as_str()) {
+                    continue;
+                }
+                if base_hash == Some(disk_hash.as_str()) {
+                    // Remote did not change this file; only Nisaba edited it locally.
+                    continue;
+                }
+                let status = match (base_hash, nisaba_hash.as_deref()) {
+                    (None, _) if is_initial => DiskChangeKind::ModifiedOnDisk,
+                    (Some(base), Some(nh)) if base == nh => DiskChangeKind::ModifiedOnDisk,
+                    _ => {
+                        has_conflicts = true;
+                        DiskChangeKind::ModifiedInBoth
+                    }
+                };
+                let is_binary = entry.text.is_none() || std::str::from_utf8(disk_bytes).is_err();
+                changes.push(DiskFileChange {
+                    path,
+                    status,
+                    is_binary,
+                    nisaba_text: entry.text.clone(),
+                    disk_text: if is_binary {
+                        None
+                    } else {
+                        String::from_utf8(disk_bytes.clone()).ok()
+                    },
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(GitPullPlan {
+        changes,
+        has_conflicts,
+    })
+}
+
 /// Lightweight summary for the Projects dashboard list.
 ///
 /// Uses cached `(size, mtime)` entries from the disk manifest so unchanged
@@ -966,10 +1278,6 @@ pub fn summary(
 ///
 /// Text updates use `LoroText::update` (minimal diff) so existing comment
 /// cursors stay anchored to surviving text.
-#[expect(
-    clippy::too_many_lines,
-    reason = "applies all reconcile actions in one commit"
-)]
 pub fn build_reconcile_update(
     store: &Store,
     projects_root: Option<&Path>,
@@ -980,6 +1288,51 @@ pub fn build_reconcile_update(
 ) -> Result<(Vec<u8>, u32), String> {
     let (dir, linked) = resolve_project_dir(store.dir(), projects_root, project_id, disk_path)?;
     let dir_canon = ensure_canonical_project_dir(&dir, projects_root, linked, false)?;
+    build_reconcile_update_with_canonical_dir(
+        store,
+        project_id,
+        dir_canon.as_deref(),
+        snapshot,
+        resolutions,
+    )
+}
+
+/// Builds a Loro update applying reconciliation resolutions directly from `dir`.
+pub fn build_reconcile_update_in_dir(
+    store: &Store,
+    project_id: &str,
+    dir: &Path,
+    snapshot: &[u8],
+    resolutions: &[DiskResolution],
+) -> Result<(Vec<u8>, u32), String> {
+    let dir_canon = if std::fs::symlink_metadata(dir).is_ok() {
+        Some(
+            std::fs::canonicalize(dir)
+                .map_err(|e| format!("cannot resolve dir {}: {e}", dir.display()))?,
+        )
+    } else {
+        None
+    };
+    build_reconcile_update_with_canonical_dir(
+        store,
+        project_id,
+        dir_canon.as_deref(),
+        snapshot,
+        resolutions,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "applies all reconcile actions in one commit"
+)]
+fn build_reconcile_update_with_canonical_dir(
+    store: &Store,
+    project_id: &str,
+    dir_canon: Option<&Path>,
+    snapshot: &[u8],
+    resolutions: &[DiskResolution],
+) -> Result<(Vec<u8>, u32), String> {
     let doc = LoroDoc::new();
     nisaba_sync::configure_text_styles(&doc);
     doc.import(snapshot).map_err(|e| e.to_string())?;
@@ -1001,7 +1354,7 @@ pub fn build_reconcile_update(
     let mut applied = 0u32;
     for res in resolutions {
         let rel = project::check_path(&res.path)?;
-        let abs = match dir_canon.as_deref() {
+        let abs = match dir_canon {
             Some(canon) => Some(checked_no_symlink_path(canon, &rel)?),
             None => None,
         };
@@ -1014,7 +1367,7 @@ pub fn build_reconcile_update(
                     files_map.delete(&fid).map_err(|e| e.to_string())?;
                     applied += 1;
                 }
-                if let (Some(canon), Some(abs)) = (dir_canon.as_deref(), abs.as_deref())
+                if let (Some(canon), Some(abs)) = (dir_canon, abs.as_deref())
                     && std::fs::symlink_metadata(abs)
                         .ok()
                         .is_some_and(|m| m.is_file())

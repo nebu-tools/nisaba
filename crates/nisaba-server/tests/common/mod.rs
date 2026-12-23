@@ -582,6 +582,25 @@ impl InProcess {
         dir: &std::path::Path,
         exporter: nisaba_server::export::Exporter,
     ) -> Self {
+        Self::start_with_options(dir, exporter, false).await
+    }
+
+    pub async fn start_with_local_git(dir: &std::path::Path) -> Self {
+        use nisaba_server::config::ExportLimits;
+        use nisaba_server::export::Exporter;
+        Self::start_with_options(
+            dir,
+            Exporter::new(env!("CARGO_BIN_EXE_nisaba").into(), ExportLimits::default()),
+            true,
+        )
+        .await
+    }
+
+    async fn start_with_options(
+        dir: &std::path::Path,
+        exporter: nisaba_server::export::Exporter,
+        allow_local_git: bool,
+    ) -> Self {
         use nisaba_server::config::PublicAddress;
         let store = nisaba_server::store::Store::open(dir).unwrap();
         store.prepare_setup(false).unwrap();
@@ -593,6 +612,7 @@ impl InProcess {
             nisaba_server::http::Options {
                 public,
                 allow_insecure_http: false,
+                allow_local_git,
                 projects_root: None,
                 exporter,
                 transfer_bytes: 256 << 20,

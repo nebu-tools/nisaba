@@ -7,6 +7,7 @@ mod archive;
 mod checkpoints;
 mod disk;
 mod files;
+mod git;
 mod invitations;
 mod projects;
 mod share_links;
@@ -40,6 +41,7 @@ use crate::auth::{AuthBackend, AuthSession};
 use crate::config::{self, PublicAddress};
 use crate::export::Exporter;
 use crate::fonts::Fonts;
+use crate::git_sync::GitLocks;
 use crate::limits;
 use crate::packages::Packages;
 use crate::passwords::{Busy, Cost, Passwords};
@@ -50,6 +52,7 @@ use crate::sync::Rooms;
 pub struct Options {
     pub public: PublicAddress,
     pub allow_insecure_http: bool,
+    pub allow_local_git: bool,
     pub projects_root: Option<PathBuf>,
     pub exporter: Exporter,
     pub transfer_bytes: usize,
@@ -68,11 +71,13 @@ struct Inner {
     rooms: Rooms,
     public: PublicAddress,
     allow_insecure_http: bool,
+    allow_local_git: bool,
     projects_root: Option<PathBuf>,
     exporter: Exporter,
     passwords: Arc<Passwords>,
     packages: Packages,
     fonts: Fonts,
+    git_locks: GitLocks,
     sockets: Mutex<HashMap<String, usize>>,
     open_sockets: tokio::sync::watch::Sender<usize>,
     stopping: tokio::sync::watch::Sender<bool>,
@@ -95,11 +100,13 @@ impl App {
                 store,
                 public: options.public,
                 allow_insecure_http: options.allow_insecure_http,
+                allow_local_git: options.allow_local_git,
                 projects_root: options.projects_root,
                 exporter: options.exporter,
                 passwords,
                 packages,
                 fonts,
+                git_locks: GitLocks::default(),
                 sockets: Mutex::default(),
                 open_sockets: tokio::sync::watch::channel(0).0,
                 stopping,
@@ -145,6 +152,16 @@ impl App {
     #[must_use]
     pub fn allow_insecure_http(&self) -> bool {
         self.inner.allow_insecure_http
+    }
+
+    #[must_use]
+    pub fn allow_local_git(&self) -> bool {
+        self.inner.allow_local_git
+    }
+
+    #[must_use]
+    pub fn git_locks(&self) -> &GitLocks {
+        &self.inner.git_locks
     }
 
     pub fn stop(&self) {
@@ -482,6 +499,12 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("share_link_revoke", delete(share_links::revoke)),
         ("disk_status", get(disk::status)),
         ("disk_reconcile", post(disk::reconcile)),
+        ("git_status", get(git::status)),
+        ("git_connect", post(git::connect)),
+        ("git_disconnect", delete(git::disconnect)),
+        ("git_pull", post(git::pull)),
+        ("git_push", post(git::push)),
+        ("git_reconcile", post(git::reconcile)),
         ("members_list", get(projects::members)),
         ("member_add", post(projects::add_member)),
         ("member_update", patch(projects::set_role)),
