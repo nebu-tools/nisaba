@@ -69,7 +69,12 @@ export class Preview {
       this.stale.add(i)
     })
     this.updatePageScales()
-    for (const index of this.visible) this.post({ type: "render", index, scale: this.scale() })
+    clearTimeout(this.zoomTimer)
+    this.zoomTimer = setTimeout(() => {
+      for (const index of this.visible) {
+        if (this.stale.delete(index)) this.post({ type: "render", index, scale: this.scale(index) })
+      }
+    }, 120)
   }
   size(page: number) {
     return this.pageSizes[page]
@@ -79,7 +84,8 @@ export class Preview {
   private readonly pages: HTMLDivElement[] = []
   private readonly visible = new Set<number>()
   private readonly stale = new Set<number>()
-  private readonly observer: IntersectionObserver
+  private observer!: IntersectionObserver
+  private observerRoot: Element | null | undefined
   private readonly online = (): void => this.feed.retry()
   private readonly onClick = (event: MouseEvent): void => {
     void this.handlePageClick(event)
@@ -93,6 +99,7 @@ export class Preview {
   private midnight: ReturnType<typeof setTimeout> | undefined
   private readonly resized: ResizeObserver
   private settle: ReturnType<typeof setTimeout> | undefined
+  private zoomTimer: ReturnType<typeof setTimeout> | undefined
   private width = 0
   private requests = 0
   private reviewView: View = "written"
@@ -114,7 +121,7 @@ export class Preview {
     private readonly events: PreviewEvents,
     private readonly opened = performance.now(),
   ) {
-    this.observer = new IntersectionObserver((entries) => this.seen(entries), { root: null, rootMargin: "100% 0px" })
+    this.ensureObserver()
     this.feed = new Feed({
       files: () => indexStates(this.index, this.reviewView),
       post: (msg) => this.post(msg),
@@ -138,13 +145,16 @@ export class Preview {
     // A pane that changed its width shows pages drawn for the old width: draw the visible ones again.
 
     this.resized = new ResizeObserver(() => {
+      this.ensureObserver()
       this.updatePageScales()
-      if (Math.abs(pane.clientWidth - this.width) < 24) return
-      this.width = pane.clientWidth
+      const w = pane.clientWidth
+      if (w <= 0) return
+      if (this.width !== 0 && Math.abs(w - this.width) < 4) return
+      this.width = w
       clearTimeout(this.settle)
       this.settle = setTimeout(() => {
         for (let i = 0; i < this.pages.length; i++) this.stale.add(i)
-        for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale() })
+        for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale(i) })
       }, 150)
     })
     this.width = pane.clientWidth
@@ -194,6 +204,7 @@ export class Preview {
     this.feed.stop()
     clearTimeout(this.midnight)
     clearTimeout(this.settle)
+    clearTimeout(this.zoomTimer)
     clearTimeout(this.jumpMarkerTimer)
     this.jumpMarker?.remove()
     this.pane.removeEventListener?.("click", this.onClick)
@@ -262,7 +273,7 @@ export class Preview {
     if (!pageEl || !size || size[0] <= 0 || size[1] <= 0) return false
 
     if (this.stale.delete(target.page)) {
-      this.post({ type: "render", index: target.page, scale: this.scale() })
+      this.post({ type: "render", index: target.page, scale: this.scale(target.page) })
     }
 
     const xPct = Math.min(100, Math.max(0, (target.x / size[0]) * 100))
@@ -326,11 +337,12 @@ export class Preview {
   }
 
   private updatePageScales(): void {
+    const widths = this.pages.map((p) => p.clientWidth)
     for (let i = 0; i < this.pages.length; i++) {
-      const div = this.pages[i]!
       const size = this.pageSizes[i]
-      if (!size || div.clientWidth <= 0) continue
-      div.style.setProperty?.("--page-scale", String(pageScalePxPerPt(div.clientWidth, size[0])))
+      const w = widths[i]!
+      if (!size || w <= 0) continue
+      this.pages[i]!.style.setProperty?.("--page-scale", String(pageScalePxPerPt(w, size[0])))
     }
   }
 
@@ -411,9 +423,22 @@ export class Preview {
     this.worker?.postMessage(msg)
   }
 
-  /** Device pixels per Typst point at the pane's width (A4 is 595 pt wide). */
-  private scale(): number {
-    return Math.max(0.25, Math.min(4, ((this.pane.clientWidth - 32) / 595) * devicePixelRatio * this.zoom))
+  private ensureObserver(): void {
+    const root = this.pane.closest?.("[data-desk]") ?? null
+    if (this.observer && root === this.observerRoot) return
+    this.observer?.disconnect()
+    this.observerRoot = root
+    this.observer = new IntersectionObserver((entries) => this.seen(entries), { root, rootMargin: "100% 0px" })
+    for (const div of this.pages) this.observer.observe(div)
+  }
+
+  /** Device pixels per Typst point at the page's real CSS width (falling back to pane width * zoom and A4 595 pt). */
+  private scale(index?: number): number {
+    const ptWidth = (index !== undefined ? this.pageSizes[index]?.[0] : this.pageSizes[0]?.[0]) || 595
+    const pageWidth = index !== undefined ? this.pages[index]?.clientWidth : undefined
+    const cssWidth = pageWidth && pageWidth > 0 ? pageWidth : this.pane.clientWidth * this.zoom
+    const dpr = typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1
+    return Math.max(0.5, Math.min(6, (cssWidth / ptWidth) * dpr))
   }
 
   private seen(entries: IntersectionObserverEntry[]): void {
@@ -421,7 +446,7 @@ export class Preview {
       const i = Number((entry.target as HTMLElement).dataset.index)
       if (entry.isIntersecting) {
         this.visible.add(i)
-        if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale() })
+        if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale(i) })
       } else this.visible.delete(i)
     }
   }
@@ -468,6 +493,7 @@ export class Preview {
         return { ...p, path: normalized, start: range.start, end: range.end }
       })
       this.events.problems(mapped)
+      this.ensureObserver()
       while (this.pages.length < msg.sizes.length) {
         const div = document.createElement("div")
         div.className = "page"
@@ -534,7 +560,7 @@ export class Preview {
         }
       })
       this.feed.done(msg.id, msg.hasMissingDeps)
-      for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale() })
+      for (const i of this.visible) if (this.stale.delete(i)) this.post({ type: "render", index: i, scale: this.scale(i) })
     }
   }
 }

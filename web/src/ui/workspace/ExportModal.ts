@@ -118,7 +118,7 @@ export const ExportModal = Html.component({
   view: (h, m) => {
     const { snap, notes, project, label, busy, error } = h.props
     const chosen = formats.find((f) => f.value === m.format)!
-    const errors = m.format === "archive" ? 0 : errorsOf(snap)
+    const errors = m.format === "archive" || m.view !== snap.view ? 0 : errorsOf(snap)
     const unsaved = snap.status.changes !== "saved"
     const set = (key: "open" | "resolved" | "edits" | "annotations" | "history", text: string) =>
       checkbox(h, { label: text, checked: m[key], onChange: (on) => Message.Set({ key, on }) })

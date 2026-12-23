@@ -229,4 +229,24 @@ describe("a studio session", () => {
     expect(studio.shown("/main.typ")).toBe(text.replace("Four", "Vier"))
     expect(studio.shown("gone.typ")).toBeUndefined()
   })
+
+  it("skips no-op re-open when the file is already open in the editor", () => {
+    const fakeEditor = {
+      current: undefined as string | undefined,
+      open: vi.fn((file: { id: string }) => {
+        fakeEditor.current = file.id
+      }),
+      setCursors: vi.fn(),
+      setProblems: vi.fn(),
+      setCommentAnchors: vi.fn(),
+      destroy: vi.fn(),
+    }
+    studio["editor"] = fakeEditor as never
+    studio.open(main)
+    expect(fakeEditor.open).toHaveBeenCalledTimes(1)
+    studio.open(main)
+    expect(fakeEditor.open).toHaveBeenCalledTimes(1)
+    studio.open(lib)
+    expect(fakeEditor.open).toHaveBeenCalledTimes(2)
+  })
 })

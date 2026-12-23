@@ -166,14 +166,15 @@ export class SyncClient {
   }
 
   status(): SyncStatus {
-    const writable = this.welcomed && this.access === "write"
+    const canSend = this.welcomed && this.access === "write"
+    const writable = this.access === "write" && !this.demoted && this.acked !== undefined && this.link.kind !== "ended"
     const pending = this.pending()
     return {
       link: this.link,
       access: writable ? "write" : "read",
       demoted: this.demoted,
       pendingSince: this.pendingSince,
-      changes: pending === undefined ? "unknown" : pending ? (writable ? "saving" : "unsent") : "saved",
+      changes: pending === undefined ? "unknown" : pending ? (canSend ? "saving" : "unsent") : "saved",
     }
   }
   recoveryCopy() {

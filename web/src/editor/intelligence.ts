@@ -41,8 +41,16 @@ export function intelligence(ide: Intelligence, path: string, source: () => stri
       return {
         pos,
         create() {
-          const dom = document.createElement(tip.kind === "code" ? "code" : "div")
-          dom.textContent = tip.text
+          const dom = document.createElement("div")
+          dom.className = "cm-problem-tip"
+          if (tip.kind === "code") {
+            const code = document.createElement("code")
+            code.className = "font-source whitespace-pre-wrap"
+            code.textContent = tip.text
+            dom.append(code)
+          } else {
+            dom.textContent = tip.text
+          }
           return { dom }
         },
       }

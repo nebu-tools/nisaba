@@ -27,8 +27,9 @@ import {
   rectangularSelection,
   type DecorationSet,
 } from "@codemirror/view"
-import type { LoroDoc, LoroText } from "loro-crdt"
+import { UndoManager, type LoroDoc, type LoroText } from "loro-crdt"
 import { metrics } from "../metrics"
+import { TREE_ORIGIN } from "../sync/files"
 import { listSuggestions, type SuggestionSpan } from "../sync/review"
 import { minimalDiff, bind, cmToLoroOffset, loroToCmOffset, stripCrlf, type Binding } from "./binding"
 import { intelligence, type Intelligence } from "./intelligence"
@@ -204,19 +205,43 @@ const look = EditorView.theme({
   ".cm-line": { padding: "0 16px 0 8px" },
   ".cm-gutters": { backgroundColor: "var(--color-surface)", color: "var(--color-ink-3)", border: "none" },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px", minWidth: "3ch" },
-  ".cm-activeLine": { backgroundColor: "var(--color-sunken)" },
+  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--color-sunken) 45%, transparent)" },
   ".cm-activeLineGutter": { backgroundColor: "var(--color-sunken)", color: "var(--color-ink-2)" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-accent)", borderLeftWidth: "2px" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": {
     backgroundColor: "var(--color-selection)",
   },
-  ".cm-selectionMatch": { backgroundColor: "var(--color-comment-soft)" },
+  ".cm-selectionMatch": { backgroundColor: "color-mix(in srgb, var(--color-comment-soft) 55%, transparent)" },
   ".cm-searchMatch": { backgroundColor: "var(--color-comment-soft)", outline: "1px solid var(--color-comment-line)" },
   ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--color-active)" },
   "&.cm-focused .cm-matchingBracket": { backgroundColor: "var(--color-comment-soft)", outline: "none" },
   ".cm-placeholder": { color: "var(--color-ink-3)" },
   ".cm-panels": { backgroundColor: "var(--color-base)", color: "var(--color-ink)", borderColor: "var(--color-line)" },
   ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--color-line)" },
+  ".cm-panel.cm-search": { padding: "6px 10px", fontFamily: "var(--font-ui)", fontSize: "13px" },
+  ".cm-panel.cm-search label": { color: "var(--color-ink-2)" },
+  ".cm-textfield": {
+    backgroundColor: "var(--color-raised)",
+    color: "var(--color-ink)",
+    border: "1px solid var(--color-line-strong)",
+    borderRadius: "var(--radius-control)",
+    padding: "2px 6px",
+    fontFamily: "var(--font-source)",
+  },
+  ".cm-textfield:focus": { outline: "2px solid var(--color-accent)", outlineOffset: "1px" },
+  ".cm-button": {
+    backgroundImage: "none",
+    backgroundColor: "var(--color-raised)",
+    color: "var(--color-ink)",
+    border: "1px solid var(--color-line-strong)",
+    borderRadius: "var(--radius-control)",
+    padding: "2px 8px",
+    cursor: "pointer",
+  },
+  ".cm-button:hover": { backgroundColor: "var(--color-sunken)" },
+  ".cm-button:active": { backgroundColor: "var(--color-accent-soft)" },
+  ".cm-panel.cm-search [name=close]": { color: "var(--color-ink-2)", cursor: "pointer" },
+  ".cm-panel.cm-search [name=close]:hover": { color: "var(--color-ink)" },
   ".cm-tooltip": {
     backgroundColor: "var(--color-raised)",
     color: "var(--color-ink)",
@@ -298,6 +323,8 @@ export class Editor {
   private readonly writable = new Compartment()
   /** Where the person was in each file: the selection and the scroll position. */
   private readonly places = new Map<string, { anchor: number; head: number; top: number }>()
+  /** Per-file UndoManagers kept alive (paused when inactive) across file switches. */
+  private readonly undoManagers = new Map<string, UndoManager>()
 
   constructor(
     private readonly parent: HTMLElement,
@@ -323,7 +350,17 @@ export class Editor {
     const selection = select
       ? EditorSelection.single(clamp(loroToCmOffset(raw, select.from)), clamp(loroToCmOffset(raw, select.to)))
       : EditorSelection.single(clamp(place?.anchor ?? 0), clamp(place?.head ?? 0))
+    let undoManager = this.undoManagers.get(file.id)
+    if (!undoManager) {
+      undoManager = new UndoManager(this.doc, {
+        mergeInterval: 600,
+        maxUndoSteps: 500,
+        excludeOriginPrefixes: [TREE_ORIGIN, "decision", "comment", "boundary"],
+      })
+      this.undoManagers.set(file.id, undoManager)
+    }
     this.binding = bind(this.doc, file.text, {
+      undoManager,
       suggesting: () => this.suggestingAuthor,
       onChange: () => this.refreshSuggestions(),
     })
@@ -511,5 +548,7 @@ export class Editor {
 
   destroy(): void {
     this.close()
+    for (const manager of this.undoManagers.values()) manager.free()
+    this.undoManagers.clear()
   }
 }

@@ -7,7 +7,9 @@ export const links = StateField.define<DecorationSet>({
     for (const e of tr.effects)
       if (e.is(linked)) {
         if (!e.value) return Decoration.none
-        const { from, to } = e.value
+        const len = tr.state.doc.length
+        const from = Math.min(Math.max(0, e.value.from), len)
+        const to = Math.min(Math.max(from, e.value.to), len)
         const lines = [Decoration.line({ class: "cm-linked-line" }).range(tr.state.doc.lineAt(from).from)]
         if (to > from) lines.push(Decoration.mark({ class: "cm-linked" }).range(from, to))
         return Decoration.set(lines, true)
@@ -18,11 +20,11 @@ export const links = StateField.define<DecorationSet>({
 })
 export const reviewStyle = EditorView.theme({
   ".cm-linked-line": { boxShadow: "inset 4px 0 var(--color-accent)" },
-  ".cm-linked": { background: "var(--color-sync-soft)" },
-  ".cm-sug-ins": { color: "var(--color-ins)", background: "var(--color-ins-soft)", textDecoration: "underline" },
-  ".cm-sug-del": { color: "var(--color-del)", background: "var(--color-del-soft)", textDecoration: "line-through" },
+  ".cm-linked": { background: "color-mix(in srgb, var(--color-sync-soft) 55%, transparent)" },
+  ".cm-sug-ins": { color: "var(--color-ins)", background: "color-mix(in srgb, var(--color-ins-soft) 55%, transparent)", textDecoration: "underline" },
+  ".cm-sug-del": { color: "var(--color-del)", background: "color-mix(in srgb, var(--color-del-soft) 55%, transparent)", textDecoration: "line-through" },
   ".cm-comment-anchor": { borderBottom: "2px solid var(--color-comment-line)" },
-  ".cm-comment-active": { background: "var(--color-active)" },
+  ".cm-comment-active": { background: "color-mix(in srgb, var(--color-active) 55%, transparent)" },
   ".cm-problem-error": { textDecoration: "underline wavy var(--color-del)" },
   ".cm-problem-warning": { textDecoration: "underline wavy var(--color-comment-line)" },
 })

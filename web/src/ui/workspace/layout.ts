@@ -66,6 +66,7 @@ export function toggle(l: Layout, pane: "files" | "source" | "notes", width: num
 }
 export const limits = {
   files: { min: 180, max: 400, normal: 240 },
+  outline: { min: 100, normal: 240 },
   notes: { min: 280, max: 460, normal: 344 },
   source: { min: 360 },
   paper: { min: 320 },

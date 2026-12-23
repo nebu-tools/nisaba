@@ -199,14 +199,12 @@
   [data-tie] path { stroke-width: 1.5; stroke-linejoin: round; }
 
   .page-marks [data-mark] { position: absolute; box-sizing: border-box; }
-  [data-kind="comment"] { background: rgb(251 235 184 / 0.75); border-bottom: 2px dotted #A87A0C; }
-  [data-kind="ins"] { background: rgb(211 238 234 / 0.8); border-bottom: 2px solid #0B5F5A; }
-  [data-kind="del"] { background: rgb(249 223 226 / 0.8); }
-  .text-view [data-kind="del"] { text-decoration: line-through #9E2438; }
-  .page-marks [data-kind="del"] { border-bottom: 2px dashed #9E2438; }
+  .page-marks [data-kind="comment"] { background: rgb(251 235 184 / 0.75); border-bottom: 2px dotted #A87A0C; }
+  .page-marks [data-kind="ins"] { background: rgb(211 238 234 / 0.8); border-bottom: 2px solid #0B5F5A; }
+  .page-marks [data-kind="del"] { background: rgb(249 223 226 / 0.8); border-bottom: 2px dashed #9E2438; }
   /* On small pages a full line would weigh more than the words it marks. */
   .page-marks :is([data-kind="comment"], [data-kind="ins"], [data-kind="del"]) { border-bottom-width: clamp(1px, calc(1.75px * var(--page-scale, 1)), 2px); }
-  [data-kind="linked"] { background: rgb(211 220 250 / 0.8); }
+  .page-marks [data-kind="linked"] { background: rgb(211 220 250 / 0.8); }
   .page-marks [data-mark][data-active] { background-color: #FBD96B; }
 }
 @media (prefers-color-scheme: dark) { :root[data-dim-pages]:not([data-theme]) .page { filter: brightness(0.88); } }
@@ -237,7 +235,7 @@
   .source-pane .cm-editor { height: 100%; background: var(--color-surface); color: var(--color-syn-text); }
   .source-pane .cm-editor.cm-focused { outline: none; }
   .source-pane .cm-scroller { font-family: var(--font-source); overflow: auto; }
-  .source-pane .cm-content { padding: 14px 0; }
+  .source-pane .cm-content { padding: 16px 0 40vh; }
   .source-pane .cm-line { padding: 0 12px; }
   .source-pane .cm-gutters { background: var(--color-surface); color: var(--color-ink-3); border: 0; }
   .source-pane:has(.cm-focused) { box-shadow: inset 0 2px 0 var(--color-accent); }
@@ -267,8 +265,13 @@
   .divider { position: relative; width: 1px; flex: none; background: var(--color-line); cursor: col-resize; touch-action: none; z-index: 3; }
   .divider::before { content: ""; position: absolute; inset: 0 -4px; }
   .divider::after { content: ""; position: absolute; top: 7px; left: -12px; width: 24px; height: 24px; }
-  .divider:is(:hover, :focus-visible, [data-dragging])::before { inset: 0 -1px; background: var(--color-accent); }
+  .divider:is(:hover, :focus-visible, [data-dragging])::before { background: linear-gradient(var(--color-accent), var(--color-accent)) center / 3px 100% no-repeat; }
   @media (pointer: coarse) { .divider::after { width: 44px; height: 44px; left: -22px; top: 2px; } }
+
+  .divider-h { position: relative; height: 1px; flex: none; background: var(--color-line); cursor: row-resize; touch-action: none; z-index: 3; }
+  .divider-h::before { content: ""; position: absolute; inset: -4px 0; }
+  .divider-h:is(:hover, :focus-visible, [data-dragging])::before { background: linear-gradient(var(--color-accent), var(--color-accent)) center / 100% 3px no-repeat; }
+  @media (pointer: coarse) { .divider-h::before { inset: -12px 0; } }
 }
 
 @media (prefers-reduced-motion: reduce) {

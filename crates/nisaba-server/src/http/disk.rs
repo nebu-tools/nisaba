@@ -1,12 +1,16 @@
 //! Disk workspace status and reconciliation endpoints.
 
+use std::collections::BTreeSet;
+
 use axum::extract::State;
 use axum::response::IntoResponse;
 use tower_sessions::Session as TowerSession;
 
 use super::files::refused_update;
 use super::{Answer, App, Fail, Json, Need, Path, member};
-use crate::api::{CheckpointKind, DiskReconcileRequest, DiskReconcileResult, ErrorCode};
+use crate::api::{
+    CheckpointKind, DiskReconcileRequest, DiskReconcileResult, DiskResolutionAction, ErrorCode,
+};
 use crate::auth::AuthSession;
 use crate::project;
 use crate::store::CheckpointInsert;
@@ -85,6 +89,12 @@ pub async fn reconcile(
     let project_id = project.clone();
     let caller_id = caller.user.id.clone();
     let disk_path_for_task = disk_path.clone();
+    let keep_nisaba_paths: BTreeSet<String> = body
+        .resolutions
+        .iter()
+        .filter(|r| r.action == DiskResolutionAction::KeepNisaba)
+        .filter_map(|r| project::check_path(&r.path).ok())
+        .collect();
     let resolutions = body.resolutions;
 
     let ((checkpoint_id, applied), edits_after) = room
@@ -145,12 +155,13 @@ pub async fn reconcile(
     let projects_root_mat = app.projects_root().map(std::path::Path::to_path_buf);
     let project_mat = project.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        workspace_disk::materialize(
+        workspace_disk::materialize_with_force(
             &store_mat,
             projects_root_mat.as_deref(),
             &project_mat,
             disk_path.as_deref(),
             &files,
+            &keep_nisaba_paths,
         )
     })
     .await;

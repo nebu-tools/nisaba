@@ -122,10 +122,10 @@ export class StudioSession {
     return this.session.unsent
   }
   get editable() {
-    return this.status.access === "write" && ["owner", "editor"].includes(this.project.role)
+    return this.status.access === "write" && !this.status.demoted && this.status.link.kind !== "ended" && ["owner", "editor"].includes(this.project.role)
   }
   get commentable() {
-    return this.status.access === "write" && this.project.role !== "viewer"
+    return this.status.access === "write" && !this.status.demoted && this.status.link.kind !== "ended" && this.project.role !== "viewer"
   }
   private requireWrite(comment = false) {
     if (!(comment ? this.commentable : this.editable)) throw Error("Editing is paused.")
@@ -211,6 +211,7 @@ export class StudioSession {
     return this.preview.jumpToSource(file.path, toProjectedOffset(text, range.from))
   }
   open(id: string) {
+    if (this.fileId === id && this.editor?.current === id) return
     const f = this.session.index.get(id)
     if (!f?.text) return
     this.fileId = id
@@ -546,8 +547,8 @@ export class StudioSession {
   })
   readonly DeskMount = deskMount<StudioEvent>((nodes, emit) => {
     nodes.scroll.dataset.desk = ""
-    const preview = this.compiler()
     nodes.paperLane.append(this.surface)
+    const preview = this.compiler()
     const off = this.subscribe((e) => {
       if (e.type === "pages" || e.type === "loading") emit(e)
     })

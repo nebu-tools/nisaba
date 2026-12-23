@@ -22,6 +22,8 @@ interface State {
 
 const KEYWORDS = /^(?:let|set|show|import|include|if|else|for|while|in|return|break|continue|context|as|not|and|or|none|auto|true|false)\b/
 const IDENT = /^[A-Za-z_][\w-]*/
+const URL_RE = /^https?:\/\/(?:[^\s\])>.,;:!?]|[.,;:!?](?=[^\s\])>]))+/
+const WORD_CHAR = /[\p{L}\p{N}]/u
 
 function inCode(state: State): boolean {
   const top = state.code[state.code.length - 1]
@@ -76,6 +78,9 @@ function token(stream: StringStream, state: State): string | null {
       stream.next()
     }
     return "monospace"
+  }
+  if (!inCode(state) && !state.math && stream.match(URL_RE)) {
+    return "link"
   }
   if (stream.match("//")) {
     stream.skipToEnd()
@@ -154,12 +159,24 @@ function token(stream: StringStream, state: State): string | null {
     return "strong"
   }
   if (ch === "_") {
-    state.emph = !state.emph
+    const prev = stream.pos >= 2 ? stream.string[stream.pos - 2]! : ""
+    const next = stream.peek() ?? ""
+    if (!state.emph) {
+      if (!WORD_CHAR.test(prev) && next !== "" && !/\s/.test(next)) {
+        state.emph = true
+        return "emphasis"
+      }
+      return state.strong ? "strong" : null
+    }
+    if (!WORD_CHAR.test(next)) {
+      state.emph = false
+    }
     return "emphasis"
   }
   if (ch === "<" && stream.match(/^[\w:.-]+>/)) return "labelName"
   if (ch === "@" && stream.match(/^[\w:.-]*\w/)) return "link"
-  stream.match(/^[^\\#$*_<@`\]/]+/)
+  if (/\s/.test(ch)) stream.eatSpace()
+  else if (!/[(["']/.test(ch)) stream.match(/^[^\\#$*_<@`\]/\s(["']+/)
   return state.strong ? "strong" : state.emph ? "emphasis" : null
 }
 
