@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # Stage 1: build the Typst preview WASM module and extract bundled fonts.
-FROM rust:1.94-bookworm AS wasm-builder
+FROM rust:1.100-bookworm AS wasm-builder
 WORKDIR /app
 RUN rustup target add wasm32-unknown-unknown
 COPY Cargo.toml Cargo.lock ./
@@ -24,7 +24,7 @@ COPY --from=wasm-builder /app/web/public/fonts ./public/fonts
 RUN bun run build
 
 # Stage 3: compile nisaba-server with embedded web/dist-server.
-FROM rust:1.94-bookworm AS server-builder
+FROM rust:1.100-bookworm AS server-builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
