@@ -364,7 +364,7 @@ export class Editor {
           look,
           placeholder("This file is empty. Start typing."),
           this.writable.of(EditorState.readOnly.of(this.readOnly)),
-          EditorView.contentAttributes.of({ "aria-label": `Source of ${file.path}`, spellcheck: "false", autocapitalize: "off" }),
+          EditorView.contentAttributes.of({ "aria-label": `Source of ${file.path}`, spellcheck: "false", autocapitalize: "off", tabindex: "0" }),
           keymap.of([...completionKeymap, ...closeBracketsKeymap, ...searchKeymap, ...defaultKeymap, indentWithTab]),
           EditorView.domEventHandlers({ keydown: () => void (metrics.typedAt = performance.now()) }),
           EditorView.updateListener.of((update) => {

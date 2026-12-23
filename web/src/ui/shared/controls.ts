@@ -402,7 +402,7 @@ export const MenuButton = Html.component({
         Picked: ({ value }) => MenuMessage.Picked({ value }),
       },
       view: (m) =>
-        h.div.class("inline-flex min-w-0").children(
+        h.div.class("inline-flex", p.iconOnly ? "shrink-0" : "min-w-0").children(
           m
             .trigger({
               element: h.button
@@ -528,6 +528,3 @@ export const avatar = <M>(h: Html.H<M>, o: { name: string; letters: string; colo
     .class("who inline-grid size-6 shrink-0 place-items-center rounded-full text-[0.6875rem] font-bold leading-none", `who-${((o.color % 6) + 6) % 6}`)
     .attrs({ title: o.label ?? o.name, "aria-hidden": "true" })
     .children(o.letters)
-
-/** One consistent colour per person when the server does not say. */
-export const colorOf = (id: string) => [...id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7) % 6

@@ -110,7 +110,7 @@ export const SaveState = Html.component({
           p
             .trigger({
               element: h.button
-                .class("inline-flex h-7 min-w-0 cursor-default items-center gap-1.5 rounded-control px-2 hover:bg-sunken pointer-coarse:h-11", m.kind === "bad" && "font-bold text-bad")
+                .class("inline-flex h-7 min-w-7 cursor-default items-center justify-center gap-1.5 rounded-control px-2 hover:bg-sunken pointer-coarse:h-11", m.kind === "bad" && "font-bold text-bad")
                 .attrs({ id: "save-state", "aria-label": `${m.label}, save state`, title: "Save state (Ctrl+S says it aloud)" }),
             })
             .children(saveDot(h, m.kind), h.span.class("truncate", compact && (m.kind === "saved" || m.kind === "saving") && "sr-only").children(m.label)),

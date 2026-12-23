@@ -6,11 +6,13 @@ class Caret extends WidgetType {
   constructor(
     private readonly name: string,
     private readonly color: number,
+    private readonly at: number,
   ) {
     super()
   }
   override eq(other: Caret): boolean {
-    return other.name === this.name && other.color === this.color
+    // A caret that moved is drawn anew, which shows its name again for a moment.
+    return other.at === this.at && other.name === this.name && other.color === this.color
   }
   toDOM(view: EditorView): HTMLElement {
     const caret = document.createElement("span")
@@ -43,7 +45,7 @@ const field = StateField.define<DecorationSet>({
       const marks = effect.value.flatMap((c) => {
         const from = Math.min(c.anchor, c.head)
         const to = Math.max(c.anchor, c.head)
-        const caret = Decoration.widget({ widget: new Caret(c.name, c.color), side: 1 }).range(c.head)
+        const caret = Decoration.widget({ widget: new Caret(c.name, c.color, c.head), side: 1 }).range(c.head)
         return from === to ? [caret] : [Decoration.mark({ class: `cm-remote-selection who-${c.color}` }).range(from, to), caret]
       })
       return Decoration.set(marks, true)

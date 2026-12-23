@@ -389,9 +389,17 @@ export class StudioSession {
     this.locations.active = range
     this.editor?.highlight(range)
     this.editor?.reveal(range.from, range.to)
+    this.moved(range)
     this.decorate()
     this.draw()
     this.changed()
+  }
+  /** The editor does not report a selection that was put there for the reader, so the place is said here. */
+  private moved(range: Location) {
+    const before = this.editor && this.session.index.get(range.fileId)?.text?.toString().slice(0, range.to)
+    if (before === undefined) return
+    const start = before.lastIndexOf("\n") + 1
+    this.emit({ type: "cursor", line: before.split("\n").length, column: before.length - start + 1, range })
   }
   deactivate() {
     this.activeId = undefined

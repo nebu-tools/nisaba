@@ -7,7 +7,7 @@ import { pathProblem } from "../../sync/files"
 import type { StudioSession } from "../../workspace/session"
 import { act } from "../shared/act"
 import { button, choices, confirm, dialog, iconButton, MenuButton, popup, tag, type MenuRow } from "../shared/controls"
-import { copyText, focusOn, rememberFocus, returnFocus } from "../shared/dom"
+import { copyText, focusIfLost, focusOn, rememberFocus, returnFocus } from "../shared/dom"
 import { IncomingFiles, pickFiles, windowDrop, type Incoming } from "../shared/files"
 import { plural } from "../shared/format"
 import { icon } from "../shared/icons"
@@ -147,7 +147,11 @@ export const FileTree = Html.component({
       // The first press opens it and stays in the tree; a second one goes to the source.
       return $.evolve({ focused: keyOf(row) }).emit({ _tag: "OpenFile", id: row.id, focus: row.id === $.props.snap.fileId })
     },
-    Menu: ($, { row }) => $.evolve({ menu: row, ...(row ? { focused: keyOf(row) } : {}) }),
+    Menu: ($, { row }) => {
+      if (row) return $.evolve({ menu: row, focused: keyOf(row) })
+      // Closing by a press elsewhere leaves the focus where the person put it.
+      return $.model.menu ? $.evolve({ menu: null }).run(focusIfLost(css(keyOf($.model.menu)))) : $.model
+    },
     Picked: ($, { value }) => {
       const row = $.model.menu
       if (!row) return $.model

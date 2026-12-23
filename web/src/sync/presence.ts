@@ -41,7 +41,8 @@ const TIMEOUT_MS = 30_000
 const REFRESH_MS = 10_000
 const COLORS = 6
 
-function colorOf(user: string): number {
+/** One of six colours, the same for a person everywhere. */
+export function colorOf(user: string): number {
   let hash = 0
   for (let i = 0; i < user.length; i++) hash = (hash * 31 + user.charCodeAt(i)) >>> 0
   return hash % COLORS
