@@ -14,7 +14,7 @@ RUN WASM_BINDGEN_VER="$(awk '/name = "wasm-bindgen"/{getline; gsub(/.*= "|"/,"")
     && cargo run --locked --release -q -p nisaba-compile-core --example write-fonts -- web/public/fonts
 
 # Stage 2: build the web client into web/dist-server.
-FROM oven/bun:1.3 AS web-builder
+FROM oven/bun:1.5 AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/bun.lock* ./
 RUN bun install --frozen-lockfile
