@@ -21,6 +21,7 @@ import { CommandPalette } from "./CommandPalette"
 import { issue, onCommand, type CommandId } from "./commands"
 import { DiskReconcileModal } from "./DiskReconcileModal"
 import { ExportModal } from "./ExportModal"
+import { GitSyncModal } from "./GitSyncModal"
 import { HistoryDrawer } from "./HistoryDrawer"
 import type { Notes, Snapshot } from "./notes"
 import { NamesSchema } from "./ReviewRail"
@@ -29,7 +30,7 @@ import { shortcutSheet } from "./ShortcutSheet"
 import { TypesetPicker } from "./TypesetPicker"
 import { Cursor, WhereAmI } from "./WhereAmI"
 
-const What = Schema.Literals(["palette", "goto-file", "typeset", "export", "share", "history", "disk", "appearance", "shortcuts", "where", "rename", "delete", "leave"])
+const What = Schema.Literals(["palette", "goto-file", "typeset", "export", "share", "history", "github", "disk", "appearance", "shortcuts", "where", "rename", "delete", "leave"])
 type What = typeof What.Type
 const ProjectSchema = opaque<Project>("Project")
 const Message = UiSchema.TaggedEnum({
@@ -101,6 +102,7 @@ export const Dialogs = Html.component({
       export: show("export"),
       share: show("share"),
       history: show("history"),
+      github: show("github"),
       disk: show("disk"),
       appearance: show("appearance"),
       shortcuts: show("shortcuts"),
@@ -113,7 +115,7 @@ export const Dialogs = Html.component({
   ],
   update: {
     Show: ($, { what }) =>
-      what === "share" && $.props.guest
+      (what === "share" || what === "github") && $.props.guest
         ? $.model
         : $.evolve({ open: what, problem: null, ...($.model.exporting ? {} : { exportError: null }) }).run(rememberFocus()),
     Hide: ($) => $.evolve({ open: null }).run(returnFocus()),
@@ -196,6 +198,8 @@ export const Dialogs = Html.component({
           return ShareModal(h, { key: "share", props: { project: { ...project, role: snap.role }, me: me.id }, onEmit: { ...hide, Left: () => Message.Gone({ words: `You left "${project.name}"` }) } })
         case "history":
           return HistoryDrawer(h, { key: "history", props: { project: project.id, editable: studio.editable }, onEmit: hide })
+        case "github":
+          return GitSyncModal(h, { key: "github", props: { project: { ...project, role: snap.role } }, onEmit: hide })
         case "disk":
           return DiskReconcileModal(h, { key: "disk", props: { project: { ...project, role: snap.role } }, onEmit: { ...hide, Applied: () => Message.Hide() } })
         case "appearance": {

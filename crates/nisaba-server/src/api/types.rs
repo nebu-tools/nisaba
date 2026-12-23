@@ -495,6 +495,67 @@ pub struct DiskReconcileResult {
     pub applied: u32,
 }
 
+/// `GET /api/projects/{project}/git`: GitHub repository connection and sync status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GitStatus {
+    pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub repo_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub subdir: Option<String>,
+    pub has_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub last_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub last_synced_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub in_sync: Option<bool>,
+    #[serde(default)]
+    pub changes: Vec<DiskFileChange>,
+}
+
+/// `POST /api/projects/{project}/git`: connects a project to a GitHub repository.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitConnectRequest {
+    pub repo_url: String,
+    /// Branch name (defaults to `main`).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Optional subdirectory inside the repository.
+    #[serde(default)]
+    pub subdir: Option<String>,
+    /// Optional personal access token for private repositories or pushing.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// Answer of `POST /api/projects/{project}/git/pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GitPullResult {
+    pub applied: u32,
+    pub checkpoint_id: Option<String>,
+    pub commit: String,
+    pub conflicts: Vec<DiskFileChange>,
+}
+
+/// `POST /api/projects/{project}/git/push`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitPushRequest {
+    /// Commit message.
+    pub message: String,
+}
+
+/// Answer of `POST /api/projects/{project}/git/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GitPushResult {
+    pub pushed: bool,
+    pub commit: String,
+}
+
 /// Lifecycle state of an invitation link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -821,6 +882,7 @@ pub enum ErrorCode {
     SoleOwner,
     LastAdmin,
     ProjectReplaced,
+    GitBehind,
     InvitationExpired,
     InvitationUsed,
     ResetExpired,
@@ -834,6 +896,7 @@ pub enum ErrorCode {
     TooManyAttempts,
     Internal,
     PackageUnavailable,
+    GitFailed,
     Busy,
     TryAgain,
     ExportBusy,
@@ -861,6 +924,7 @@ impl ErrorCode {
         Self::SoleOwner,
         Self::LastAdmin,
         Self::ProjectReplaced,
+        Self::GitBehind,
         Self::InvitationExpired,
         Self::InvitationUsed,
         Self::ResetExpired,
@@ -874,6 +938,7 @@ impl ErrorCode {
         Self::TooManyAttempts,
         Self::Internal,
         Self::PackageUnavailable,
+        Self::GitFailed,
         Self::Busy,
         Self::TryAgain,
         Self::ExportBusy,
@@ -902,6 +967,7 @@ impl ErrorCode {
             Self::SoleOwner => "sole_owner",
             Self::LastAdmin => "last_admin",
             Self::ProjectReplaced => "project_replaced",
+            Self::GitBehind => "git_behind",
             Self::InvitationExpired => "invitation_expired",
             Self::InvitationUsed => "invitation_used",
             Self::ResetExpired => "reset_expired",
@@ -915,6 +981,7 @@ impl ErrorCode {
             Self::TooManyAttempts => "too_many_attempts",
             Self::Internal => "internal",
             Self::PackageUnavailable => "package_unavailable",
+            Self::GitFailed => "git_failed",
             Self::Busy => "busy",
             Self::TryAgain => "try_again",
             Self::ExportBusy => "export_busy",
@@ -939,7 +1006,8 @@ impl ErrorCode {
             | Self::LastOwner
             | Self::SoleOwner
             | Self::LastAdmin
-            | Self::ProjectReplaced => 409,
+            | Self::ProjectReplaced
+            | Self::GitBehind => 409,
             Self::InvitationExpired
             | Self::InvitationUsed
             | Self::ResetExpired
@@ -949,7 +1017,7 @@ impl ErrorCode {
             Self::CompileFailed | Self::ExportOutOfMemory | Self::ExportOutOfTime => 422,
             Self::TooManyAttempts => 429,
             Self::Internal => 500,
-            Self::PackageUnavailable => 502,
+            Self::PackageUnavailable | Self::GitFailed => 502,
             Self::Busy
             | Self::TryAgain
             | Self::ExportBusy
@@ -991,6 +1059,7 @@ impl ErrorCode {
             Self::ProjectReplaced => {
                 "The project was replaced by an archive import; reload and try again."
             }
+            Self::GitBehind => "The remote Git branch has new commits; pull before pushing.",
             Self::InvitationExpired => "This invitation has expired.",
             Self::InvitationUsed => "This invitation has already been used.",
             Self::ResetExpired => "This password-reset link has expired.",
@@ -1006,6 +1075,7 @@ impl ErrorCode {
             Self::PackageUnavailable => {
                 "The package registry could not be reached or sent something unusable."
             }
+            Self::GitFailed => "A Git operation failed while talking to the remote repository.",
             Self::Busy => "All password workers are busy; try again after `retry_after`.",
             Self::TryAgain => {
                 "A large update to this project is on its way and holds the space; try again in a minute."

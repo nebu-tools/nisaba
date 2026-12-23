@@ -55,6 +55,7 @@ const table = [
   { id: "export", label: "Export", group: "Project", keys: "Mod+Shift+D" },
   { id: "share", label: "Share", group: "Project" },
   { id: "history", label: "History", group: "Project" },
+  { id: "github", label: "GitHub sync", group: "Project" },
   { id: "disk", label: "Reconcile from disk", group: "Project", needs: "edit" },
   { id: "make-default", label: "Make this the project default", group: "Project", needs: "own" },
   { id: "rename-project", label: "Rename project", group: "Project", needs: "own" },

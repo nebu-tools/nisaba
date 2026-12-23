@@ -151,11 +151,73 @@ async fn registry() -> (String, tokio::task::JoinHandle<()>) {
     (url, task)
 }
 
+enum Target {
+    Binary(Server),
+    Local(InProcess),
+}
+
+impl Target {
+    fn base(&self) -> &str {
+        match self {
+            Self::Binary(s) => &s.base,
+            Self::Local(s) => &s.base,
+        }
+    }
+}
+
+/// Creates a local bare Git repository with an initial commit on `main`.
+fn init_bare_repo() -> (tempfile::TempDir, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("remote.git");
+    let work = tmp.path().join("seed");
+    let run = |args: &[&str], cwd: Option<&std::path::Path>| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(
+        &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+        None,
+    );
+    run(
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+        None,
+    );
+    std::fs::write(work.join("main.typ"), "= Rock pools\n").unwrap();
+    run(&["add", "-A"], Some(&work));
+    run(
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "-m",
+            "Initial commit",
+        ],
+        Some(&work),
+    );
+    run(&["push", "origin", "HEAD:main"], Some(&work));
+    let url = format!("file://{}", bare.display());
+    (tmp, url)
+}
+
 /// A server with the administrator of the route examples, a project they
 /// own with an asset, a member, and a second account that is no member.
 struct Fixture {
-    server: Server,
+    server: Target,
     _dir: tempfile::TempDir,
+    _git_dir: Option<tempfile::TempDir>,
     _registry: tokio::task::JoinHandle<()>,
     admin: reqwest::Client,
     admin_cookie: String,
@@ -169,6 +231,7 @@ struct Fixture {
     share_link_id: String,
     share_token: String,
     reset_token: String,
+    git_url: Option<String>,
     hash: String,
     font: String,
 }
@@ -183,13 +246,25 @@ const ADMIN_PASSWORD: &str = "barnacle tide";
 async fn fixture(op: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (url, registry) = registry().await;
-    let server = Server::start_with(dir.path(), &["--package-registry", &url]);
-    let base = server.base.clone();
+    let is_git_mutation = matches!(
+        op,
+        "git_connect" | "git_disconnect" | "git_pull" | "git_push" | "git_reconcile"
+    );
+    let (server, git_dir, git_url) = if is_git_mutation {
+        let (gdir, gurl) = init_bare_repo();
+        let proc = InProcess::start_with_local_git(dir.path()).await;
+        (Target::Local(proc), Some(gdir), Some(gurl))
+    } else {
+        let srv = Server::start_with(dir.path(), &["--package-registry", &url]);
+        (Target::Binary(srv), None, None)
+    };
+    let base = server.base().to_owned();
     let admin = browser(&base);
     if op == "setup" {
         return Fixture {
             server,
             _dir: dir,
+            _git_dir: git_dir,
             _registry: registry,
             admin_cookie: String::new(),
             keeper: browser(&base),
@@ -202,6 +277,7 @@ async fn fixture(op: &str) -> Fixture {
             share_link_id: String::new(),
             share_token: String::new(),
             reset_token: String::new(),
+            git_url,
             hash: String::new(),
             font: String::new(),
         };
@@ -309,7 +385,10 @@ async fn fixture(op: &str) -> Fixture {
         .json()
         .await
         .unwrap();
-    let font = fonts[0]["file"].as_str().unwrap().to_owned();
+    let font = fonts[0]["file"]
+        .as_str()
+        .unwrap_or("missing.ttf")
+        .to_owned();
     if op == "admin_package_delete" {
         let res = admin
             .post(format!("{base}/api/admin/packages"))
@@ -319,9 +398,22 @@ async fn fixture(op: &str) -> Fixture {
             .unwrap();
         assert_eq!(res.status(), 201);
     }
+    if matches!(
+        op,
+        "git_disconnect" | "git_pull" | "git_push" | "git_reconcile"
+    ) {
+        let res = admin
+            .post(format!("{base}/api/projects/{project}/git"))
+            .json(&json!({"repo_url": git_url.as_ref().unwrap(), "branch": "main"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+    }
     Fixture {
         server,
         _dir: dir,
+        _git_dir: git_dir,
         _registry: registry,
         admin,
         admin_cookie,
@@ -334,6 +426,7 @@ async fn fixture(op: &str) -> Fixture {
         share_link_id,
         share_token,
         reset_token,
+        git_url,
         hash,
         font,
     }
@@ -481,7 +574,7 @@ async fn call(
     body: Option<Vec<u8>>,
 ) -> reqwest::Response {
     let method = reqwest::Method::from_bytes(op.method.as_bytes()).unwrap();
-    let url = format!("{}{path}{}", f.server.base, op.query());
+    let url = format!("{}{path}{}", f.server.base(), op.query());
     let mut req = client
         .request(method, url)
         .header("origin", origin.unwrap_or("https://elsewhere.example"));
@@ -518,7 +611,7 @@ async fn error_is_described(doc: &Value, op: &Op, res: reqwest::Response, want: 
 #[expect(clippy::too_many_lines, reason = "checks every error and success path")]
 async fn check(doc: &Value, op: &Op) {
     let f = fixture(&op.name).await;
-    let base = f.server.base.clone();
+    let base = f.server.base().to_owned();
     let own = Some(base.as_str());
     let path = fill(&op.path, &f, false);
     let archive_zip = if matches!(
@@ -533,7 +626,15 @@ async fn check(doc: &Value, op: &Op) {
         None
     };
     let valid_body = || {
-        if let Some(ref zip) = archive_zip {
+        if op.name == "git_connect" {
+            Some(
+                serde_json::to_vec(&json!({
+                    "repo_url": f.git_url.as_ref().unwrap(),
+                    "branch": "main",
+                }))
+                .unwrap(),
+            )
+        } else if let Some(ref zip) = archive_zip {
             Some(zip.clone())
         } else if op.bytes_body() {
             Some(DOT.to_vec())

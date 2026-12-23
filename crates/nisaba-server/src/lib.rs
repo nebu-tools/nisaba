@@ -12,6 +12,7 @@ pub mod crash;
 pub mod dates;
 pub mod export;
 pub mod fonts;
+pub mod git_sync;
 pub mod http;
 pub mod limits;
 pub mod packages;

@@ -95,6 +95,7 @@ export const FileTree = Html.component({
     entrypoint: Schema.String,
     owner: Schema.Boolean,
     disk: Schema.Boolean,
+    guest: Schema.optional(Schema.Boolean),
   }),
   model: Schema.Struct({
     closed: Schema.Array(Schema.String),
@@ -195,6 +196,7 @@ export const FileTree = Html.component({
       if (value === "upload") return next.run(pickFiles((files) => Message.Chosen({ files, folder })))
       if (value === "upload-folder") return next.run(pickFiles((files) => Message.Chosen({ files, folder }), { folder: true }))
       if (value === "collapse") return $.evolve({ closed: foldersOf($.props.snap.files.map((f) => f.path)) })
+      if (value === "github") return next.run(issue("github"))
       if (value === "disk") return next.run(issue("disk"))
       return next
     },
@@ -294,7 +296,7 @@ export const FileTree = Html.component({
     Failed: ($, { message }) => $.evolve({ busy: false, open: null }).run(failure(message)),
   },
   view: (h, m) => {
-    const { studio, snap, entrypoint, owner, disk } = h.props
+    const { studio, snap, entrypoint, owner, disk, guest } = h.props
     const editable = studio.editable
     const rows = rowsOf(snap.files, new Set(m.closed))
     const now = currentKey(rows, m.focused, snap.fileId)
@@ -398,6 +400,7 @@ export const FileTree = Html.component({
               align: "end",
               items: [
                 ...(editable ? [{ value: "upload-folder", label: "Upload folder" }] : []),
+                ...(!guest ? [{ value: "github", label: "GitHub sync" }] : []),
                 ...(editable && disk ? [{ value: "disk", label: "Reconcile from disk" }] : []),
                 { value: "collapse", label: "Collapse all" },
               ],

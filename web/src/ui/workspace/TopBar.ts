@@ -35,6 +35,7 @@ export const projectMenu = (o: { role: Project["role"]; disk: boolean; guest: bo
     { value: "typeset", label: "Choose the manuscript to typeset" },
     ...(owner ? [{ value: "make-default", label: "Make project default", disabled: o.atDefault }] : []),
     { value: "history", label: "History", line: true },
+    ...(o.guest ? [] : [{ value: "github", label: "GitHub sync" }]),
     ...(writer && o.disk ? [{ value: "disk", label: "Reconcile from disk" }] : []),
     { value: "appearance", label: "Appearance" },
     { value: "shortcuts", label: "All shortcuts", hint: "F1" },

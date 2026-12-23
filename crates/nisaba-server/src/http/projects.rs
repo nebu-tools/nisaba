@@ -314,6 +314,7 @@ pub async fn delete(
 ) -> Answer {
     let (caller, _) = member(&app, &auth_session, &session, &project, Need::Owner).await?;
     app.store_ref().delete_project(&project)?;
+    app.git_locks().remove(&project);
     app.rooms().evict(&project).await;
     tracing::info!(project, user = %caller.user.id, "project deleted");
     Ok(StatusCode::NO_CONTENT.into_response())

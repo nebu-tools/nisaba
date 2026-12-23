@@ -26,6 +26,7 @@
 mod accounts;
 mod assets;
 mod checkpoints;
+mod git;
 mod invitations;
 mod log;
 mod projects;
@@ -43,6 +44,7 @@ use crate::access::Grants;
 pub use accounts::{SessionInfo, Setup, new_id};
 pub use assets::is_hash;
 pub use checkpoints::{CheckpointInsert, StoredCheckpoint};
+pub use git::ProjectGitRecord;
 pub use invitations::{InvitationRefusal, ResetRefusal};
 pub use projects::Refusal;
 pub use sessions::{CREATED_AT_SESSION_KEY, GUEST_SESSION_KEY, USER_ID_SESSION_KEY};
@@ -162,6 +164,16 @@ CREATE TABLE IF NOT EXISTS project_assets (
   PRIMARY KEY (project_id, hash)
 );
 CREATE INDEX IF NOT EXISTS project_assets_hash ON project_assets(hash);
+CREATE TABLE IF NOT EXISTS project_git (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  repo_url TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  subdir TEXT,
+  token TEXT,
+  last_commit TEXT,
+  last_synced_at INTEGER,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value BLOB NOT NULL
@@ -288,7 +300,7 @@ impl Store {
     }
 
     fn open_with(dir: &Path, exclusive: bool) -> StoreResult<Self> {
-        for sub in ["assets", "fonts", "packages", "projects"] {
+        for sub in ["assets", "fonts", "git", "packages", "projects"] {
             std::fs::create_dir_all(dir.join(sub))?;
         }
         let lock = if exclusive { Some(lock(dir)?) } else { None };

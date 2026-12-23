@@ -359,6 +359,8 @@ impl Store {
         for hash in orphans {
             self.remove_asset_file(&hash);
         }
+        let _ = std::fs::remove_dir_all(self.dir().join("git").join(project_id));
+        crate::workspace_disk::remove_manifest(self.dir(), &format!("git-{project_id}"));
         self.write(|c| Ok(c.execute_batch("PRAGMA incremental_vacuum")?))?;
         Ok(())
     }

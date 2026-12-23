@@ -34,7 +34,7 @@ RUN cargo build --locked --release -p nisaba-server
 # Stage 4: minimal non-root runtime image.
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system nisaba \
     && useradd --system --gid nisaba --home-dir /data --create-home nisaba \
