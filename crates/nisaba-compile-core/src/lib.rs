@@ -17,11 +17,16 @@
 //! has not given with [`LiveCompiler::add_package`] fails with a problem
 //! that names it, and lists it in [`Compiled::missing_packages`].
 
+mod ide;
 pub mod packages;
-pub mod references;
+mod pdf_review;
+mod reading;
 mod text_layer;
 
-pub use text_layer::TextRun;
+pub use ide::{CompletionItem, CompletionResult, HeadingEntry, TooltipInfo, format_typst};
+pub use pdf_review::{PdfComment, PdfCommentMessage, PdfSuggestion};
+pub use reading::{ReadingBlock, ReadingCell, ReadingSegment};
+pub use text_layer::{PageRect, SourceRange, TextRun};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -163,6 +168,7 @@ impl LiveCompiler {
                 infos: fonts.iter().map(|f| f.info.clone()).collect(),
                 missing: Mutex::new(BTreeSet::new()),
                 packages: HashMap::new(),
+                package_list: Vec::new(),
                 used_packages: Mutex::new(BTreeSet::new()),
                 missing_packages: Mutex::new(BTreeSet::new()),
                 today: None,
@@ -294,6 +300,16 @@ impl LiveCompiler {
             entries.insert(id, entry);
         }
         self.world.packages.insert(spec, entries);
+        self.world.package_list = self
+            .world
+            .packages
+            .keys()
+            .cloned()
+            .map(|s| (s, None))
+            .collect();
+        self.world
+            .package_list
+            .sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
         Ok(())
     }
 
@@ -420,6 +436,13 @@ impl LiveCompiler {
         text_layer::page_text(self.document.as_ref(), index)
     }
 
+    /// Extracts semantic reading-order blocks with UTF-16 source ranges for
+    /// the accessible Text View.
+    #[must_use]
+    pub fn reading_blocks(&self) -> Vec<ReadingBlock> {
+        reading::reading_blocks(&self.world, self.document.as_ref())
+    }
+
     /// Maps a point `(x, y)` in Typst points on page `index` to `(path, utf16_offset)`.
     #[must_use]
     pub fn source_at(&self, index: usize, x: f32, y: f32) -> Option<(String, usize)> {
@@ -436,6 +459,95 @@ impl LiveCompiler {
     #[must_use]
     pub fn entry(&self) -> &str {
         &self.entry
+    }
+
+    /// Changes the entry file this compiler is rooted at and clears the cached layout.
+    pub fn set_entry(&mut self, entry: &str) -> Result<(), String> {
+        let main = file_id(entry)?;
+        if self.entry != entry || self.world.main != main {
+            self.world.main = main;
+            entry.clone_into(&mut self.entry);
+            self.document = None;
+        }
+        Ok(())
+    }
+
+    /// Returns Typst autocompletion candidates at `utf16_offset` in `path`.
+    #[must_use]
+    pub fn complete(
+        &self,
+        path: &str,
+        utf16_offset: usize,
+        explicit: bool,
+    ) -> Option<CompletionResult> {
+        ide::complete(
+            &self.world,
+            self.document.as_ref(),
+            path,
+            utf16_offset,
+            explicit,
+        )
+    }
+
+    /// Returns hover documentation or value representation at `utf16_offset` in `path`.
+    #[must_use]
+    pub fn tooltip(&self, path: &str, utf16_offset: usize) -> Option<TooltipInfo> {
+        ide::tooltip(&self.world, self.document.as_ref(), path, utf16_offset)
+    }
+
+    /// Extracts AST headings from `path` using `typst-syntax`.
+    #[must_use]
+    pub fn outline(&self, path: &str) -> Vec<HeadingEntry> {
+        ide::outline(&self.world, path)
+    }
+
+    /// Maps a UTF-16 source range in `path` to merged line bounding boxes on rendered pages.
+    #[must_use]
+    pub fn range_rects(&self, path: &str, start_utf16: usize, end_utf16: usize) -> Vec<PageRect> {
+        text_layer::range_rects(
+            &self.world,
+            self.document.as_ref(),
+            path,
+            start_utf16,
+            end_utf16,
+        )
+    }
+
+    /// Resolves a drag/text-selection range `(x1, y1)` → `(x2, y2)` on `page` back to
+    /// a UTF-16 source range in the project file.
+    #[must_use]
+    pub fn source_range_at(
+        &self,
+        page: usize,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> Option<SourceRange> {
+        text_layer::source_range_at(&self.world, self.document.as_ref(), page, x1, y1, x2, y2)
+    }
+
+    /// Exports the last good layout with native ISO-32000 `/Highlight`, `/Popup`,
+    /// and linked `/Text` annotations for each comment.
+    pub fn pdf_with_annotations(
+        &self,
+        kind: PdfKind,
+        comments: &[PdfComment],
+    ) -> Result<Vec<u8>, String> {
+        pdf_review::pdf_with_annotations(self, kind, comments)
+    }
+
+    /// Exports a self-contained rendered review PDF with visual highlight overlays,
+    /// numbered comment badges, tracked-change tints/strikethroughs, optional native
+    /// PDF annotations, and a Typst-typeset summary appendix.
+    pub fn pdf_rendered_review(
+        &self,
+        kind: PdfKind,
+        comments: &[PdfComment],
+        suggestions: &[PdfSuggestion],
+        include_annotations: bool,
+    ) -> Result<Vec<u8>, String> {
+        pdf_review::pdf_rendered_review(self, kind, comments, suggestions, include_annotations)
     }
 }
 
@@ -461,6 +573,7 @@ struct ProjectWorld {
     infos: Vec<FontInfo>,
     missing: Mutex<BTreeSet<usize>>,
     packages: HashMap<PackageSpec, HashMap<FileId, Entry>>,
+    package_list: Vec<(PackageSpec, Option<ecow::EcoString>)>,
     used_packages: Mutex<BTreeSet<String>>,
     missing_packages: Mutex<BTreeSet<String>>,
     today: Option<Datetime>,
@@ -921,5 +1034,31 @@ mod packages_fonts_and_archival_pdf {
         let second = c.compile();
         assert!(!second.ok, "65 packages must still fail on compile 2");
         assert_eq!(second.used_packages.len(), PACKAGES_PER_COMPILE_MAX);
+    }
+
+    #[test]
+    fn set_entry_switches_root_and_clears_cached_layout() {
+        let mut c = compiler();
+        c.write("main.typ", FileContents::Text("= Main Entry\nHello".into()));
+        c.write(
+            "alt.typ",
+            FileContents::Text("= Alt Entry\n#pagebreak()\nPage two".into()),
+        );
+        assert_eq!(c.entry(), "main.typ");
+        let first = c.compile();
+        assert!(first.ok, "{:?}", first.problems);
+        assert_eq!(first.pages.len(), 1);
+
+        c.set_entry("alt.typ").unwrap();
+        assert_eq!(c.entry(), "alt.typ");
+        // Cached layout is cleared until recompile.
+        assert!(c.page_text(0).is_empty());
+        assert!(c.pdf(PdfKind::Plain).is_err());
+
+        let second = c.compile();
+        assert!(second.ok, "{:?}", second.problems);
+        assert_eq!(second.pages.len(), 2);
+        assert!(c.page_text(0).iter().any(|r| r.text.contains("Alt")));
+        assert!(c.set_entry("../escape.typ").is_err());
     }
 }

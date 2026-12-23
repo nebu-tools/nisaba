@@ -467,12 +467,21 @@ async fn an_expired_session_and_a_lost_membership_close_differently() {
     let bea = account(dir.path(), "b@example.org", false);
     add(&owner, base, &project, "b@example.org", "editor").await;
     // The owner's session expires; Bea loses her membership.
-    let owner_id = server.user_id("a@example.org");
-    server
-        .store
-        .create_session_for("short-lived", &owner_id, 2)
-        .unwrap();
-    let mut expiring = Peer::connect(base, "nisaba_session=short-lived", &project, 31).await;
+    let (_, owner_cookie) = log_in(base).await;
+    let owner_sid = owner_cookie.split_once('=').unwrap().1;
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed()
+        + 2;
+    let conn = rusqlite::Connection::open(dir.path().join("nisaba.db")).unwrap();
+    conn.execute(
+        "UPDATE tower_sessions SET expiry_date = ?2 WHERE id = ?1",
+        rusqlite::params![owner_sid, exp],
+    )
+    .unwrap();
+    let mut expiring = Peer::connect(base, &owner_cookie, &project, 31).await;
     let (_, cookie) = log_in_as(base, "b@example.org").await;
     let mut removed = Peer::connect(base, &cookie, &project, 32).await;
     let res = owner

@@ -2,7 +2,7 @@
  * Pure coordinate conversion and stale-compile helpers for the preview text
  * layer and source ↔ preview jumps.
  */
-import type { TextRun } from "./messages"
+import type { TextRun } from "../compiler/protocol"
 
 export interface PageRect {
   left: number

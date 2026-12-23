@@ -83,6 +83,7 @@ async fn export_reads_the_same_state_as_sync() {
     // Typst's PDF output is deterministic, so compiling the text the client
     // holds must give byte-for-byte the PDF the server exported.
     let local = nisaba_server::export::compile_here(nisaba_server::export::ExportRequest {
+        entrypoint: "main.typ".into(),
         today,
         files: vec![(
             "main.typ".into(),
@@ -91,6 +92,10 @@ async fn export_reads_the_same_state_as_sync() {
         packages: Vec::new(),
         fonts: Vec::new(),
         archival: false,
+        annotated: false,
+        review: false,
+        comments: Vec::new(),
+        suggestions: Vec::new(),
     })
     .unwrap();
     assert_eq!(local, bytes.to_vec());
@@ -682,12 +687,21 @@ async fn an_expiring_session_closes_its_socket() {
     let base = &server.base;
     let (owner, _) = sign_up(base).await;
     let project = new_project(&owner, base).await;
-    let user = server.user_id("a@example.org");
-    server
-        .store
-        .create_session_for("short-lived", &user, 2)
-        .unwrap();
-    let mut a = Peer::connect(base, "nisaba_session=short-lived", &project, 11).await;
+    let (_, short_cookie) = log_in(base).await;
+    let short_id = short_cookie.split_once('=').unwrap().1;
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed()
+        + 2;
+    let conn = rusqlite::Connection::open(dir.path().join("nisaba.db")).unwrap();
+    conn.execute(
+        "UPDATE tower_sessions SET expiry_date = ?2 WHERE id = ?1",
+        rusqlite::params![short_id, exp],
+    )
+    .unwrap();
+    let mut a = Peer::connect(base, &short_cookie, &project, 11).await;
     let started = std::time::Instant::now();
     assert_eq!(closed_with(&mut a.ws).await, 4401);
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -1064,57 +1078,17 @@ async fn a_full_password_queue_answers_503() {
     assert!(busy <= 80 - 20, "{busy} refused; 20 fit");
 }
 
-/// On a system that cannot sandbox exports, an export is refused with a
-/// clear error unless the server allows it.
+/// The server says at start that exports are ready and prints its limits.
 #[tokio::test]
-async fn an_unsandboxed_export_is_refused_unless_allowed() {
-    use nisaba_server::config::ExportLimits;
-    use nisaba_server::export::Exporter;
-    use nisaba_server::sandbox::Sandbox;
-    let exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_nisaba"));
-    let none = || Sandbox::Off("no Landlock in this test".into());
-    let dir = tempfile::tempdir().unwrap();
-    let server = InProcess::start_with(
-        dir.path(),
-        Exporter::with_sandbox(exe.clone(), ExportLimits::default(), none()),
-    )
-    .await;
-    let (client, _) = sign_up(&server.base).await;
-    let project = new_project(&client, &server.base).await;
-    let res = export(&client, &server.base, &project).await;
-    assert_eq!(res.status(), 503);
-    let message = res.text().await.unwrap();
-    assert!(message.contains("cannot sandbox"), "{message}");
-    assert!(message.contains("--allow-unsandboxed-export"), "{message}");
-    drop(server);
-    let dir = tempfile::tempdir().unwrap();
-    let limits = ExportLimits {
-        allow_unsandboxed: true,
-        ..ExportLimits::default()
-    };
-    let server =
-        InProcess::start_with(dir.path(), Exporter::with_sandbox(exe, limits, none())).await;
-    let (client, _) = sign_up(&server.base).await;
-    let project = new_project(&client, &server.base).await;
-    assert_eq!(export(&client, &server.base, &project).await.status(), 200);
-}
-
-/// The server says at start whether exports are sandboxed.
-#[tokio::test]
-async fn the_start_log_says_whether_exports_are_sandboxed() {
+async fn the_start_log_says_exports_are_ready() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path());
     let lines: Vec<_> = server
         .start
         .iter()
-        .filter(|l| l.starts_with("exports are"))
+        .filter(|l| l.starts_with("exports are ready"))
         .collect();
     assert_eq!(lines.len(), 1, "{:?}", server.start);
-    let allowed = Server::start_with(
-        tempfile::tempdir().unwrap().path(),
-        &["--allow-unsandboxed-export"],
-    );
-    assert!(allowed.start.iter().any(|l| l.starts_with("exports are")));
 }
 
 const ENDLESS: &str = "#for a in range(100000) { for b in range(100000) { } }";

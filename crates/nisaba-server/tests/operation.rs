@@ -218,7 +218,7 @@ async fn the_health_check_answers() {
     let body: serde_json::Value = res.json().await.unwrap();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["web_client"], true);
-    assert!(["sandboxed", "unsandboxed", "off"].contains(&body["exports"].as_str().unwrap()));
+    assert!(["ready", "off"].contains(&body["exports"].as_str().unwrap()));
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 }
 

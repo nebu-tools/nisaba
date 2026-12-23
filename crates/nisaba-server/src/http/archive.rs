@@ -1,14 +1,18 @@
-//! Project archive export and import HTTP handlers (DESIGN.md section 10).
+//! Project archive export and import HTTP handlers.
 
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
+use tower_sessions::Session as TowerSession;
 
 use super::files::refused_update;
 use super::{Answer, App, Fail, Need, Path, Query, Raw, member, signed_in, valid};
 use crate::api::{ArchiveQuery, ErrorCode, ImportProjectQuery};
 use crate::archive::{self, ArchiveError};
+use crate::auth::AuthSession;
+use crate::project;
 use crate::store::now_secs;
+use crate::workspace_disk;
 
 fn archive_fail(e: ArchiveError) -> Fail {
     match e {
@@ -18,14 +22,14 @@ fn archive_fail(e: ArchiveError) -> Fail {
     }
 }
 
-/// `GET /api/projects/{project}/archive.zip`.
 pub async fn export(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(project): Path<String>,
     Query(q): Query<ArchiveQuery>,
 ) -> Answer {
-    let (caller, _) = member(&app, &headers, &project, Need::Member)?;
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Member).await?;
     let meta = app
         .store_ref()
         .project_for(&project, &caller.user.id)?
@@ -63,14 +67,14 @@ pub async fn export(
     Ok(response)
 }
 
-/// `POST /api/projects/import`: creates a new project from a `.zip` archive.
 pub async fn import_new(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Query(q): Query<ImportProjectQuery>,
     Raw(body): Raw,
 ) -> Answer {
-    let caller = signed_in(&app, &headers)?;
+    let caller = signed_in(&auth_session, &session).await?;
     let imported = tokio::task::spawn_blocking(move || archive::parse_archive(&body))
         .await
         .map_err(Fail::internal)?
@@ -103,6 +107,16 @@ pub async fn import_new(
         Some(&imported.snapshot),
         &held,
     )?;
+    if let Ok(room) = app.rooms().get(&id).await {
+        let files = room.read(project::files);
+        let store_mat = app.store_ref().clone();
+        let projects_root = app.projects_root().map(std::path::Path::to_path_buf);
+        let pid = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            workspace_disk::materialize(&store_mat, projects_root.as_deref(), &pid, None, &files)
+        })
+        .await;
+    }
     tracing::info!(project = %id, user = %caller.user.id, "project imported from archive");
     let project = app
         .store_ref()
@@ -111,15 +125,14 @@ pub async fn import_new(
     Ok((StatusCode::CREATED, axum::Json(project)).into_response())
 }
 
-/// `POST /api/projects/{project}/import`: replaces an existing project's
-/// document from a `.zip` archive (owner only).
 pub async fn import_replace(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(project): Path<String>,
     Raw(body): Raw,
 ) -> Answer {
-    let (caller, _) = member(&app, &headers, &project, Need::Owner)?;
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Owner).await?;
     let imported = tokio::task::spawn_blocking(move || archive::parse_archive(&body))
         .await
         .map_err(Fail::internal)?
@@ -150,6 +163,24 @@ pub async fn import_replace(
         return Err(Fail::not_found("project"));
     }
     app.rooms().evict(&project).await;
+    if let Ok(Some((_, disk_path))) = app.store_ref().project_location(&project)
+        && let Ok(room) = app.rooms().get(&project).await
+    {
+        let files = room.read(project::files);
+        let store_mat = app.store_ref().clone();
+        let projects_root = app.projects_root().map(std::path::Path::to_path_buf);
+        let pid = project.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            workspace_disk::materialize(
+                &store_mat,
+                projects_root.as_deref(),
+                &pid,
+                disk_path.as_deref(),
+                &files,
+            )
+        })
+        .await;
+    }
 
     tracing::info!(project, user = %caller.user.id, "project replaced from archive");
     let updated = app

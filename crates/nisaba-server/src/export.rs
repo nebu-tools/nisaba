@@ -1,89 +1,59 @@
-//! PDF export in a child process.
+//! PDF export in a resource-limited child process.
 //!
-//! A document is a program, and a program can ask for a terabyte of memory or
-//! loop forever. The server therefore never compiles an export itself. It
-//! starts its own binary again with the hidden subcommand `__export`, writes
-//! the project to the child's standard input and reads the PDF from its
-//! standard output.
+//! A document is a program, and a program can ask for a lot of memory or loop
+//! forever. The server therefore never compiles an export inside its own
+//! process: it spawns its own binary with the hidden subcommand `__export`,
+//! writes the request to stdin and reads the PDF from stdout.
 //!
-//! On Linux the child limits its address space (`RLIMIT_AS`) and its CPU time
-//! (`RLIMIT_CPU`), asks to be killed when the server dies, reads its input
-//! and every font into memory, and then confines itself
-//! ([`crate::sandbox`]). On every system the server kills the child at the
-//! deadline, runs at most `parallel` children at once, and lets at most
-//! `queue` more requests wait.
-//!
-//! The sandbox fails closed. The server decides at start whether this kernel
-//! keeps every promise of the sandbox ([`sandbox::probe`]). If it does not,
-//! every export is refused with [`ExportError::Unsandboxed`] unless the
-//! server was started with `--allow-unsandboxed-export`. The child confines
-//! itself and stops when any part of the sandbox it was told to require
-//! cannot be enforced.
-//!
-//! A child never outlives its request. It is killed and reaped when the
-//! deadline passes, when the request is dropped because the client went
-//! away, and when the server stops ([`Exporter::stop`]). If the server itself
-//! is killed, the kernel kills the child (`PR_SET_PDEATHSIG`).
+//! On Linux the child caps its address space (`RLIMIT_AS`), CPU time
+//! (`RLIMIT_CPU`), core dumps (`RLIMIT_CORE`), and asks the kernel to kill it
+//! if the parent exits (`PR_SET_PDEATHSIG`). On every platform the parent
+//! enforces the wall-clock deadline, parallel cap, and queue depth.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nisaba_compile_core::{FileContents, FontEntry, LiveCompiler, PdfKind};
+use nisaba_compile_core::{
+    FileContents, FontEntry, LiveCompiler, PdfComment, PdfKind, PdfSuggestion,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::api::{ExportMode, Problem};
 use crate::config::ExportLimits;
 use crate::dates::Date;
-use crate::sandbox::{self, Sandbox};
 
-/// Everything one export compiles: the project's files, the packages they
-/// import, the fonts the administrator added, the date and the PDF kind.
-/// Font files among the project's files are added as fonts too.
+/// Everything one export compiles: the entrypoint, files, packages, extra fonts,
+/// date, PDF/A flag, and optional review comments/suggestions.
 pub struct ExportRequest {
+    pub entrypoint: String,
     pub today: Date,
     pub files: Vec<(String, FileContents)>,
-    /// Each package as `@namespace/name:version` and its files.
     pub packages: Vec<crate::packages::Unpacked>,
     pub fonts: Vec<Arc<Vec<u8>>>,
-    /// PDF/A-2b rather than a plain PDF.
     pub archival: bool,
+    pub annotated: bool,
+    pub review: bool,
+    pub comments: Vec<PdfComment>,
+    pub suggestions: Vec<PdfSuggestion>,
 }
 
 /// The hidden subcommand that runs one export.
 pub const SUBCOMMAND: &str = "__export";
 
-/// Exit status of a child whose document has errors; they are on stderr.
 const EXIT_COMPILE: i32 = 2;
-/// Exit status of a child that could not set up its limits or read its input.
 const EXIT_SETUP: i32 = 3;
-/// Exit status of a child that was told to require the sandbox and could not
-/// enforce it.
-const EXIT_UNSANDBOXED: i32 = 4;
-
-const MAGIC: &[u8; 8] = b"nisaba2\n";
-/// Error output kept from a child.
+const MAGIC: &[u8; 8] = b"nisaba3\n";
 const MAX_STDERR: u64 = 64 * 1024;
 
 /// Why an export produced no PDF.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExportError {
-    /// Every slot and every queue place is taken.
     Busy,
-    /// The document has errors.
     Compile(Vec<Problem>),
-    OutOfMemory {
-        limit_mb: u64,
-    },
-    OutOfTime {
-        seconds: u64,
-    },
-    /// This system cannot sandbox an export, and the server was not started
-    /// with `--allow-unsandboxed-export`.
-    Unsandboxed(String),
-    /// The server is stopping.
+    OutOfMemory { limit_mb: u64 },
+    OutOfTime { seconds: u64 },
     Stopping,
-    /// Anything else, such as a child that could not start.
     Failed(String),
 }
 
@@ -115,42 +85,25 @@ impl std::fmt::Display for ExportError {
                 f,
                 "the export ran out of time: the document took longer than {seconds} seconds"
             ),
-            Self::Unsandboxed(why) => write!(
-                f,
-                "exports are turned off on this server: it cannot sandbox them ({why}). \
-                 The server admin can start it with --allow-unsandboxed-export to allow them"
-            ),
             Self::Stopping => write!(f, "the server is stopping; try again in a minute"),
             Self::Failed(message) => write!(f, "the export failed: {message}"),
         }
     }
 }
 
-/// Runs exports in child processes within the limits.
+/// Runs exports in child processes within the configured limits.
 #[derive(Clone)]
 pub struct Exporter {
     exe: Arc<PathBuf>,
     limits: ExportLimits,
-    sandbox: Sandbox,
-    /// A permit for each slot and each queue place. A request holds one
-    /// from the moment it is admitted until it ends, however it ends.
     admitted: Arc<tokio::sync::Semaphore>,
     slots: Arc<tokio::sync::Semaphore>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Exporter {
-    /// `exe` is the server binary, which the children run. Decides on the
-    /// sandbox with [`sandbox::probe`].
     #[must_use]
     pub fn new(exe: PathBuf, limits: ExportLimits) -> Self {
-        Self::with_sandbox(exe, limits, sandbox::probe())
-    }
-
-    /// As [`Exporter::new`], with the sandbox as given. For tests of a
-    /// system without one.
-    #[must_use]
-    pub fn with_sandbox(exe: PathBuf, limits: ExportLimits, sandbox: Sandbox) -> Self {
         Self {
             exe: Arc::new(exe),
             admitted: Arc::new(tokio::sync::Semaphore::new(
@@ -158,45 +111,31 @@ impl Exporter {
             )),
             slots: Arc::new(tokio::sync::Semaphore::new(limits.parallel)),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
-            sandbox,
             limits,
         }
     }
 
-    /// Whether exports run, and how.
     #[must_use]
     pub fn mode(&self) -> ExportMode {
-        match (&self.sandbox, self.limits.allow_unsandboxed) {
-            (Sandbox::On, _) => ExportMode::Sandboxed,
-            (Sandbox::Off(_), true) => ExportMode::Unsandboxed,
-            (Sandbox::Off(_), false) => ExportMode::Off,
+        if *self.stopping.borrow() {
+            ExportMode::Off
+        } else {
+            ExportMode::Ready
         }
     }
 
-    /// The line the server logs at start.
     #[must_use]
     pub fn describe(&self) -> String {
-        match (&self.sandbox, self.limits.allow_unsandboxed) {
-            (Sandbox::On, _) => "exports are sandboxed: Landlock and seccomp hold every \
-                 promise on this kernel"
-                .into(),
-            (Sandbox::Off(why), false) => format!(
-                "exports are turned off: this system cannot sandbox them ({why}); \
-                 start with --allow-unsandboxed-export to allow them"
-            ),
-            (Sandbox::Off(why), true) => format!(
-                "exports are NOT sandboxed ({why}); allowed by --allow-unsandboxed-export; \
-                 the memory, CPU and time limits still hold"
-            ),
-        }
+        format!(
+            "exports are ready: up to {} parallel, {} queued, {} MiB / {} s limit per export",
+            self.limits.parallel, self.limits.queue, self.limits.memory_mb, self.limits.seconds
+        )
     }
 
-    /// Kills every running child and refuses new exports. For shutdown.
     pub fn stop(&self) {
         self.stopping.send_replace(true);
     }
 
-    /// The binary of this process, even after it was replaced on disk.
     #[must_use]
     pub fn this_binary() -> PathBuf {
         if cfg!(target_os = "linux") {
@@ -206,13 +145,7 @@ impl Exporter {
         }
     }
 
-    /// Compiles a request to a PDF in a child process.
     pub async fn pdf(&self, request: ExportRequest) -> Result<Vec<u8>, ExportError> {
-        if let Sandbox::Off(why) = &self.sandbox
-            && !self.limits.allow_unsandboxed
-        {
-            return Err(ExportError::Unsandboxed(why.clone()));
-        }
         let mut stopping = self.stopping.subscribe();
         if *stopping.borrow_and_update() {
             return Err(ExportError::Stopping);
@@ -224,7 +157,6 @@ impl Exporter {
     }
 
     async fn queue_and_run(&self, request: &ExportRequest) -> Result<Vec<u8>, ExportError> {
-        // Both permits go back when this future ends or is dropped.
         let _admitted = Arc::clone(&self.admitted)
             .try_acquire_owned()
             .map_err(|_| ExportError::Busy)?;
@@ -237,21 +169,12 @@ impl Exporter {
 
     async fn run_child(&self, input: &[u8]) -> Result<Vec<u8>, ExportError> {
         let failed = |e: std::io::Error| ExportError::Failed(e.to_string());
-        let sandbox = if self.sandbox == Sandbox::On {
-            "required"
-        } else {
-            "optional"
-        };
-        // The child refuses to run with a descriptor it does not need.
-        crate::sandbox::keep_descriptors();
         let child = tokio::process::Command::new(&*self.exe)
             .arg(SUBCOMMAND)
             .arg(self.limits.memory_mb.to_string())
             .arg(self.limits.seconds.to_string())
-            .arg(sandbox)
             .arg(std::process::id().to_string())
             .env_clear()
-            // Fewer malloc arenas and threads keep the address space small.
             .env("MALLOC_ARENA_MAX", "2")
             .env("RAYON_NUM_THREADS", "2")
             .current_dir(std::env::temp_dir())
@@ -269,7 +192,6 @@ impl Exporter {
         let max_pdf = self.limits.memory_mb.saturating_mul(1 << 20);
         let work = async {
             let write = async {
-                // A child that dies early closes the pipe; its exit says why.
                 let _ = stdin.write_all(input).await;
                 drop(stdin);
             };
@@ -277,9 +199,11 @@ impl Exporter {
             let mut errors = Vec::new();
             let mut pdf_pipe = (&mut stdout).take(max_pdf);
             let mut error_pipe = (&mut stderr).take(MAX_STDERR);
-            let read_pdf = pdf_pipe.read_to_end(&mut pdf);
-            let read_errors = error_pipe.read_to_end(&mut errors);
-            let ((), read_pdf, read_errors) = tokio::join!(write, read_pdf, read_errors);
+            let ((), read_pdf, read_errors) = tokio::join!(
+                write,
+                pdf_pipe.read_to_end(&mut pdf),
+                error_pipe.read_to_end(&mut errors)
+            );
             read_pdf?;
             read_errors?;
             let status = child.wait().await?;
@@ -287,8 +211,6 @@ impl Exporter {
         };
         let deadline = Duration::from_secs(self.limits.seconds);
         let Ok(finished) = tokio::time::timeout(deadline, work).await else {
-            // Kills and reaps it; so does dropping it if this future is
-            // dropped first.
             let _ = child.kill().await;
             return Err(ExportError::OutOfTime {
                 seconds: self.limits.seconds,
@@ -321,10 +243,6 @@ impl Exporter {
             });
             return ExportError::Compile(problems);
         }
-        if status.code() == Some(EXIT_UNSANDBOXED) {
-            return ExportError::Unsandboxed(errors);
-        }
-        // Rust aborts when an allocation fails.
         if errors.contains("memory allocation of") || errors.contains("capacity overflow") {
             return out_of_memory;
         }
@@ -332,10 +250,7 @@ impl Exporter {
         {
             use std::os::unix::process::ExitStatusExt as _;
             match status.signal() {
-                // SIGXCPU: the CPU-time limit.
                 Some(24) => return out_of_time,
-                // SIGABRT without a message, or SIGKILL from the kernel's
-                // out-of-memory killer.
                 Some(6 | 9) => return out_of_memory,
                 _ => {}
             }
@@ -345,7 +260,6 @@ impl Exporter {
     }
 }
 
-/// Kills and reaps the child when dropped before it was waited for.
 struct Reaped(Option<tokio::process::Child>);
 
 impl Drop for Reaped {
@@ -365,25 +279,16 @@ impl Drop for Reaped {
     }
 }
 
-/// The child: `nisaba __export MEMORY_MB SECONDS required|optional PARENT`.
-/// Reads one request from stdin, writes the PDF to stdout and returns the
-/// exit status. With `required` it confines itself first and stops when any
-/// part of the sandbox cannot be enforced. With `optional` it does not
-/// confine itself.
+/// The child: `nisaba __export MEMORY_MB SECONDS PARENT_PID`.
 #[must_use]
 pub fn child_main(args: &[String]) -> i32 {
     use std::io::{Read as _, Write as _};
-    let (Some(memory_mb), Some(seconds), Some(required), Some(parent)) = (
+    let (Some(memory_mb), Some(seconds), Some(parent)) = (
         args.first().and_then(|a| a.parse::<u64>().ok()),
         args.get(1).and_then(|a| a.parse::<u64>().ok()),
-        args.get(2).and_then(|a| match a.as_str() {
-            "required" => Some(true),
-            "optional" => Some(false),
-            _ => None,
-        }),
-        args.get(3).and_then(|a| a.parse::<u32>().ok()),
+        args.get(2).and_then(|a| a.parse::<u32>().ok()),
     ) else {
-        eprintln!("usage: nisaba {SUBCOMMAND} MEMORY_MB SECONDS required|optional PARENT_PID");
+        eprintln!("usage: nisaba {SUBCOMMAND} MEMORY_MB SECONDS PARENT_PID");
         return EXIT_SETUP;
     };
     if let Err(e) = die_with(parent) {
@@ -406,10 +311,6 @@ pub fn child_main(args: &[String]) -> i32 {
             return EXIT_SETUP;
         }
     };
-    if required && let Err(why) = sandbox::alone().and_then(|()| sandbox::confine()) {
-        eprintln!("{why}");
-        return EXIT_UNSANDBOXED;
-    }
     let Some(request) = decode(&input) else {
         eprintln!("the request is malformed");
         return EXIT_SETUP;
@@ -433,8 +334,6 @@ pub fn child_main(args: &[String]) -> i32 {
     }
 }
 
-/// The fonts embedded with the web client: the catalogue and each face's
-/// bytes.
 pub fn embedded_fonts() -> Result<(Vec<FontEntry>, Vec<Vec<u8>>), String> {
     let catalogue = crate::web::embedded_fonts();
     let data = catalogue
@@ -448,8 +347,6 @@ pub fn embedded_fonts() -> Result<(Vec<FontEntry>, Vec<Vec<u8>>), String> {
     Ok((catalogue, data))
 }
 
-/// Compiles a request with `fonts`, the embedded catalogue and its bytes.
-/// The export child runs this; it reads nothing from disk.
 pub fn compile(
     fonts: (Vec<FontEntry>, Vec<Vec<u8>>),
     request: ExportRequest,
@@ -464,7 +361,12 @@ pub fn compile(
         }]
     };
     let (catalogue, data) = fonts;
-    let mut compiler = LiveCompiler::new("main.typ", &catalogue).map_err(failed)?;
+    let entry = if request.entrypoint.is_empty() {
+        "main.typ"
+    } else {
+        request.entrypoint.as_str()
+    };
+    let mut compiler = LiveCompiler::new(entry, &catalogue).map_err(failed)?;
     for (index, bytes) in data.into_iter().enumerate() {
         compiler.add_font(index, bytes).map_err(failed)?;
     }
@@ -498,11 +400,21 @@ pub fn compile(
     } else {
         PdfKind::Plain
     };
-    compiler.pdf(kind).map_err(failed)
+    let pdf = if request.review {
+        compiler.pdf_rendered_review(
+            kind,
+            &request.comments,
+            &request.suggestions,
+            request.annotated,
+        )
+    } else if request.annotated {
+        compiler.pdf_with_annotations(kind, &request.comments)
+    } else {
+        compiler.pdf(kind)
+    };
+    pdf.map_err(failed)
 }
 
-/// [`compile`] in this process, with every embedded font. For tests and
-/// tools; the server never compiles in its own process.
 pub fn compile_here(request: ExportRequest) -> Result<Vec<u8>, Vec<Problem>> {
     compile(
         embedded_fonts().map_err(|e| {
@@ -518,8 +430,6 @@ pub fn compile_here(request: ExportRequest) -> Result<Vec<u8>, Vec<Problem>> {
     )
 }
 
-/// Caps the address space at `memory_mb` MiB and CPU time at `seconds` plus
-/// one, so a child the parent fails to kill still stops.
 #[cfg(target_os = "linux")]
 fn limit(memory_mb: u64, seconds: u64) -> Result<(), String> {
     use rustix::process::{Resource, Rlimit, setrlimit};
@@ -535,12 +445,9 @@ fn limit(memory_mb: u64, seconds: u64) -> Result<(), String> {
     };
     set(Resource::As, memory_mb.saturating_mul(1 << 20))?;
     set(Resource::Cpu, seconds.saturating_add(1))?;
-    // A crash writes no core file.
     set(Resource::Core, 0)
 }
 
-/// Asks the kernel to kill this process when the server ends, then checks
-/// that the server had not already ended.
 #[cfg(target_os = "linux")]
 fn die_with(parent: u32) -> Result<(), String> {
     use rustix::process::{Signal, getppid, set_parent_process_death_signal};
@@ -561,10 +468,6 @@ fn limit(_memory_mb: u64, _seconds: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The request: magic, the date, a flag byte (1 for PDF/A), then entries.
-/// Each entry is a kind byte and its parts, each part a little-endian `u64`
-/// length and its bytes: 0 text (path, text), 1 bytes (path, bytes), 2 font
-/// (bytes), 3 package file (spec, path, bytes).
 fn encode(request: &ExportRequest) -> Vec<u8> {
     fn entry(out: &mut Vec<u8>, kind: u8, parts: &[&[u8]]) {
         out.push(kind);
@@ -576,7 +479,11 @@ fn encode(request: &ExportRequest) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let (year, month, day) = request.today;
     out.extend_from_slice(&year.to_le_bytes());
-    out.extend_from_slice(&[month, day, u8::from(request.archival)]);
+    let flags = u8::from(request.archival)
+        | (u8::from(request.annotated) << 1)
+        | (u8::from(request.review) << 2);
+    out.extend_from_slice(&[month, day, flags]);
+    entry(&mut out, 4, &[request.entrypoint.as_bytes()]);
     for (path, contents) in &request.files {
         match contents {
             FileContents::Text(text) => entry(&mut out, 0, &[path.as_bytes(), text.as_bytes()]),
@@ -590,6 +497,16 @@ fn encode(request: &ExportRequest) -> Vec<u8> {
         for (path, bytes) in files {
             entry(&mut out, 3, &[spec.as_bytes(), path.as_bytes(), bytes]);
         }
+    }
+    if !request.comments.is_empty()
+        && let Ok(json) = serde_json::to_vec(&request.comments)
+    {
+        entry(&mut out, 5, &[&json]);
+    }
+    if !request.suggestions.is_empty()
+        && let Ok(json) = serde_json::to_vec(&request.suggestions)
+    {
+        entry(&mut out, 6, &[&json]);
     }
     out
 }
@@ -612,12 +529,18 @@ fn decode(mut input: &[u8]) -> Option<ExportRequest> {
     }
     let year = i32::from_le_bytes(take(&mut input, 4)?.try_into().ok()?);
     let rest = take(&mut input, 3)?;
+    let flags = rest[2];
     let mut request = ExportRequest {
+        entrypoint: "main.typ".into(),
         today: (year, rest[0], rest[1]),
         files: Vec::new(),
         packages: Vec::new(),
         fonts: Vec::new(),
-        archival: rest[2] == 1,
+        archival: (flags & 1) != 0,
+        annotated: (flags & 2) != 0,
+        review: (flags & 4) != 0,
+        comments: Vec::new(),
+        suggestions: Vec::new(),
     };
     let mut packages: Vec<crate::packages::Unpacked> = Vec::new();
     while !input.is_empty() {
@@ -644,6 +567,13 @@ fn decode(mut input: &[u8]) -> Option<ExportRequest> {
                     _ => packages.push((spec, vec![(path, bytes)])),
                 }
             }
+            4 => request.entrypoint = text(&mut input)?,
+            5 => {
+                request.comments = serde_json::from_slice(part(&mut input)?).ok()?;
+            }
+            6 => {
+                request.suggestions = serde_json::from_slice(part(&mut input)?).ok()?;
+            }
             _ => return None,
         }
     }
@@ -658,9 +588,10 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         let request = ExportRequest {
+            entrypoint: "paper.typ".into(),
             today: (2026, 11, 18),
             files: vec![
-                ("main.typ".to_owned(), FileContents::Text("= Hi".into())),
+                ("paper.typ".to_owned(), FileContents::Text("= Hi".into())),
                 ("a.png".to_owned(), FileContents::Bytes(vec![0, 1, 2])),
             ],
             packages: vec![(
@@ -672,11 +603,16 @@ mod tests {
             )],
             fonts: vec![Arc::new(vec![9, 9])],
             archival: true,
+            annotated: true,
+            review: true,
+            comments: Vec::new(),
+            suggestions: Vec::new(),
         };
         let bytes = encode(&request);
         let back = decode(&bytes).unwrap();
+        assert_eq!(back.entrypoint, "paper.typ");
         assert_eq!(back.today, (2026, 11, 18));
-        assert!(back.archival);
+        assert!(back.archival && back.annotated && back.review);
         assert_eq!(back.files.len(), 2);
         assert!(matches!(&back.files[0].1, FileContents::Text(t) if t == "= Hi"));
         assert!(matches!(&back.files[1].1, FileContents::Bytes(b) if b == &[0, 1, 2]));
@@ -686,8 +622,6 @@ mod tests {
         assert!(decode(b"other").is_none());
     }
 
-    /// One slot and one queue place. A waiter that is dropped while it
-    /// waits gives its place back, however often that happens.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cancelled_waiter_gives_its_place_back() {
@@ -697,15 +631,19 @@ mod tests {
             queue: 1,
             ..ExportLimits::default()
         };
-        // A child that never answers holds the slot.
-        let exporter = Exporter::with_sandbox("/bin/sleep".into(), limits, Sandbox::On);
+        let exporter = Exporter::new("/bin/sleep".into(), limits);
         let request = || {
             exporter.pdf(ExportRequest {
+                entrypoint: "main.typ".into(),
                 today: (2026, 11, 18),
                 files: Vec::new(),
                 packages: Vec::new(),
                 fonts: Vec::new(),
                 archival: false,
+                annotated: false,
+                review: false,
+                comments: Vec::new(),
+                suggestions: Vec::new(),
             })
         };
         let mut running = Box::pin(request());

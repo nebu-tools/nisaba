@@ -22,6 +22,8 @@ use crate::passwords::Cost;
 pub struct Settings {
     pub data: PathBuf,
     pub listen: String,
+    /// Optional root directory on disk that projects may link to directly.
+    pub projects_root: Option<PathBuf>,
     /// The address people type into the browser, such as
     /// `https://nisaba.example.org`. Defaults to `http://` and the listen
     /// address when that is a loopback address.
@@ -60,6 +62,7 @@ impl Default for Settings {
         Self {
             data: PathBuf::from("nisaba-data"),
             listen: "127.0.0.1:8080".into(),
+            projects_root: None,
             public_url: None,
             allow_insecure_http: false,
             log_format: LogFormat::Text,
@@ -86,8 +89,6 @@ pub struct ExportLimits {
     /// Exports that may wait for a free slot. Beyond this the server answers
     /// "busy, try again".
     pub queue: usize,
-    /// Run exports even when this system cannot sandbox them.
-    pub allow_unsandboxed: bool,
 }
 
 impl Default for ExportLimits {
@@ -97,7 +98,6 @@ impl Default for ExportLimits {
             seconds: 60,
             parallel: 2,
             queue: 8,
-            allow_unsandboxed: false,
         }
     }
 }
@@ -163,6 +163,21 @@ const SPECS: &[Spec] = &[
             v.parse::<SocketAddr>()
                 .map_err(|_| "needs an address and a port, such as 127.0.0.1:8080".to_owned())?;
             v.clone_into(&mut s.listen);
+            Ok(())
+        },
+    },
+    Spec {
+        key: "projects_root",
+        flag: "--projects-root",
+        form: Form::Value,
+        help: "optional root directory allowed for linked project disk_path values",
+        set: |s, v| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                s.projects_root = None;
+            } else {
+                s.projects_root = Some(PathBuf::from(trimmed));
+            }
             Ok(())
         },
     },
@@ -238,16 +253,6 @@ const SPECS: &[Spec] = &[
         help: "exports that wait for a slot (default 8)",
         set: |s, v| {
             s.export.queue = count(v, 0)?;
-            Ok(())
-        },
-    },
-    Spec {
-        key: "export.allow_unsandboxed",
-        flag: "--allow-unsandboxed-export",
-        form: Form::Switch(true),
-        help: "run exports even where this system cannot sandbox them",
-        set: |s, v| {
-            s.export.allow_unsandboxed = boolean(v)?;
             Ok(())
         },
     },
@@ -400,6 +405,12 @@ impl Settings {
             ("data".into(), self.data.display().to_string()),
             ("listen".into(), self.listen.clone()),
             (
+                "projects_root".into(),
+                self.projects_root
+                    .as_ref()
+                    .map_or_else(|| "(disabled)".into(), |p| p.display().to_string()),
+            ),
+            (
                 "public_url".into(),
                 self.public_url
                     .clone()
@@ -417,10 +428,6 @@ impl Settings {
             ("export.seconds".into(), self.export.seconds.to_string()),
             ("export.parallel".into(), self.export.parallel.to_string()),
             ("export.queue".into(), self.export.queue.to_string()),
-            (
-                "export.allow_unsandboxed".into(),
-                self.export.allow_unsandboxed.to_string(),
-            ),
             ("sync.transfer_mb".into(), self.sync_transfer_mb.to_string()),
             (
                 "packages.download".into(),
@@ -680,7 +687,8 @@ mod tests {
             "--export-queue",
             "0",
             "--allow-insecure-http",
-            "--allow-unsandboxed-export",
+            "--projects-root",
+            "/papers",
             "--sync-transfer-mb",
             "64",
             "--no-package-downloads",
@@ -692,9 +700,8 @@ mod tests {
         assert_eq!(s.export.seconds, 5);
         assert_eq!(s.export.queue, 0);
         assert!(s.allow_insecure_http);
-        assert!(s.export.allow_unsandboxed);
+        assert_eq!(s.projects_root, Some(PathBuf::from("/papers")));
         assert!(!s.packages.download);
-        assert!(!Settings::default().export.allow_unsandboxed);
         assert!(load(&["--export-parallel", "0"]).is_err());
         assert!(load(&["--export-memory-mb", "63"]).is_err());
         assert!(load(&["--password-memory-kib", "1024"]).is_err());

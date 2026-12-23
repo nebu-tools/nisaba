@@ -178,18 +178,18 @@ const language = StreamLanguage.define<State>({
 
 /** Colours come from the style sheet's variables, so they follow the theme. */
 const style = HighlightStyle.define([
-  { tag: t.comment, color: "var(--syn-comment)", fontStyle: "italic" },
-  { tag: t.heading, color: "var(--syn-heading)", fontWeight: "600" },
+  { tag: t.comment, color: "var(--color-syn-comment)", fontStyle: "italic" },
+  { tag: t.heading, color: "var(--color-syn-heading)", fontWeight: "600" },
   { tag: t.strong, fontWeight: "700" },
   { tag: t.emphasis, fontStyle: "italic" },
-  { tag: t.keyword, color: "var(--syn-keyword)" },
-  { tag: t.function(t.variableName), color: "var(--syn-function)" },
-  { tag: t.string, color: "var(--syn-string)" },
-  { tag: t.number, color: "var(--syn-number)" },
-  { tag: t.monospace, color: "var(--syn-raw)" },
-  { tag: t.processingInstruction, color: "var(--syn-math)" },
-  { tag: [t.labelName, t.link], color: "var(--syn-label)" },
-  { tag: [t.punctuation, t.list, t.escape], color: "var(--syn-punctuation)" },
+  { tag: t.keyword, color: "var(--color-syn-keyword)" },
+  { tag: t.function(t.variableName), color: "var(--color-syn-function)" },
+  { tag: t.string, color: "var(--color-syn-string)" },
+  { tag: t.number, color: "var(--color-syn-number)" },
+  { tag: t.monospace, color: "var(--color-syn-raw)" },
+  { tag: t.processingInstruction, color: "var(--color-syn-math)" },
+  { tag: [t.labelName, t.link], color: "var(--color-syn-label)" },
+  { tag: [t.punctuation, t.list, t.escape], color: "var(--color-syn-text)" },
 ])
 
 export const typst: Extension = [language, syntaxHighlighting(style)]

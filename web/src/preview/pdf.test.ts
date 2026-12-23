@@ -1,7 +1,7 @@
 import { LoroDoc } from "loro-crdt/nodejs"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createTextFile, FileIndex } from "../sync/files"
-import type { FromWorker, ToWorker } from "./messages"
+import type { FromWorker, ToWorker } from "../compiler/protocol"
 
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
 
@@ -48,6 +48,8 @@ class FakeWorker {
       }
       if (this.holdCompiles) this.held.push(finish)
       else queueMicrotask(finish)
+    } else if (msg.type === "ide-outline") {
+      queueMicrotask(() => this.emit({ type: "answer", request: msg.request, compileId: msg.compileId, value: [] }))
     } else if (msg.type === "pdf") {
       queueMicrotask(() => {
         if (!this.lastOk) {
@@ -65,14 +67,14 @@ class FakeWorker {
     for (const fn of list) fn()
   }
 
-  terminate(): void {}
+  terminate = vi.fn()
 
   private emit(data: FromWorker): void {
     this.onmessage?.({ data } as MessageEvent<FromWorker>)
   }
 }
 
-describe("Preview.pdf() revision consistency", () => {
+describe("Preview worker routing and PDF revision consistency", () => {
   afterEach(() => {
     FakeWorker.instances = []
     vi.restoreAllMocks()
@@ -115,6 +117,57 @@ describe("Preview.pdf() revision consistency", () => {
     vi.stubGlobal("document", { createElement: makeEl })
     return makeEl() as unknown as HTMLElement
   }
+
+  const outline = { type: "ide-outline", path: "main.typ" } as const
+
+  async function setupPreview() {
+    const pane = stubDom()
+    const { Preview } = await import("./preview")
+    const doc = new LoroDoc()
+    createTextFile(doc, "main.typ", "Written text")
+    const index = new FileIndex(doc)
+    const preview = new Preview(pane, index, "p1", { problems: vi.fn(), failed: vi.fn(), loading: vi.fn(), pages: vi.fn() })
+    return { preview, index }
+  }
+
+  it("releases the applied view's IDE worker and routes written queries to the new primary", async () => {
+    const { preview, index } = await setupPreview()
+    try {
+      await preview.query(outline)
+      expect(FakeWorker.instances[0]!.posted.at(-1)).toMatchObject(outline)
+      preview.setView("applied")
+      await preview.query(outline)
+      const ide = FakeWorker.instances[2]!
+      expect(ide.posted.at(-1)).toMatchObject(outline)
+      preview.setView("written")
+      expect(ide.terminate).toHaveBeenCalledOnce()
+      await preview.query(outline)
+      expect(FakeWorker.instances).toHaveLength(4)
+      expect(FakeWorker.instances[3]!.posted.at(-1)).toMatchObject(outline)
+    } finally {
+      preview.destroy()
+      index.destroy()
+    }
+  })
+
+  it.each(["failed", "error"])("rebuilds the written IDE on the next query after %s", async (failure) => {
+    const { preview, index } = await setupPreview()
+    try {
+      preview.setView("applied")
+      await preview.query(outline)
+      const ide = FakeWorker.instances[2]!
+      if (failure === "failed") ide.onmessage?.({ data: { type: "failed", message: "failed" } } as MessageEvent<FromWorker>)
+      else ide.onerror?.({ preventDefault: vi.fn(), message: "error" } as unknown as ErrorEvent)
+      expect(ide.terminate).toHaveBeenCalledOnce()
+      await preview.query(outline)
+      const replacement = FakeWorker.instances[3]!
+      expect(replacement.files.get("main.typ")).toBe("Written text")
+      expect(replacement.posted.at(-1)).toMatchObject({ ...outline, compileId: preview.layout })
+    } finally {
+      preview.destroy()
+      index.destroy()
+    }
+  })
 
   it("waits for a queued valid edit and exports the latest revision, never the old one", async () => {
     const pane = stubDom()

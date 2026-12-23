@@ -71,6 +71,7 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         Options {
             public: public.clone(),
             allow_insecure_http: settings.allow_insecure_http,
+            projects_root: settings.projects_root.clone(),
             exporter: exporter.clone(),
             transfer_bytes,
             passwords: settings.passwords,

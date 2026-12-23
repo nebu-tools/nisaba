@@ -7,7 +7,7 @@
  * Loro text (binding.ts) and is told what to show: whether it is read-only,
  * the problems of its file, and the cursors of other people.
  */
-import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete"
+import { closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete"
 import { defaultKeymap, indentWithTab } from "@codemirror/commands"
 import { bracketMatching, indentOnInput } from "@codemirror/language"
 import { gotoLine, highlightSelectionMatches, openSearchPanel, search, searchKeymap, selectNextOccurrence } from "@codemirror/search"
@@ -28,10 +28,12 @@ import {
   type DecorationSet,
 } from "@codemirror/view"
 import type { LoroDoc, LoroText } from "loro-crdt"
-import { metrics } from "../app/metrics"
+import { metrics } from "../metrics"
 import { listSuggestions, type SuggestionSpan } from "../sync/review"
-import { bind, cmToLoroOffset, loroToCmOffset, stripCrlf, type Binding } from "./binding"
-import { makeCitationCompletion, type CitationOption } from "./citations"
+import { minimalDiff, bind, cmToLoroOffset, loroToCmOffset, stripCrlf, type Binding } from "./binding"
+import { intelligence, type Intelligence } from "./intelligence"
+import { links, linked, reviewStyle } from "./decorations"
+import { defaults, type Prefs } from "../workspace/prefs"
 import { remoteCursors, showCursors, type RemoteCursor } from "./presence"
 import { isTypst, typst } from "./typst"
 
@@ -57,8 +59,7 @@ export interface EditorEvents {
   cursor(line: number, column: number, selected: number, anchor: number, head: number): void
   /** Resolves an account ID to a display name for suggestion hover tooltips. */
   authorName?: (id: string) => string
-  /** Returns citation keys from the reference library and `.bib` files for `@` completion. */
-  citations?: () => CitationOption[]
+  ide?: Intelligence
 }
 
 export type EditorCommand = "find" | "next-occurrence" | "goto-line" | "undo" | "redo"
@@ -196,32 +197,46 @@ const problemTooltip = hoverTooltip((view, pos) => {
 
 /** The editor's look. Colours come from the style sheet's variables, so both themes use one definition. */
 const look = EditorView.theme({
-  "&": { height: "100%", color: "var(--fg)", backgroundColor: "var(--surface)", fontSize: "var(--editor-size)" },
+  "&": { height: "100%", color: "var(--color-ink)", backgroundColor: "var(--color-surface)" },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: "var(--mono)", lineHeight: "1.55" },
-  ".cm-content": { padding: "20px 0 40vh", caretColor: "var(--accent)" },
+  ".cm-scroller": { fontFamily: "var(--font-source)" },
+  ".cm-content": { padding: "20px 0 40vh", caretColor: "var(--color-accent)" },
   ".cm-line": { padding: "0 16px 0 8px" },
-  ".cm-gutters": { backgroundColor: "var(--surface)", color: "var(--faint)", border: "none" },
+  ".cm-gutters": { backgroundColor: "var(--color-surface)", color: "var(--color-ink-3)", border: "none" },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px", minWidth: "3ch" },
-  ".cm-activeLine": { backgroundColor: "var(--line-active)" },
-  ".cm-activeLineGutter": { backgroundColor: "var(--line-active)", color: "var(--muted)" },
-  ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)", borderLeftWidth: "2px" },
-  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "var(--selection)" },
-  ".cm-selectionMatch": { backgroundColor: "var(--match)" },
-  ".cm-searchMatch": { backgroundColor: "var(--match)", outline: "1px solid var(--match-line)" },
-  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--match-current)" },
-  "&.cm-focused .cm-matchingBracket": { backgroundColor: "var(--match)", outline: "none" },
-  ".cm-placeholder": { color: "var(--faint)" },
-  ".cm-panels": { backgroundColor: "var(--bg)", color: "var(--fg)", borderColor: "var(--line)" },
-  ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--line)" },
-  ".cm-tooltip": { backgroundColor: "var(--raised)", color: "var(--fg)", border: "1px solid var(--line-strong)", borderRadius: "4px" },
-  ".cm-tooltip-autocomplete > ul": { fontFamily: "var(--sans)", fontSize: "13px", maxHeight: "16rem" },
+  ".cm-activeLine": { backgroundColor: "var(--color-sunken)" },
+  ".cm-activeLineGutter": { backgroundColor: "var(--color-sunken)", color: "var(--color-ink-2)" },
+  ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-accent)", borderLeftWidth: "2px" },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": {
+    backgroundColor: "var(--color-selection)",
+  },
+  ".cm-selectionMatch": { backgroundColor: "var(--color-comment-soft)" },
+  ".cm-searchMatch": { backgroundColor: "var(--color-comment-soft)", outline: "1px solid var(--color-comment-line)" },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--color-active)" },
+  "&.cm-focused .cm-matchingBracket": { backgroundColor: "var(--color-comment-soft)", outline: "none" },
+  ".cm-placeholder": { color: "var(--color-ink-3)" },
+  ".cm-panels": { backgroundColor: "var(--color-base)", color: "var(--color-ink)", borderColor: "var(--color-line)" },
+  ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--color-line)" },
+  ".cm-tooltip": {
+    backgroundColor: "var(--color-raised)",
+    color: "var(--color-ink)",
+    border: "1px solid var(--color-line-strong)",
+    borderRadius: "4px",
+  },
+  ".cm-tooltip-autocomplete > ul": { fontFamily: "var(--font-ui)", fontSize: "13px", maxHeight: "16rem" },
   ".cm-tooltip-autocomplete > ul > li": { padding: "4px 10px", display: "flex", gap: "8px", alignItems: "baseline" },
-  ".cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "var(--accent)", color: "var(--accent-fg)" },
-  ".cm-tooltip-autocomplete .cm-completionLabel": { fontFamily: "var(--mono)", fontSize: "12.5px" },
-  ".cm-tooltip-autocomplete .cm-completionDetail": { color: "var(--muted)", fontStyle: "normal", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "24rem" },
-  ".cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionDetail": { color: "var(--accent-fg)", opacity: "0.9" },
-  ".cm-problem-tip": { padding: "4px 8px", maxWidth: "36rem", fontFamily: "var(--sans)", fontSize: "13px" },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "var(--color-accent)", color: "var(--color-accent-ink)" },
+  ".cm-tooltip-autocomplete .cm-completionLabel": { fontFamily: "var(--font-source)", fontSize: "12.5px" },
+  ".cm-tooltip-autocomplete .cm-completionDetail": {
+    color: "var(--color-ink-2)",
+    fontStyle: "normal",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    maxWidth: "24rem",
+  },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionDetail": { color: "var(--color-accent-ink)", opacity: "0.9" },
+  ".cm-problem-tip": { padding: "4px 8px", maxWidth: "36rem", fontFamily: "var(--font-ui)", fontSize: "13px" },
   ".cm-problem-tip p": { margin: "2px 0" },
 })
 
@@ -231,11 +246,55 @@ export class Editor {
   private file: string | undefined
   private filePath: string | undefined
   private text: LoroText | undefined
+  private presentation = new Compartment()
+  private prefs = defaults
+  private revealing = false
+  private settings() {
+    const p = this.prefs
+    return [
+      p.editorLineNumbers ? lineNumbers() : [],
+      p.editorWrap ? EditorView.lineWrapping : [],
+      EditorState.tabSize.of(p.editorTabSize),
+      EditorView.theme({
+        "&": { fontSize: p.editorFontSize + "px", colorScheme: p.theme === "system" ? "light dark" : p.theme },
+        ".cm-scroller": { lineHeight: String(p.editorLineHeight) },
+      }),
+    ]
+  }
+  configure(prefs: Prefs) {
+    this.prefs = prefs
+    this.view?.dispatch({ effects: this.presentation.reconfigure(this.settings()) })
+  }
+  highlight(range?: { from: number; to: number }) {
+    const text = this.text?.toString() ?? ""
+    this.view?.dispatch({
+      effects: linked.of(range ? { from: loroToCmOffset(text, range.from), to: loroToCmOffset(text, range.to) } : undefined),
+    })
+  }
+  get canFormat() {
+    return !!(
+      this.view &&
+      this.text &&
+      this.filePath &&
+      isTypst(this.filePath) &&
+      this.events.ide &&
+      !this.readOnly &&
+      !this.suggestingAuthor &&
+      !listSuggestions(this.text, "", "").length
+    )
+  }
+  async format() {
+    const view = this.view,
+      source = this.text?.toString()
+    if (!view || source === undefined || !this.canFormat) return false
+    const formatted = await this.events.ide!.query({ type: "ide-format", source })
+    if (view !== this.view || source !== this.text?.toString() || !this.canFormat) return false
+    const diff = minimalDiff(view.state.doc.toString(), stripCrlf(formatted))
+    if (diff) view.dispatch({ changes: diff })
+    return true
+  }
   private readOnly = false
   private suggestingAuthor: string | undefined
-  private problems: Mark[] = []
-  private cursors: RemoteCursor[] = []
-  private commentAnchors: CommentAnchor[] = []
   private readonly writable = new Compartment()
   /** Where the person was in each file: the selection and the scroll position. */
   private readonly places = new Map<string, { anchor: number; head: number; top: number }>()
@@ -271,7 +330,6 @@ export class Editor {
     this.file = file.id
     this.filePath = file.path
     this.text = file.text
-    this.problems = []
     const view = new EditorView({
       parent: this.parent,
       state: EditorState.create({
@@ -280,7 +338,9 @@ export class Editor {
         extensions: [
           EditorState.lineSeparator.of("\n"),
           this.binding.extension,
-          lineNumbers(),
+          this.presentation.of(this.settings()),
+          links,
+          reviewStyle,
           highlightActiveLine(),
           highlightActiveLineGutter(),
           drawSelection(),
@@ -293,15 +353,8 @@ export class Editor {
           closeBrackets(),
           highlightSelectionMatches(),
           search({ top: true }),
-          EditorView.lineWrapping,
           isTypst(file.path) ? typst : [],
-          isTypst(file.path) && this.events.citations
-            ? autocompletion({
-                override: [makeCitationCompletion(this.events.citations)],
-                activateOnTyping: true,
-                icons: false,
-              })
-            : [],
+          isTypst(file.path) && this.events.ide ? intelligence(this.events.ide, file.path, () => file.text.toString()) : [],
           marks,
           suggestionsField,
           commentsField,
@@ -323,17 +376,18 @@ export class Editor {
     this.view = view
     metrics.text = () => view.state.doc.toString()
     metrics.selections = () => view.state.selection.ranges.map((r) => ({ from: r.from, to: r.to }))
-    metrics.insert = (text) => view.dispatch(view.state.replaceSelection(text))
+    metrics.insert = (text) => {
+      if (!this.readOnly) view.dispatch(view.state.replaceSelection(text))
+    }
     if (select) view.dispatch({ effects: EditorView.scrollIntoView(selection.main, { y: "center" }) })
     else if (place) requestAnimationFrame(() => this.view === view && (view.scrollDOM.scrollTop = place.top))
-    if (this.cursors.length > 0) this.setCursors(this.cursors)
     this.refreshSuggestions()
-    if (this.commentAnchors.length > 0) this.setCommentAnchors(this.commentAnchors)
     if (hadFocus || select) this.focus()
     this.report(view.state)
   }
 
   private report(state: EditorState): void {
+    if (this.revealing) return
     const main = state.selection.main
     const line = state.doc.lineAt(main.head)
     const raw = this.text?.toString()
@@ -348,6 +402,7 @@ export class Editor {
   }
 
   setReadOnly(readOnly: boolean): void {
+    if (this.readOnly === readOnly) return
     this.readOnly = readOnly
     this.view?.dispatch({ effects: this.writable.reconfigure(EditorState.readOnly.of(readOnly)) })
   }
@@ -371,36 +426,26 @@ export class Editor {
 
   /** Highlights comment thread anchors in the open file. */
   setCommentAnchors(anchors: CommentAnchor[]): void {
-    this.commentAnchors = anchors
     if (!this.view) return
     const raw = this.text?.toString()
     const mapped =
-      raw !== undefined
-        ? anchors.map((c) => ({ ...c, from: loroToCmOffset(raw, c.from), to: loroToCmOffset(raw, c.to) }))
-        : anchors
+      raw !== undefined ? anchors.map((c) => ({ ...c, from: loroToCmOffset(raw, c.from), to: loroToCmOffset(raw, c.to) })) : anchors
     this.view.dispatch({ effects: setCommentAnchors.of(mapped) })
   }
 
   /** Underlines the problems of the open file. */
   setProblems(list: Mark[]): void {
-    this.problems = list
     if (!this.view) return
     const raw = this.text?.toString()
-    const mapped =
-      raw !== undefined
-        ? list.map((m) => ({ ...m, from: loroToCmOffset(raw, m.from), to: loroToCmOffset(raw, m.to) }))
-        : list
+    const mapped = raw !== undefined ? list.map((m) => ({ ...m, from: loroToCmOffset(raw, m.from), to: loroToCmOffset(raw, m.to) })) : list
     this.view.dispatch({ effects: setMarks.of(mapped) })
   }
 
   setCursors(cursors: RemoteCursor[]): void {
-    this.cursors = cursors
     if (!this.view) return
     const raw = this.text?.toString()
     const mapped =
-      raw !== undefined
-        ? cursors.map((c) => ({ ...c, anchor: loroToCmOffset(raw, c.anchor), head: loroToCmOffset(raw, c.head) }))
-        : cursors
+      raw !== undefined ? cursors.map((c) => ({ ...c, anchor: loroToCmOffset(raw, c.anchor), head: loroToCmOffset(raw, c.head) })) : cursors
     showCursors(this.view, mapped)
   }
 
@@ -413,8 +458,12 @@ export class Editor {
     const cmTo = raw !== undefined ? loroToCmOffset(raw, to) : to
     const length = view.state.doc.length
     const range = EditorSelection.single(Math.min(cmFrom, length), Math.min(cmTo, length))
-    view.dispatch({ selection: range, effects: EditorView.scrollIntoView(range.main, { y: "center" }) })
-    this.focus()
+    this.revealing = true
+    try {
+      view.dispatch({ selection: range, effects: EditorView.scrollIntoView(range.main, { y: "center" }) })
+    } finally {
+      this.revealing = false
+    }
   }
 
   /**
@@ -449,6 +498,9 @@ export class Editor {
 
   /** Closes the view, as when the open file was deleted. */
   close(): void {
+    metrics.text = () => ""
+    metrics.selections = () => []
+    metrics.insert = () => {}
     this.view?.destroy()
     this.view = undefined
     this.file = undefined

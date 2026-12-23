@@ -271,3 +271,42 @@ describe("comment threads", () => {
     expect(threads[0]!.quote).toBe("world")
   })
 })
+
+it("decides an explicit replacement as one operation and undoes only the last decision", async () => {
+  const { Decisions, allSuggestions } = await import("./review")
+  const { applySuggestedChangesToLoro } = await import("../editor/binding")
+  const { ChangeSet } = await import("@codemirror/state")
+  const doc = new LoroDoc()
+  configureTextStyles(doc)
+  createTextFile(doc, "main.typ", "Hello")
+  const files = projectFiles(doc)
+  const text = files[0]!.text!
+  const decisions = new Decisions(doc)
+  applySuggestedChangesToLoro(text, ChangeSet.of({ from: 0, to: 5, insert: "Hi" }, 5), "a")
+  doc.commit({ origin: "cm:1" })
+  const marks = allSuggestions(files)
+  expect(marks).toHaveLength(2)
+  expect(marks[0]!.opId).toBeTruthy()
+  expect(marks[1]!.opId).toBe(marks[0]!.opId)
+  expect(decisions.apply(files, "accept", marks[0]!.id)).toBe(2)
+  expect(text.toString()).toBe("Hi")
+  text.insert(2, "!")
+  doc.commit({ origin: "cm:1" })
+  expect(decisions.undo()).toBe(true)
+  expect(text.toString()).toBe("HelloHi!")
+  expect(decisions.undo()).toBe(false)
+  expect(decisions.apply(files, "reject")).toBe(2)
+  expect(text.toString()).toBe("Hello!")
+  decisions.destroy()
+})
+
+it("never groups adjacent independently authored marks by time", async () => {
+  const { groupSuggestions } = await import("./review")
+  const same = { fileId: "f", filePath: "a.typ", author: "a", time: 5 }
+  const parts = [
+    { ...same, id: "a", kind: "ins" as const, from: 0, to: 1, text: "a" },
+    { ...same, id: "b", kind: "del" as const, from: 1, to: 2, text: "b" },
+  ]
+  expect(groupSuggestions(parts)).toHaveLength(2)
+  expect(groupSuggestions(parts.map((p) => ({ ...p, opId: "replacement" })))).toMatchObject([{ kind: "replace" }])
+})

@@ -6,8 +6,22 @@
 //! and the fonts the compile asked for and did not have, so the worker can
 //! fetch them and compile again.
 
-use nisaba_compile_core::{FileContents, FontEntry, LiveCompiler, PdfKind};
+use nisaba_compile_core::{
+    FileContents, FontEntry, LiveCompiler, PdfComment, PdfKind, PdfSuggestion,
+};
 use wasm_bindgen::prelude::*;
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, JsError> {
+    serde_json::to_string(value).map_err(|e| JsError::new(&e.to_string()))
+}
+
+fn pdf_kind(archival: bool) -> PdfKind {
+    if archival {
+        PdfKind::A2b
+    } else {
+        PdfKind::Plain
+    }
+}
 
 #[wasm_bindgen]
 pub struct JsLiveCompiler {
@@ -25,6 +39,16 @@ impl JsLiveCompiler {
         LiveCompiler::new(entry, &fonts)
             .map(|inner| Self { inner })
             .map_err(|e| JsError::new(&e))
+    }
+
+    /// Returns the entry file this compiler is rooted at.
+    pub fn entry(&self) -> String {
+        self.inner.entry().to_owned()
+    }
+
+    /// Changes the entry file this compiler is rooted at and clears the cached layout.
+    pub fn set_entry(&mut self, entry: &str) -> Result<(), JsError> {
+        self.inner.set_entry(entry).map_err(|e| JsError::new(&e))
     }
 
     pub fn write_text(&mut self, path: &str, text: String) {
@@ -66,7 +90,7 @@ impl JsLiveCompiler {
 
     /// Compiles and returns the `Compiled` result as JSON.
     pub fn compile(&mut self) -> Result<String, JsError> {
-        serde_json::to_string(&self.inner.compile()).map_err(|e| JsError::new(&e.to_string()))
+        to_json(&self.inner.compile())
     }
 
     /// Renders one page as RGBA pixels at `pixel_per_pt`. The first eight
@@ -82,18 +106,57 @@ impl JsLiveCompiler {
 
     /// The PDF of the last good layout; `archival` asks for PDF/A-2b.
     pub fn pdf(&self, archival: bool) -> Result<Vec<u8>, JsError> {
-        let kind = if archival {
-            PdfKind::A2b
-        } else {
-            PdfKind::Plain
-        };
-        self.inner.pdf(kind).map_err(|e| JsError::new(&e))
+        self.inner
+            .pdf(pdf_kind(archival))
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Exports a PDF with native ISO-32000 `/Highlight` and linked `/Text`
+    /// popup annotations parsed from `comments_json` (`Vec<PdfComment>`).
+    pub fn pdf_with_annotations(
+        &self,
+        archival: bool,
+        comments_json: &str,
+    ) -> Result<Vec<u8>, JsError> {
+        let comments: Vec<PdfComment> =
+            serde_json::from_str(comments_json).map_err(|e| JsError::new(&e.to_string()))?;
+        self.inner
+            .pdf_with_annotations(pdf_kind(archival), &comments)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Exports a rendered review PDF with visual highlights, badges,
+    /// tracked-change tints/strikethroughs, optional native annotations,
+    /// and a Typst-typeset summary appendix.
+    pub fn pdf_rendered_review(
+        &self,
+        archival: bool,
+        comments_json: &str,
+        suggestions_json: &str,
+        include_annotations: bool,
+    ) -> Result<Vec<u8>, JsError> {
+        let comments: Vec<PdfComment> =
+            serde_json::from_str(comments_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let suggestions: Vec<PdfSuggestion> =
+            serde_json::from_str(suggestions_json).map_err(|e| JsError::new(&e.to_string()))?;
+        self.inner
+            .pdf_rendered_review(
+                pdf_kind(archival),
+                &comments,
+                &suggestions,
+                include_annotations,
+            )
+            .map_err(|e| JsError::new(&e))
     }
 
     /// Returns the text runs on page `index` of the last good layout as JSON `Vec<TextRun>`.
     pub fn page_text(&self, index: usize) -> Result<String, JsError> {
-        serde_json::to_string(&self.inner.page_text(index))
-            .map_err(|e| JsError::new(&e.to_string()))
+        to_json(&self.inner.page_text(index))
+    }
+
+    /// Returns semantic reading-order blocks for the accessible Text View as JSON `Vec<ReadingBlock>`.
+    pub fn reading_blocks(&self) -> Result<String, JsError> {
+        to_json(&self.inner.reading_blocks())
     }
 
     /// Maps `(x, y)` in Typst points on page `index` to JSON `{"path": ..., "offset": ...}`
@@ -101,10 +164,7 @@ impl JsLiveCompiler {
     pub fn source_at(&self, index: usize, x: f32, y: f32) -> Result<Option<String>, JsError> {
         self.inner
             .source_at(index, x, y)
-            .map(|(path, offset)| {
-                serde_json::to_string(&serde_json::json!({ "path": path, "offset": offset }))
-                    .map_err(|e| JsError::new(&e.to_string()))
-            })
+            .map(|(path, offset)| to_json(&serde_json::json!({ "path": path, "offset": offset })))
             .transpose()
     }
 
@@ -116,44 +176,66 @@ impl JsLiveCompiler {
             .into_iter()
             .map(|(page, x, y)| serde_json::json!({ "page": page, "x": x, "y": y }))
             .collect();
-        serde_json::to_string(&locations).map_err(|e| JsError::new(&e.to_string()))
+        to_json(&locations)
+    }
+
+    /// Maps a UTF-16 source range in `path` to JSON `Vec<PageRect>`.
+    pub fn range_rects(
+        &self,
+        path: &str,
+        start_utf16: usize,
+        end_utf16: usize,
+    ) -> Result<String, JsError> {
+        to_json(&self.inner.range_rects(path, start_utf16, end_utf16))
+    }
+
+    /// Resolves a selection `(x1, y1)` → `(x2, y2)` on `page` to JSON `SourceRange` or `None`.
+    pub fn source_range_at(
+        &self,
+        page: usize,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> Result<Option<String>, JsError> {
+        self.inner
+            .source_range_at(page, x1, y1, x2, y2)
+            .as_ref()
+            .map(to_json)
+            .transpose()
+    }
+
+    /// Returns Typst autocompletion candidates as JSON `CompletionResult`, or `None`.
+    pub fn complete(
+        &self,
+        path: &str,
+        utf16_offset: usize,
+        explicit: bool,
+    ) -> Result<Option<String>, JsError> {
+        self.inner
+            .complete(path, utf16_offset, explicit)
+            .as_ref()
+            .map(to_json)
+            .transpose()
+    }
+
+    /// Returns hover tooltip info as JSON `TooltipInfo`, or `None`.
+    pub fn tooltip(&self, path: &str, utf16_offset: usize) -> Result<Option<String>, JsError> {
+        self.inner
+            .tooltip(path, utf16_offset)
+            .as_ref()
+            .map(to_json)
+            .transpose()
+    }
+
+    /// Extracts AST headings from `path` as JSON `Vec<HeadingEntry>`.
+    pub fn outline(&self, path: &str) -> Result<String, JsError> {
+        to_json(&self.inner.outline(path))
     }
 }
 
-/// Builds `references.yml` (Hayagriva YAML) from `entries_json`, a JSON array
-/// of `[id, csl_json_string]` pairs from the Loro `references` map.
+/// Formats a Typst source file with `typstyle-core`.
 #[wasm_bindgen]
-pub fn references_to_hayagriva(entries_json: &str) -> Result<String, JsError> {
-    let entries: Vec<(String, String)> =
-        serde_json::from_str(entries_json).map_err(|e| JsError::new(&e.to_string()))?;
-    Ok(nisaba_compile_core::references::hayagriva_from_csl(
-        entries
-            .iter()
-            .map(|(id, json)| (id.as_str(), json.as_str())),
-    ))
-}
-
-/// Parses imported reference bytes with `pinakes`, assigns non-colliding
-/// citation keys, and finds potential duplicates against `existing_json`
-/// (`[[id, csl_json_string], ...]`). Returns an `ImportPreview` as JSON.
-#[expect(clippy::needless_pass_by_value, reason = "wasm-bindgen ABI")]
-#[wasm_bindgen]
-pub fn import_references(
-    bytes: &[u8],
-    format: Option<String>,
-    existing_json: &str,
-) -> Result<String, JsError> {
-    let existing: Vec<(String, String)> =
-        serde_json::from_str(existing_json).map_err(|e| JsError::new(&e.to_string()))?;
-    let preview =
-        nisaba_compile_core::references::import_references(bytes, format.as_deref(), &existing)
-            .map_err(|e| JsError::new(&e))?;
-    serde_json::to_string(&preview).map_err(|e| JsError::new(&e.to_string()))
-}
-
-/// Extracts citation keys and metadata from a `.bib` file using `pinakes`.
-#[wasm_bindgen]
-pub fn extract_bib_entries(text: &str) -> Result<String, JsError> {
-    let entries = nisaba_compile_core::references::extract_bib_entries(text);
-    serde_json::to_string(&entries).map_err(|e| JsError::new(&e.to_string()))
+pub fn format_typst(source: &str) -> Result<String, JsError> {
+    nisaba_compile_core::format_typst(source).map_err(|e| JsError::new(&e))
 }

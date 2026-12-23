@@ -1,18 +1,19 @@
-//! Health, sessions, setup, sign-in and accounts.
+//! Health, sessions, setup, sign-in and accounts using `axum-login` and `tower-sessions`.
 
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
+use tower_sessions::Session as TowerSession;
 
-use super::{Answer, App, Fail, Json, Path, admin, signed_in, token, valid};
+use super::{Answer, App, Fail, Json, Path, active_guest, admin, signed_in, valid};
 use crate::api::{
     AccountChange, Credentials, ErrorCode, Health, HealthStatus, NewAccount, PasswordChange,
     Session, SetupRequest, User,
 };
-use crate::store::{Refusal, Setup, now_secs};
+use crate::auth::{AuthAccount, AuthCredentials, AuthError, AuthSession};
+use crate::store::{CREATED_AT_SESSION_KEY, Refusal, Setup, USER_ID_SESSION_KEY, now_secs};
 
 pub async fn health(State(app): State<App>) -> Response {
     let status = if app.is_stopping() {
@@ -37,56 +38,60 @@ pub async fn health(State(app): State<App>) -> Response {
     (code, axum::Json(body)).into_response()
 }
 
-/// The cookie that holds `token` until `expires_at`.
-pub(super) fn session_cookie(app: &App, token: &str, expires_at: i64) -> String {
-    app.inner
-        .public
-        .session_cookie(token, (expires_at - now_secs()).max(0))
+/// Completes sign-in inside `axum-login` and records our indexed metadata keys.
+pub(super) async fn login_account(
+    auth_session: &AuthSession,
+    session: &TowerSession,
+    user: &User,
+    password_hash: &str,
+) -> Result<(), Fail> {
+    let account = AuthAccount::from_user(user.clone(), Some(password_hash));
+    auth_session.login(&account).await.map_err(Fail::internal)?;
+    session
+        .insert(USER_ID_SESSION_KEY, user.id.clone())
+        .await
+        .map_err(Fail::internal)?;
+    session
+        .insert(CREATED_AT_SESSION_KEY, now_secs())
+        .await
+        .map_err(Fail::internal)?;
+    session.save().await.map_err(Fail::internal)?;
+    Ok(())
 }
 
-pub async fn session(State(app): State<App>, headers: HeaderMap) -> Answer {
+pub async fn session(
+    State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
+) -> Answer {
     let store = app.store_ref();
     let setup_needed = store.user_count()? == 0;
     let setup_code_needed = setup_needed && store.setup_code_needed()?;
-    let oidc_enabled = store.oidc_enabled()?;
-    let Ok(caller) = signed_in(&app, &headers) else {
-        return Ok(axum::Json(Session {
-            setup_needed,
-            setup_code_needed,
-            oidc_enabled,
-            user: None,
-            expires_at: None,
-        })
-        .into_response());
+    let guest = active_guest(&app, &session, None).await?;
+    let user = auth_session.user().await.map(|a| a.user);
+    let expires_at = if user.is_some() || guest.is_some() {
+        if let Some(id) = session.id() {
+            let id_str = id.to_string();
+            if let Some((_, info)) = store.session(&id_str)? {
+                let renewed = store.renew_session(&id_str, info)?;
+                Some(renewed.unwrap_or(info.expires_at))
+            } else {
+                store.session_expiry(&id_str)?
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    let renewed = store.renew_session(&caller.token, caller.session)?;
-    let expires_at = renewed.unwrap_or(caller.session.expires_at);
-    let body = axum::Json(Session {
+    Ok(axum::Json(Session {
         setup_needed,
         setup_code_needed,
-        oidc_enabled,
-        user: Some(caller.user),
-        expires_at: Some(expires_at),
-    });
-    Ok(match renewed {
-        Some(end) => (
-            [(header::SET_COOKIE, session_cookie(&app, &caller.token, end))],
-            body,
-        )
-            .into_response(),
-        None => body.into_response(),
+        user,
+        guest,
+        expires_at,
     })
-}
-
-/// Starts a session for `user` and answers `status` with the user and the
-/// cookie.
-fn new_session(app: &App, user: User, status: StatusCode) -> Answer {
-    let mut raw = [0u8; 32];
-    rand::Rng::fill(&mut rand::thread_rng(), &mut raw);
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-    let info = app.store_ref().create_session(&token, &user.id)?;
-    let cookie = session_cookie(app, &token, info.expires_at);
-    Ok((status, [(header::SET_COOKIE, cookie)], axum::Json(user)).into_response())
+    .into_response())
 }
 
 fn setup_refusal(setup: &Setup) -> Fail {
@@ -103,10 +108,12 @@ fn setup_refusal(setup: &Setup) -> Fail {
     }
 }
 
-/// First-run setup. The owner and the code are checked before the password
-/// is hashed, so a server that has an owner does no password work here, and
-/// checked again in the transaction that creates the account.
-pub async fn setup(State(app): State<App>, Json(body): Json<SetupRequest>) -> Answer {
+pub async fn setup(
+    State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
+    Json(body): Json<SetupRequest>,
+) -> Answer {
     let store = app.store_ref();
     if let Some(refused) = store.setup_refused(body.setup_code.as_deref())? {
         return Err(setup_refusal(&refused));
@@ -129,75 +136,87 @@ pub async fn setup(State(app): State<App>, Json(body): Json<SetupRequest>) -> An
     match store.create_owner(&user, &hash, Some(body.setup_code.as_deref()))? {
         Setup::Created => {
             tracing::info!(user = %user.id, "the first account was made");
-            new_session(&app, user, StatusCode::CREATED)
+            login_account(&auth_session, &session, &user, &hash).await?;
+            Ok((StatusCode::CREATED, axum::Json(user)).into_response())
         }
         refused => Err(setup_refusal(&refused)),
     }
 }
 
-/// Sign-in. An email that failed too often is refused with 429 before any
-/// password work; see [`crate::passwords`]. A hash made with older
-/// parameters is replaced.
-pub async fn login(State(app): State<App>, Json(body): Json<Credentials>) -> Answer {
-    let email = body.email.trim().to_lowercase();
-    let passwords = app.passwords();
-    if let Err(wait) = passwords.check(&email, Instant::now()) {
-        return Err(Fail::new(
-            ErrorCode::TooManyAttempts,
-            "too many failed sign-ins for this email; wait and try again",
-        )
-        .retry(wait));
-    }
-    let found = app.store_ref().credentials(&email)?;
-    let hash = found.as_ref().and_then(|(_, hash)| hash.clone());
-    let matches = passwords
-        .verify(body.password.clone(), hash.clone())
-        .await?;
-    let (Some((user, _)), true, Some(hash)) = (found, matches, hash) else {
-        passwords.failed(&email, Instant::now());
-        return Err(Fail::new(
-            ErrorCode::WrongCredentials,
-            "wrong email or password",
-        ));
+pub async fn login(
+    auth_session: AuthSession,
+    session: TowerSession,
+    Json(body): Json<Credentials>,
+) -> Answer {
+    let creds = AuthCredentials {
+        email: body.email,
+        password: body.password,
     };
-    passwords.succeeded(&email);
-    if passwords.outdated(&hash) {
-        // The password is right, so a hash with today's parameters can
-        // replace the old one. A failure here costs nothing but the upgrade.
-        if let Ok(Ok(new)) = passwords.hash(body.password).await
-            && app.store_ref().rehash_password(&user.id, &hash, &new)?
-        {
-            tracing::info!(user = %user.id, "stored a password hash with the current parameters");
+    let account = match auth_session.authenticate(creds).await {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            return Err(Fail::new(
+                ErrorCode::WrongCredentials,
+                "wrong email or password",
+            ));
         }
+        Err(axum_login::Error::Backend(AuthError::TooManyAttempts(wait))) => {
+            return Err(Fail::new(
+                ErrorCode::TooManyAttempts,
+                "too many failed sign-ins for this email; wait and try again",
+            )
+            .retry(wait));
+        }
+        Err(axum_login::Error::Backend(AuthError::Busy)) => {
+            return Err(Fail::from(crate::passwords::Busy));
+        }
+        Err(e) => return Err(Fail::internal(e)),
+    };
+    auth_session.login(&account).await.map_err(Fail::internal)?;
+    session
+        .insert(USER_ID_SESSION_KEY, account.user.id.clone())
+        .await
+        .map_err(Fail::internal)?;
+    session
+        .insert(CREATED_AT_SESSION_KEY, now_secs())
+        .await
+        .map_err(Fail::internal)?;
+    session.save().await.map_err(Fail::internal)?;
+    Ok(axum::Json(account.user).into_response())
+}
+
+pub async fn logout(
+    State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
+) -> Answer {
+    if let Some(id) = session.id() {
+        app.store_ref().delete_session(&id.to_string())?;
     }
-    new_session(&app, user, StatusCode::OK)
+    let _ = auth_session.logout().await;
+    let _ = session.flush().await;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// The answer that clears the cookie.
-fn signed_out(app: &App) -> Response {
-    let cookie = app.inner.public.session_cookie("", 0);
-    ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
-}
-
-pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Answer {
-    if let Some(token) = token(&app, &headers) {
-        app.store_ref().delete_session(&token)?;
-    }
-    Ok(signed_out(&app))
-}
-
-pub async fn logout_everywhere(State(app): State<App>, headers: HeaderMap) -> Answer {
-    let caller = signed_in(&app, &headers)?;
+pub async fn logout_everywhere(
+    State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
+) -> Answer {
+    let caller = signed_in(&auth_session, &session).await?;
     app.store_ref().delete_sessions(&caller.user.id)?;
-    Ok(signed_out(&app))
+    let _ = auth_session.logout().await;
+    let _ = session.flush().await;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 pub async fn rename(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Json(body): Json<AccountChange>,
 ) -> Answer {
-    let caller = signed_in(&app, &headers)?;
+    let caller = signed_in(&auth_session, &session).await?;
     let name = valid::name("name", &body.name, None)?;
     let user = app
         .store_ref()
@@ -206,14 +225,13 @@ pub async fn rename(
     Ok(axum::Json(user).into_response())
 }
 
-/// A wrong current password counts against the email like a failed
-/// sign-in, so a stolen session cannot guess the password faster.
 pub async fn change_password(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Json(body): Json<PasswordChange>,
 ) -> Answer {
-    let caller = signed_in(&app, &headers)?;
+    let caller = signed_in(&auth_session, &session).await?;
     let passwords = app.passwords();
     let email = caller.user.email.clone();
     if let Err(wait) = passwords.check(&email, Instant::now()) {
@@ -228,8 +246,7 @@ pub async fn change_password(
     let Some(existing_hash) = hash else {
         let mut fail = Fail::new(
             ErrorCode::WrongCredentials,
-            "this account signs in with SSO and has no password; ask an administrator for a \
-             reset link to set one",
+            "this account has no password; ask an administrator for a reset link",
         );
         fail.0.field = Some("current_password".into());
         return Err(fail);
@@ -249,22 +266,38 @@ pub async fn change_password(
         .await?
         .map_err(Fail::internal)?;
     app.store_ref()
-        .change_password(&caller.user.id, &new, &caller.token)?;
+        .change_password(&caller.user.id, &new, &caller.session_id)?;
+    // Refresh axum-login's session_auth_hash so this active session stays valid.
+    let refreshed = AuthAccount::from_user(caller.user.clone(), Some(&new));
+    auth_session
+        .login(&refreshed)
+        .await
+        .map_err(Fail::internal)?;
+    session
+        .insert(USER_ID_SESSION_KEY, caller.user.id.clone())
+        .await
+        .map_err(Fail::internal)?;
+    session.save().await.map_err(Fail::internal)?;
     tracing::info!(user = %caller.user.id, "password changed");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-pub async fn users(State(app): State<App>, headers: HeaderMap) -> Answer {
-    admin(&app, &headers)?;
+pub async fn users(
+    State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
+) -> Answer {
+    admin(&auth_session, &session).await?;
     Ok(axum::Json(app.store_ref().accounts()?).into_response())
 }
 
 pub async fn create_user(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Json(body): Json<NewAccount>,
 ) -> Answer {
-    let caller = admin(&app, &headers)?;
+    let caller = admin(&auth_session, &session).await?;
     let email = valid::email("email", &body.email)?;
     valid::password("password", &body.password)?;
     let name = valid::name("name", &body.name, Some(&email))?;
@@ -291,10 +324,11 @@ pub async fn create_user(
 
 pub async fn delete_user(
     State(app): State<App>,
-    headers: HeaderMap,
+    auth_session: AuthSession,
+    session: TowerSession,
     Path(user): Path<String>,
 ) -> Answer {
-    let caller = admin(&app, &headers)?;
+    let caller = admin(&auth_session, &session).await?;
     match app.store_ref().delete_account(&user)? {
         Ok(()) => {
             tracing::info!(by = %caller.user.id, user, "account deleted");
@@ -302,8 +336,7 @@ pub async fn delete_user(
         }
         Err(Refusal::SoleOwner) => Err(Fail::new(
             ErrorCode::SoleOwner,
-            "this account is the only owner of a project; delete its projects or give them \
-             another owner first",
+            "this account is the only owner of a project; delete its projects or give them another owner first",
         )),
         Err(Refusal::LastAdmin) => Err(Fail::new(
             ErrorCode::LastAdmin,

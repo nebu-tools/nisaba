@@ -88,30 +88,37 @@ async fn a_session_is_renewed_when_used_and_ends_when_it_expires() {
     assert!((body["expires_at"].as_i64().unwrap() - (now() + 30 * 86_400)).abs() <= 2);
     // As if it was renewed three days ago.
     let three_days = 3 * 86_400;
-    db(dir.path())
-        .execute(
-            "UPDATE sessions SET created_at = created_at - ?1, expires_at = expires_at - ?1",
-            [three_days],
+    let conn = db(dir.path());
+    let (id, raw_data, exp): (String, Vec<u8>, i64) = conn
+        .query_row(
+            "SELECT id, data, expiry_date FROM tower_sessions LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&raw_data).unwrap();
+    let created = data["nisaba.created_at"].as_i64().unwrap();
+    data["nisaba.created_at"] = serde_json::json!(created - three_days);
+    conn.execute(
+        "UPDATE tower_sessions SET data = ?2, expiry_date = ?3 WHERE id = ?1",
+        rusqlite::params![id, serde_json::to_vec(&data).unwrap(), exp - three_days],
+    )
+    .unwrap();
     let res = session(&client).await;
-    let cookie = res.headers()["set-cookie"].to_str().unwrap().to_owned();
-    assert!((max_age(&cookie) - 30 * 86_400).abs() <= 2, "{cookie}");
     let body = json(res).await;
     assert!((body["expires_at"].as_i64().unwrap() - (now() + 30 * 86_400)).abs() <= 2);
     // Signed in 89 days ago: the end stops at 90 days after sign-in.
-    db(dir.path())
-        .execute(
-            "UPDATE sessions SET created_at = ?1, expires_at = ?2",
-            [now() - 89 * 86_400, now() + 3600],
-        )
-        .unwrap();
+    data["nisaba.created_at"] = serde_json::json!(now() - 89 * 86_400);
+    conn.execute(
+        "UPDATE tower_sessions SET data = ?2, expiry_date = ?3 WHERE id = ?1",
+        rusqlite::params![id, serde_json::to_vec(&data).unwrap(), now() + 3600],
+    )
+    .unwrap();
     let body = json(session(&client).await).await;
     let end = body["expires_at"].as_i64().unwrap();
     assert!((end - (now() + 86_400)).abs() <= 2, "{end}");
     // Expired: no user, and every route that needs one says so.
-    db(dir.path())
-        .execute("UPDATE sessions SET expires_at = ?1", [now() - 1])
+    conn.execute("UPDATE tower_sessions SET expiry_date = ?1", [now() - 1])
         .unwrap();
     let body = json(session(&client).await).await;
     assert_eq!(body["user"], serde_json::Value::Null);

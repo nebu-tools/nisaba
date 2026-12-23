@@ -1,0 +1,22 @@
+services:
+  nisaba:
+    build: .
+    image: nisaba:local
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Local development defaults. For production behind a TLS reverse proxy,
+      # replace NISABA_PUBLIC_URL with your https:// origin and remove
+      # NISABA_ALLOW_INSECURE_HTTP.
+      NISABA_PUBLIC_URL: "http://localhost:8080"
+      NISABA_ALLOW_INSECURE_HTTP: "true"
+      # Uncomment to enable direct host-directory linking for projects:
+      # NISABA_PROJECTS_ROOT: "/papers"
+    volumes:
+      - nisaba_data:/data
+      # Uncomment to mount a host repository of Typst papers (e.g. numenomics/papers):
+      # - ./papers:/papers
+
+volumes:
+  nisaba_data:

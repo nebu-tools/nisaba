@@ -10,9 +10,6 @@
 //!   it, and an email quiet for [`FORGET_AFTER`] starts over. At most
 //!   [`TRACKED`] emails are kept; past that the oldest is dropped.
 //!
-//! This slows guessing one account's password. It does not stop a flood of
-//! sign-ins spread over many emails; SECURITY.md says what does.
-//!
 //! Hashes are Argon2id with the parameters [`Passwords::new`] is given; the
 //! defaults are the `argon2` crate's (19 MiB, 2 passes, 1 lane). A hash made
 //! with other parameters still verifies, and [`Passwords::outdated`] says
@@ -23,7 +20,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _};
 use argon2::{Algorithm, Argon2, Params, Version};
 use tokio::sync::Semaphore;
 
@@ -219,9 +217,8 @@ impl Passwords {
 
 /// An Argon2id hash of `password` with `params`.
 pub fn hash_with(params: &Params, password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone())
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| e.to_string())
 }
@@ -244,8 +241,6 @@ mod tests {
         Passwords::new(workers, queue, Cost::default()).unwrap()
     }
 
-    /// A hash made today verifies after the parameters are raised, and is
-    /// then outdated.
     #[tokio::test]
     async fn a_hash_with_old_parameters_verifies_and_is_outdated() {
         let today = passwords(1, 0);

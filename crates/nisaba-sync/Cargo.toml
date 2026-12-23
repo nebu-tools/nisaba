@@ -10,7 +10,7 @@ description = "Project rooms and the sync wire protocol for Nisaba."
 workspace = true
 
 [dependencies]
-loro = "1.18"
+loro = "1.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -23,7 +23,8 @@ pub enum Refusal {
     LastAdmin,
 }
 
-const PROJECT_COLUMNS: &str = "p.id, p.name, m.role, p.created_at, p.updated_at, p.epoch";
+const PROJECT_COLUMNS: &str =
+    "p.id, p.name, m.role, p.created_at, p.updated_at, p.epoch, p.entrypoint, p.disk_path";
 
 fn project(r: &Row<'_>) -> rusqlite::Result<Project> {
     let role: String = r.get(2)?;
@@ -31,6 +32,11 @@ fn project(r: &Row<'_>) -> rusqlite::Result<Project> {
         id: r.get(0)?,
         name: r.get(1)?,
         role: Role::parse(&role).unwrap_or(Role::Viewer),
+        entrypoint: r.get(6)?,
+        disk_path: r.get(7)?,
+        open_comments: 0,
+        pending_suggestions: 0,
+        disk_status: None,
         created_at: r.get(3)?,
         updated_at: r.get(4)?,
         epoch: r.get(5)?,
@@ -44,6 +50,8 @@ fn member(r: &Row<'_>) -> rusqlite::Result<Member> {
         email: r.get(1)?,
         name: r.get(2)?,
         role: Role::parse(&role).unwrap_or(Role::Viewer),
+        is_guest: false,
+        share_link_label: None,
     })
 }
 
@@ -56,11 +64,8 @@ impl Store {
         self.create_project_with(id, name, owner, None, &[])
     }
 
-    /// Makes a project with `owner` as its owner, `first` as the first
-    /// entry of its update log, and the assets in `assets`, whose files
-    /// [`Store::write_asset_file`] wrote before. It is one transaction: a
-    /// crash leaves either the whole project or none of it, and at most
-    /// asset files no row refers to, which the next start removes.
+    /// Makes a project with `owner` as its owner, default `main.typ` entrypoint,
+    /// `first` as the first entry of its update log, and the assets in `assets`.
     pub fn create_project_with(
         &self,
         id: &str,
@@ -69,13 +74,29 @@ impl Store {
         first: Option<&[u8]>,
         assets: &[(String, u64)],
     ) -> StoreResult<()> {
+        self.create_project_full(id, name, owner, "main.typ", None, first, assets)
+    }
+
+    /// Makes a project with explicit `entrypoint` and optional `disk_path`.
+    #[expect(clippy::too_many_arguments, reason = "full project creation in one tx")]
+    pub fn create_project_full(
+        &self,
+        id: &str,
+        name: &str,
+        owner: &str,
+        entrypoint: &str,
+        disk_path: Option<&str>,
+        first: Option<&[u8]>,
+        assets: &[(String, u64)],
+    ) -> StoreResult<()> {
         self.write(|c| {
             let tx = c.transaction()?;
             let now = now_secs();
             let epoch = new_epoch();
             tx.execute(
-                "INSERT INTO projects (id, name, created_at, updated_at, epoch) VALUES (?1, ?2, ?3, ?3, ?4)",
-                params![id, name, now, epoch],
+                "INSERT INTO projects (id, name, created_at, updated_at, epoch, entrypoint, disk_path)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+                params![id, name, now, epoch, entrypoint, disk_path],
             )?;
             tx.execute(
                 "INSERT INTO members (project_id, user_id, role) VALUES (?1, ?2, 'owner')",
@@ -133,6 +154,48 @@ impl Store {
         })
     }
 
+    /// One project metadata entry for an authorized caller (such as a guest) with explicit `role`.
+    pub fn project_with_role(&self, project_id: &str, role: Role) -> StoreResult<Option<Project>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT id, name, created_at, updated_at, epoch, entrypoint, disk_path
+                 FROM projects WHERE id = ?1",
+                [project_id],
+                |r| {
+                    Ok(Project {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        role,
+                        entrypoint: r.get(5)?,
+                        disk_path: r.get(6)?,
+                        open_comments: 0,
+                        pending_suggestions: 0,
+                        disk_status: None,
+                        created_at: r.get(2)?,
+                        updated_at: r.get(3)?,
+                        epoch: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+
+    /// Reads `(entrypoint, disk_path)` for a project.
+    pub fn project_location(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<Option<(String, Option<String>)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT entrypoint, disk_path FROM projects WHERE id = ?1",
+                [project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })
+    }
+
     /// The current epoch of a project, if it exists.
     pub fn project_epoch(&self, project_id: &str) -> StoreResult<Option<String>> {
         self.read(|c| {
@@ -155,23 +218,40 @@ impl Store {
         })
     }
 
-    /// Atomically replaces a project's document with an imported snapshot:
-    /// 1. Inside a single `BEGIN IMMEDIATE` transaction, loads the committed
-    ///    `doc_snapshots` + `doc_updates` to export the authoritative pre-import
-    ///    `(snapshot, frontiers)` pair so no acknowledged edit is omitted and
-    ///    frontiers always match the snapshot.
-    /// 2. Saves that snapshot in `checkpoint_snapshots`, points all existing
-    ///    project checkpoints with `snapshot_id IS NULL` to it, and records a
-    ///    `kind = "import"` checkpoint for the pre-import state.
-    /// 3. Replaces `doc_snapshots` with `new_snapshot` and clears `doc_updates`.
-    /// 4. Records any new `assets` and `project_assets` rows (preserving old
-    ///    `project_assets` so pre-import checkpoints remain inspectable and
-    ///    restorable).
-    /// 5. Bumps `projects.epoch` and `updated_at`.
-    /// 6. Under the same write lock, closes every active sync grant for the
-    ///    project with close code `4409`.
-    ///
-    /// Returns `Ok(Some(new_epoch))`, or `Ok(None)` if the project does not exist.
+    /// Updates optional `name`, `entrypoint`, and/or `disk_path` on a project.
+    /// `disk_path`: `None` leaves unchanged, `Some(None)` clears, `Some(Some(p))` sets.
+    pub fn update_project(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+        entrypoint: Option<&str>,
+        disk_path: Option<Option<&str>>,
+    ) -> StoreResult<()> {
+        self.write(|c| {
+            let now = now_secs();
+            if let Some(name) = name {
+                c.execute(
+                    "UPDATE projects SET name = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![project_id, name, now],
+                )?;
+            }
+            if let Some(entry) = entrypoint {
+                c.execute(
+                    "UPDATE projects SET entrypoint = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![project_id, entry, now],
+                )?;
+            }
+            if let Some(dp) = disk_path {
+                c.execute(
+                    "UPDATE projects SET disk_path = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![project_id, dp, now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically replaces a project's document with an imported snapshot.
     pub fn replace_project_document(
         &self,
         project_id: &str,
@@ -249,11 +329,6 @@ impl Store {
         })
     }
 
-    /// Deletes a project with its document, history and memberships, and
-    /// then the asset files no other project holds. Its sync sockets close
-    /// with 4004. A crash between the commit and the file deletions leaves
-    /// files no row refers to, which [`Store::sweep_assets`] removes at the
-    /// next start.
     pub fn delete_project(&self, project_id: &str) -> StoreResult<()> {
         let orphans = self.write(|c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -284,12 +359,11 @@ impl Store {
         for hash in orphans {
             self.remove_asset_file(&hash);
         }
-        // Give the freed pages back to the file system.
         self.write(|c| Ok(c.execute_batch("PRAGMA incremental_vacuum")?))?;
         Ok(())
     }
 
-    /// The members of a project, sorted by name.
+    /// Registered members of a project, sorted by name.
     pub fn members(&self, project_id: &str) -> StoreResult<Vec<Member>> {
         self.read(|c| {
             let mut stmt = c.prepare(&format!("{MEMBER_QUERY} ORDER BY u.name, u.email"))?;
@@ -300,7 +374,13 @@ impl Store {
         })
     }
 
-    /// `user_id`'s role in a project, if they are a member.
+    /// Registered members plus active share-link guests, for attribution and Share modal.
+    pub fn members_with_guests(&self, project_id: &str) -> StoreResult<Vec<Member>> {
+        let mut all = self.members(project_id)?;
+        all.extend(self.active_guests_as_members(project_id)?);
+        Ok(all)
+    }
+
     pub fn role(&self, project_id: &str, user_id: &str) -> StoreResult<Option<Role>> {
         self.read(|c| {
             let role: Option<String> = c
@@ -314,7 +394,6 @@ impl Store {
         })
     }
 
-    /// Adds the account with `email` to a project.
     pub fn add_member(
         &self,
         project_id: &str,
@@ -348,9 +427,6 @@ impl Store {
         })
     }
 
-    /// Changes a member's role. Their open sync grants follow at once: one
-    /// who may no longer write is closed with 4003, one who now may write
-    /// can.
     pub fn set_role(
         &self,
         project_id: &str,
@@ -380,8 +456,6 @@ impl Store {
         })
     }
 
-    /// Takes `user_id` out of a project. Their sockets to it close with
-    /// 4004.
     pub fn remove_member(
         &self,
         project_id: &str,

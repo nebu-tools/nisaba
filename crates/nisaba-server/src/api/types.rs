@@ -1,14 +1,15 @@
 //! The JSON bodies of the HTTP API.
 //!
 //! These types are the one source for both sides. The API description
-//! (`api/openapi.json`) is made from their JSON Schemas, and the web client's
-//! TypeScript types (`web/src/app/api.gen.ts`) are made from the description.
+//! (`api/openapi.json`) is made from their `OpenAPI` 3.1 schemas via `utoipa`,
+//! and the web client's TypeScript types (`web/src/api/api.gen.ts`) are made
+//! from that description.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 /// `GET /api/health`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Health {
     /// `ok` while the server can read its database and is not stopping.
     pub status: HealthStatus,
@@ -16,11 +17,11 @@ pub struct Health {
     pub version: String,
     /// Whether this binary holds the web client.
     pub web_client: bool,
-    /// Whether exports run: in the sandbox, without it, or not at all.
+    /// Whether exports run on this server.
     pub exports: ExportMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
     Ok,
@@ -28,33 +29,40 @@ pub enum HealthStatus {
     Stopping,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportMode {
-    Sandboxed,
-    Unsandboxed,
+    Ready,
     Off,
 }
 
+/// Active guest identity granted via a revocable share link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GuestSession {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub role: Role,
+    pub share_link_id: String,
+}
+
 /// `GET /api/session`: what the client needs to pick its first screen.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Session {
     /// No account exists yet.
     pub setup_needed: bool,
     /// Setup asks for the code the server printed to its log.
     pub setup_code_needed: bool,
-    /// Whether OIDC single sign-on is configured on this server.
-    pub oidc_enabled: bool,
     /// The signed-in person, or null.
     pub user: Option<User>,
+    /// The active guest share-link session, or null.
+    pub guest: Option<GuestSession>,
     /// When the session ends, in seconds since 1970, or null without one.
-    /// The server moves it forward when this route is called, at most once
-    /// a day, up to 90 days after sign-in.
     pub expires_at: Option<i64>,
 }
 
 /// A person with an account, without the password hash.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct User {
     pub id: String,
     pub email: String,
@@ -67,7 +75,7 @@ pub struct User {
 }
 
 /// `POST /api/setup`: the first account, which is the administrator.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetupRequest {
     pub email: String,
@@ -83,7 +91,7 @@ pub struct SetupRequest {
 }
 
 /// `POST /api/login`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
     pub email: String,
@@ -91,7 +99,7 @@ pub struct Credentials {
 }
 
 /// `PATCH /api/account`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccountChange {
     /// The new display name, 1 to 100 characters.
@@ -99,7 +107,7 @@ pub struct AccountChange {
 }
 
 /// `POST /api/account/password`. Every other session of the account ends.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordChange {
     pub current_password: String,
@@ -108,7 +116,7 @@ pub struct PasswordChange {
 }
 
 /// `POST /api/admin/users`: an account made by an administrator.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewAccount {
     pub email: String,
@@ -122,7 +130,7 @@ pub struct NewAccount {
 }
 
 /// One Typst package archive stored in the server's cache.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CachedPackage {
     pub namespace: String,
     pub name: String,
@@ -132,7 +140,7 @@ pub struct CachedPackage {
 }
 
 /// `GET /api/admin/packages`: the server's package download policy and cached packages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AdminPackages {
     pub download_enabled: bool,
     pub registry: String,
@@ -140,7 +148,7 @@ pub struct AdminPackages {
 }
 
 /// `POST /api/admin/packages`: pre-downloads and caches a package by spec.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PackageAddRequest {
     /// Package spec such as `@preview/cetz:0.3.4`.
@@ -148,7 +156,7 @@ pub struct PackageAddRequest {
 }
 
 /// One font face loaded by the server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AdminFont {
     pub family: String,
     /// `normal`, `italic`, or `oblique`.
@@ -162,16 +170,14 @@ pub struct AdminFont {
 }
 
 /// `GET /api/admin/fonts`: custom fonts from `DATA/fonts` and bundled Typst defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AdminFonts {
     pub custom: Vec<AdminFont>,
     pub bundled: Vec<AdminFont>,
 }
 
-/// A role in one project. DESIGN.md section 6 lists what each may do. A
-/// commenter may not change the document until build step N4 adds the
-/// check of suggestions, so today a commenter reads like a viewer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// A role in one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Owner,
@@ -208,7 +214,6 @@ impl Role {
         matches!(self, Self::Owner | Self::Editor)
     }
 
-    /// Relative project privilege level: owner (3) > editor (2) > commenter (1) > viewer (0).
     #[must_use]
     pub fn rank(self) -> u8 {
         match self {
@@ -219,7 +224,6 @@ impl Role {
         }
     }
 
-    /// Relative sync write privilege level: editor/owner (2) > commenter (1) > viewer (0).
     #[must_use]
     pub fn sync_rank(self) -> u8 {
         match self {
@@ -229,7 +233,6 @@ impl Role {
         }
     }
 
-    /// The role as the sync room sees it.
     #[must_use]
     pub fn sync(self, user_id: &str) -> nisaba_sync::Role {
         match self {
@@ -240,17 +243,65 @@ impl Role {
     }
 }
 
+/// Role granted by a revocable share link (never `owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareRole {
+    Editor,
+    Commenter,
+    Viewer,
+}
+
+impl ShareRole {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Editor => "editor",
+            Self::Commenter => "commenter",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    #[must_use]
+    pub fn to_role(self) -> Role {
+        match self {
+            Self::Editor => Role::Editor,
+            Self::Commenter => Role::Commenter,
+            Self::Viewer => Role::Viewer,
+        }
+    }
+}
+
+/// Lightweight disk synchronization summary included on [`Project`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiskSummary {
+    pub linked: bool,
+    pub in_sync: bool,
+    pub change_count: u32,
+}
+
 /// A project as the project list shows it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Project {
     pub id: String,
     pub name: String,
     /// The caller's role in it.
     pub role: Role,
+    /// Typst entrypoint file path relative to the project root (default `main.typ`).
+    pub entrypoint: String,
+    /// Linked filesystem path inside `--projects-root`, if configured.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub disk_path: Option<String>,
+    /// Number of unresolved comment threads in the document.
+    pub open_comments: u32,
+    /// Number of pending tracked-change suggestions in the document.
+    pub pending_suggestions: u32,
+    /// Disk sync summary when available.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub disk_status: Option<DiskSummary>,
     /// Seconds since 1970.
     pub created_at: i64,
-    /// The last change to its document or name, to the minute, in seconds
-    /// since 1970. The list is sorted by it, newest first.
+    /// The last change to its document or metadata, in seconds since 1970.
     pub updated_at: i64,
     /// Random token that changes only when an archive import replaces the
     /// project's document.
@@ -258,18 +309,24 @@ pub struct Project {
 }
 
 /// `POST /api/projects`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewProject {
     /// 1 to 200 characters.
     pub name: String,
+    /// Optional entrypoint file path (defaults to `main.typ`, or first `.typ` file).
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    /// Optional path inside `--projects-root` for direct disk linking.
+    #[serde(default)]
+    pub disk_path: Option<String>,
     /// The first files. Without any, the project gets a `main.typ`.
     #[serde(default)]
     pub files: Vec<ImportFile>,
 }
 
 /// A file in a new project: `text` for sources, `base64` for assets.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportFile {
     /// A relative path such as `chapters/tides.typ`.
@@ -281,25 +338,35 @@ pub struct ImportFile {
 }
 
 /// `PATCH /api/projects/{project}`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectChange {
-    /// 1 to 200 characters.
-    pub name: String,
+    /// New project name (1 to 200 characters).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New entrypoint path relative to the project root.
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    /// New disk path inside `--projects-root`, or `""` to unlink.
+    #[serde(default)]
+    pub disk_path: Option<String>,
 }
 
-/// One member of a project.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// One member (or active share-link guest) of a project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Member {
     pub user_id: String,
     pub email: String,
     pub name: String,
     pub role: Role,
+    #[serde(default)]
+    pub is_guest: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub share_link_label: Option<String>,
 }
 
-/// `POST /api/projects/{project}/members`: adds the account with this
-/// email.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// `POST /api/projects/{project}/members`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewMember {
     pub email: String,
@@ -307,14 +374,129 @@ pub struct NewMember {
 }
 
 /// `PATCH /api/projects/{project}/members/{user}`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleChange {
     pub role: Role,
 }
 
+/// `GET /api/share/{token}`: public info for a revocable share link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ShareLinkPublicInfo {
+    pub project_id: String,
+    pub project_name: String,
+    pub role: ShareRole,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub shared_by_name: Option<String>,
+}
+
+/// `POST /api/share/{token}/join`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JoinShareRequest {
+    /// Display name for the guest collaborator (1 to 60 characters).
+    pub name: String,
+}
+
+/// Answer of `POST /api/share/{token}/join`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct JoinedShare {
+    pub project_id: String,
+    pub role: ShareRole,
+    pub guest_id: String,
+    pub name: String,
+}
+
+/// `POST /api/projects/{project}/share-links`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewShareLink {
+    pub role: ShareRole,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// One active share link returned by `GET/POST /api/projects/{project}/share-links`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ShareLink {
+    pub id: String,
+    pub token: String,
+    pub role: ShareRole,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub created_by_name: Option<String>,
+    /// Seconds since 1970.
+    pub created_at: i64,
+    pub guest_count: u32,
+}
+
+/// How a file on disk differs from the live Loro document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskChangeKind {
+    AddedOnDisk,
+    ModifiedOnDisk,
+    ModifiedInBoth,
+    DeletedOnDisk,
+}
+
+/// One differing file in `GET /api/projects/{project}/disk/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiskFileChange {
+    pub path: String,
+    pub status: DiskChangeKind,
+    pub is_binary: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub nisaba_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub disk_text: Option<String>,
+}
+
+/// `GET /api/projects/{project}/disk/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiskStatus {
+    pub directory: String,
+    pub linked: bool,
+    pub in_sync: bool,
+    pub changes: Vec<DiskFileChange>,
+}
+
+/// Action to take for one differing file during disk reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskResolutionAction {
+    UseDisk,
+    KeepNisaba,
+    Delete,
+}
+
+/// One entry in `POST /api/projects/{project}/disk/reconcile`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiskResolution {
+    pub path: String,
+    pub action: DiskResolutionAction,
+}
+
+/// `POST /api/projects/{project}/disk/reconcile`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiskReconcileRequest {
+    pub resolutions: Vec<DiskResolution>,
+}
+
+/// Answer of `POST /api/projects/{project}/disk/reconcile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DiskReconcileResult {
+    pub checkpoint_id: Option<String>,
+    pub applied: u32,
+}
+
 /// Lifecycle state of an invitation link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InvitationStatus {
     Valid,
@@ -323,57 +505,50 @@ pub enum InvitationStatus {
 }
 
 /// `POST /api/projects/{project}/invitations`: creates a single-use invite link.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewInvitation {
     pub role: Role,
 }
 
 /// Answer of `POST /api/projects/{project}/invitations`. The `url` is shown once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CreatedInvitation {
     pub id: String,
     pub project_id: String,
     pub role: Role,
-    /// Seconds since 1970.
     pub created_at: i64,
-    /// Seconds since 1970.
     pub expires_at: i64,
-    /// One-time invitation URL to share with the invitee.
     pub url: String,
 }
 
-/// One invitation in `GET /api/projects/{project}/invitations`. Holds no token or hash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// One invitation in `GET /api/projects/{project}/invitations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Invitation {
     pub id: String,
     pub project_id: String,
     pub role: Role,
     pub created_by: Option<String>,
     pub created_by_name: Option<String>,
-    /// Seconds since 1970.
     pub created_at: i64,
-    /// Seconds since 1970.
     pub expires_at: i64,
-    /// Seconds since 1970, when accepted.
     pub used_at: Option<i64>,
     pub used_by: Option<String>,
     pub status: InvitationStatus,
 }
 
 /// `GET /api/invitations/{token}`: public metadata for an invitation link.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InvitationInfo {
     pub project_id: String,
     pub project_name: String,
     pub role: Role,
-    /// Seconds since 1970.
     pub expires_at: i64,
     pub status: InvitationStatus,
 }
 
 /// How a signed-out visitor accepts an invitation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AcceptMode {
     Register,
@@ -381,11 +556,7 @@ pub enum AcceptMode {
 }
 
 /// `POST /api/invitations/{token}/accept`.
-///
-/// When already signed in, all fields may be omitted. When signed out, set `mode`
-/// to `register` (with `email`, `password` and optional `name`) or `login`
-/// (with `email` and `password`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptInvitation {
     #[serde(default)]
@@ -399,115 +570,61 @@ pub struct AcceptInvitation {
 }
 
 /// Answer of `POST /api/invitations/{token}/accept`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AcceptedInvitation {
     pub project_id: String,
     pub role: Role,
 }
 
-/// Answer of `POST /api/admin/users/{user}/reset-link`. The `url` is shown once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Answer of `POST /api/admin/users/{user}/reset-link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PasswordResetLink {
     pub id: String,
-    /// Seconds since 1970.
     pub expires_at: i64,
-    /// One-time password-reset URL to send to the account holder.
     pub url: String,
 }
 
-/// `GET /api/password-resets/{token}`: public info for a valid password-reset link.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// `GET /api/password-resets/{token}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PasswordResetInfo {
     pub user_name: String,
-    /// Seconds since 1970.
     pub expires_at: i64,
 }
 
-/// `POST /api/password-resets/{token}`: completes a password reset.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// `POST /api/password-resets/{token}`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompletePasswordReset {
     /// At least 8 characters.
     pub password: String,
 }
 
-/// `GET /api/admin/oidc` and `PUT /api/admin/oidc`: OIDC configuration without the secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AdminOidc {
-    pub enabled: bool,
-    pub issuer: String,
-    pub client_id: String,
-    pub client_secret_set: bool,
-    pub open_signup: bool,
-}
-
-/// `PUT /api/admin/oidc`: configures or updates OIDC single sign-on.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct OidcUpdate {
-    pub issuer: String,
-    pub client_id: String,
-    /// Optional. Omit to keep an existing secret (or configure a public PKCE client);
-    /// pass an empty string to clear a saved secret.
-    #[serde(default)]
-    pub client_secret: Option<String>,
-    #[serde(default)]
-    pub open_signup: bool,
-}
-
-/// Query of `GET /api/oidc/start`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct OidcStartQuery {
-    #[serde(default)]
-    pub invite: Option<String>,
-}
-
-/// Query of `GET /api/oidc/callback`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct OidcCallbackQuery {
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub state: Option<String>,
-    #[serde(default)]
-    pub iss: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub error_description: Option<String>,
-}
-
-/// One file of `GET /api/projects/{project}/files`: `text` for sources,
-/// `hash` for assets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// One file of `GET /api/projects/{project}/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct FileEntry {
-    /// The file's id in the document; random, never reused.
     pub id: String,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub text: Option<String>,
-    /// The SHA-256 of an asset's bytes, in hex.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub hash: Option<String>,
 }
 
 /// The content hash of an uploaded asset.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AssetAdded {
     pub hash: String,
 }
 
 /// The query of `POST /api/projects/{project}/assets`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssetQuery {
-    /// Where the file goes in the project, such as `figures/limpet.png`.
     pub path: String,
 }
 
 /// How a checkpoint was created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointKind {
     Manual,
@@ -540,189 +657,152 @@ impl CheckpointKind {
 }
 
 /// One saved point in a project's history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Checkpoint {
     pub id: String,
     pub name: Option<String>,
     pub kind: CheckpointKind,
     pub author_id: Option<String>,
     pub author_name: Option<String>,
-    /// Seconds since 1970.
     pub created_at: i64,
 }
 
 /// `POST /api/projects/{project}/checkpoints`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewCheckpoint {
-    /// A name for the checkpoint, 1 to 200 characters.
     pub name: String,
 }
 
 /// How a file at a checkpoint compares to the current project state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointFileStatus {
-    /// Identical in the checkpoint and the current document.
     Unchanged,
-    /// Present in both, with different text or asset hash.
     Modified,
-    /// Present in the checkpoint, removed in the current document.
     Removed,
-    /// Added after the checkpoint (present only in the current document).
     Added,
 }
 
 /// Comparison of one file between a checkpoint and the current project state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CheckpointFileDiff {
     pub path: String,
     pub status: CheckpointFileStatus,
-    /// Text at the checkpoint, for text files present in the checkpoint.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub checkpoint_text: Option<String>,
-    /// Text in the current document, for text files present now.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub current_text: Option<String>,
-    /// Asset SHA-256 at the checkpoint, for binary assets present in the checkpoint.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub checkpoint_hash: Option<String>,
-    /// Asset SHA-256 in the current document, for binary assets present now.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub current_hash: Option<String>,
 }
 
-/// `GET /api/projects/{project}/checkpoints/{checkpoint}`: a project's files at
-/// a checkpoint and how they differ from the current state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// `GET /api/projects/{project}/checkpoints/{checkpoint}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CheckpointDetail {
     pub checkpoint: Checkpoint,
-    /// Files present at the checkpoint, sorted by path.
     pub files: Vec<FileEntry>,
-    /// Per-file diff between the checkpoint and the current state, sorted by path.
     pub diffs: Vec<CheckpointFileDiff>,
 }
 
 /// `POST /api/projects/{project}/checkpoints/{checkpoint}/restore`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CheckpointRestoreResult {
-    /// The checkpoint that was restored.
     pub restored: Checkpoint,
-    /// The automatic safety checkpoint saved before restoring, if the document
-    /// differed from the latest checkpoint.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub safety_checkpoint: Option<Checkpoint>,
-    /// ID of the automatic safety checkpoint saved before restoring, or `null`
-    /// when the document already matched the latest checkpoint.
     #[serde(default)]
     pub safety_checkpoint_id: Option<String>,
 }
 
 /// The query of `GET /api/projects/{project}/export.pdf`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportQuery {
-    /// The caller's local date, `YYYY-MM-DD`. Used when it lies within one
-    /// day of the server's UTC date; otherwise the UTC date is used.
     #[serde(default)]
     pub today: Option<String>,
-    /// Which text of tracked changes to typeset. Default `written`.
     #[serde(default)]
     pub view: Option<View>,
-    /// Default `pdf`.
     #[serde(default)]
     pub standard: Option<Standard>,
+    /// Include native ISO-32000 highlight/popup annotations for comments.
+    #[serde(default)]
+    pub annotated: Option<bool>,
+    /// Render visual highlights, numbered badges, tracked-change marks, and a review appendix.
+    #[serde(default)]
+    pub review: Option<bool>,
 }
 
 /// The query of `GET /api/projects/{project}/archive.zip`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveQuery {
-    /// Include `history.loro` with full edit history. Default `true`.
     #[serde(default)]
     pub history: Option<bool>,
 }
 
 /// The query of `POST /api/projects/import`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportProjectQuery {
-    /// Optional project name override (1 to 200 characters). Defaults to the
-    /// name stored in `nisaba.json`.
     #[serde(default)]
     pub name: Option<String>,
 }
 
 /// The query of `GET /sync/{project}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SyncQuery {
-    /// The project epoch held in the client's device log. When present and
-    /// different from the server's current epoch, the socket closes with 4409.
     #[serde(default)]
     pub epoch: Option<String>,
 }
 
-/// The text of a document with tracked changes (DESIGN.md section 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+/// The text of a document with tracked changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
-    /// The text as it is, with suggested insertions and deletions both present.
     #[default]
     Written,
-    /// Suggested deletions removed, suggested insertions kept.
     Applied,
-    /// Suggested insertions removed, suggested deletions kept.
     Original,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Standard {
-    /// Typst's normal PDF.
     #[default]
     Pdf,
-    /// PDF/A-2b, for archiving.
     #[serde(rename = "pdf-a-2b")]
     PdfA2b,
 }
 
 /// A compile problem in an export that failed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Problem {
-    /// `error` or `warning`.
     pub severity: String,
     pub message: String,
-    /// The project file the problem points into, when Typst named one. A
-    /// file of a package is written `@namespace/name:version/path`.
     pub path: Option<String>,
-    /// Start of the range, as a UTF-16 offset.
     pub start: Option<u32>,
-    /// End of the range, as a UTF-16 offset.
     pub end: Option<u32>,
 }
 
 /// Every error the API answers has this shape.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ApiError {
-    /// Stable: the client may branch on it.
     pub code: ErrorCode,
-    /// A sentence a person can read. It may change between versions.
     pub message: String,
-    /// The request field the error is about, when there is one.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub field: Option<String>,
-    /// When to try again, in seconds; also sent as `Retry-After`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub retry_after: Option<u64>,
-    /// The compile problems of a failed export.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub problems: Option<Vec<Problem>>,
 }
 
-/// The stable error codes. `ERROR_STATUS` gives the HTTP status of each,
-/// and the API description what each means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// The stable error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest,
@@ -803,7 +883,6 @@ impl ErrorCode {
         Self::StorageFull,
     ];
 
-    /// The code as the JSON writes it.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -846,7 +925,6 @@ impl ErrorCode {
         }
     }
 
-    /// The HTTP status this code is sent with.
     #[must_use]
     pub fn status(self) -> u16 {
         match self {
@@ -882,13 +960,11 @@ impl ErrorCode {
         }
     }
 
-    /// What the code means, for the API description.
     #[must_use]
     pub fn meaning(self) -> &'static str {
         match self {
             Self::InvalidRequest => {
-                "The request could not be read: not JSON, a missing or unknown field, or a bad \
-                 query or path."
+                "The request could not be read: not JSON, a missing or unknown field, or a bad query or path."
             }
             Self::InvalidField => {
                 "A field has a value the server does not accept; `field` names it."
@@ -897,13 +973,11 @@ impl ErrorCode {
             Self::WrongCredentials => "Wrong email or password, or wrong current password.",
             Self::WrongSetupCode => "The setup code is missing or wrong.",
             Self::CrossOrigin => {
-                "The request changes state and its Origin header is not this server's public \
-                 address."
+                "The request changes state and its Origin header is not this server's public address."
             }
             Self::Forbidden => "The caller's role or account does not allow this.",
             Self::NotFound => {
-                "No such thing, or the caller may not see it. A project the caller is not a \
-                 member of is not found."
+                "No such thing, or the caller may not see it. A project the caller is not a member of is not found."
             }
             Self::MethodNotAllowed => "The path exists, but not with this method.",
             Self::SetupDone => "The server already has an administrator.",
@@ -911,8 +985,7 @@ impl ErrorCode {
             Self::AlreadyMember => "The account is already a member of the project.",
             Self::LastOwner => "The project would have no owner left.",
             Self::SoleOwner => {
-                "The account is the only owner of a project; delete the projects or give them \
-                 another owner first."
+                "The account is the only owner of a project; delete the projects or give them another owner first."
             }
             Self::LastAdmin => "The server would have no administrator left.",
             Self::ProjectReplaced => {
@@ -935,13 +1008,10 @@ impl ErrorCode {
             }
             Self::Busy => "All password workers are busy; try again after `retry_after`.",
             Self::TryAgain => {
-                "A large update to this project is on its way and holds the space; try again \
-                 in a minute."
+                "A large update to this project is on its way and holds the space; try again in a minute."
             }
             Self::ExportBusy => "All export slots and the queue are full; try again in a minute.",
-            Self::ExportsOff => {
-                "This server cannot sandbox exports and was not allowed to run them without."
-            }
+            Self::ExportsOff => "Exports are temporarily unavailable on this server.",
             Self::Stopping => "The server is stopping; try again in a minute.",
             Self::WebClientMissing => "This server was built without the web client.",
             Self::StorageFull => "The server's disk is full; nothing was written.",

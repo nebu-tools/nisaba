@@ -4,9 +4,9 @@ import { defineConfig, devices } from "@playwright/test"
  * Browser tests against the real server binary. Each test starts its own
  * server on a free port with an empty data directory (e2e/harness.ts).
  *
- *   bun run e2e                       every test, Chromium and Firefox
- *   NISABA_BIN=path/to/nisaba         the binary; default ../target/release/nisaba
- *   SHOTS=1 bun run e2e shots         writes the screenshots to /tmp/nisaba-web-shots
+ *   bun run e2e                       every test in Chromium and Firefox
+ *   NISABA_BIN=path/to/nisaba         the binary; debug or release build
+ *   SHOTS=1 bun run e2e a11y         writes the screenshots to /tmp/nisaba-e2e-shots
  */
 export default defineConfig({
   testDir: "e2e",
@@ -18,14 +18,9 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   reporter: [["list"]],
-  use: { trace: "retain-on-failure", viewport: { width: 1280, height: 800 } },
+  use: { actionTimeout: 10000, trace: "retain-on-failure", viewport: { width: 1440, height: 900 } },
   projects: [
-    { name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } } },
-    {
-      name: "firefox",
-      use: { ...devices["Desktop Firefox"], viewport: { width: 1280, height: 800 } },
-      // The speed measures use Chromium's long-task entries and memory counters; the screenshots are taken once.
-      testIgnore: [/speed\.spec\.ts/, /shots\.spec\.ts/],
-    },
+    { name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } } },
+    { name: "firefox", use: { ...devices["Desktop Firefox"] } },
   ],
 })

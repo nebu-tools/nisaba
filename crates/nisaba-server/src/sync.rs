@@ -64,17 +64,20 @@ struct Activity {
 }
 
 /// One open project entry in [`Rooms`]: its lazily-initialized room slot paired
-/// with its automatic-checkpoint activity under the same lock.
+/// with its automatic-checkpoint activity and debounced disk-materialization state.
 #[derive(Default)]
 struct Entry {
     slot: Slot,
     activity: Activity,
+    materialized_edits: u64,
+    last_edit: Option<Instant>,
 }
 
 /// The open rooms, one per project.
 #[derive(Clone)]
 pub struct Rooms {
     store: Arc<Store>,
+    projects_root: Option<std::path::PathBuf>,
     open: Arc<Mutex<HashMap<String, Entry>>>,
     auto_checkpoint_interval: Duration,
     /// Bytes that unfinished multi-part frames may hold across all sockets.
@@ -101,11 +104,18 @@ impl Rooms {
     ) -> Self {
         Self {
             store: Arc::new(store),
+            projects_root: None,
             open: Arc::default(),
             auto_checkpoint_interval,
             transfers: Arc::new(Semaphore::new(transfer_bytes.min(Semaphore::MAX_PERMITS))),
             stopping: Arc::new(watch::channel(false).0),
         }
+    }
+
+    #[must_use]
+    pub fn with_projects_root(mut self, projects_root: Option<std::path::PathBuf>) -> Self {
+        self.projects_root = projects_root;
+        self
     }
 
     /// The room for `project`, loaded from the store if it is not open.
@@ -200,14 +210,109 @@ impl Rooms {
     }
 
     /// Records that an update was accepted in `project`, starting the
-    /// automatic-checkpoint timer if one is not already running.
+    /// automatic-checkpoint timer and scheduling debounced disk materialization.
     pub fn note_edit(&self, project: &str, edits: u64) {
-        let mut open = self.lock();
-        let Some(entry) = open.get_mut(project) else {
+        let should_schedule = {
+            let mut open = self.lock();
+            let Some(entry) = open.get_mut(project) else {
+                return;
+            };
+            if edits > entry.activity.checkpointed_edits && entry.activity.first_edit.is_none() {
+                entry.activity.first_edit = Some(Instant::now());
+            }
+            let was_pending = entry.last_edit.is_some();
+            if edits > entry.materialized_edits {
+                entry.last_edit = Some(Instant::now());
+            }
+            !was_pending && edits > entry.materialized_edits
+        };
+        if should_schedule {
+            let rooms = self.clone();
+            let project_id = project.to_owned();
+            tokio::spawn(async move {
+                loop {
+                    let wait = {
+                        let open = rooms.lock();
+                        let Some(entry) = open.get(&project_id) else {
+                            return;
+                        };
+                        let Some(last) = entry.last_edit else {
+                            return;
+                        };
+                        let elapsed = last.elapsed();
+                        crate::limits::MATERIALIZE_DEBOUNCE.checked_sub(elapsed)
+                    };
+                    if let Some(delay) = wait {
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        break;
+                    }
+                }
+                rooms.materialize_if_dirty(&project_id).await;
+            });
+        }
+    }
+
+    /// Writes the project's live files to its workspace directory if edits
+    /// occurred since the last materialization.
+    pub async fn materialize_if_dirty(&self, project: &str) {
+        let (room, edits) = {
+            let open = self.lock();
+            let Some(entry) = open.get(project) else {
+                return;
+            };
+            let Some(room) = entry.slot.get().cloned() else {
+                return;
+            };
+            let edits = room.edits();
+            if edits <= entry.materialized_edits {
+                return;
+            }
+            (room, edits)
+        };
+        let Ok(Some((_, disk_path))) = self.store.project_location(project) else {
             return;
         };
-        if edits > entry.activity.checkpointed_edits && entry.activity.first_edit.is_none() {
-            entry.activity.first_edit = Some(Instant::now());
+        let files = room.read(crate::project::files);
+        let store = Arc::clone(&self.store);
+        let projects_root = self.projects_root.clone();
+        let pid = project.to_owned();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::workspace_disk::materialize(
+                &store,
+                projects_root.as_deref(),
+                &pid,
+                disk_path.as_deref(),
+                &files,
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {
+                let mut open = self.lock();
+                if let Some(entry) = open.get_mut(project) {
+                    if edits >= entry.materialized_edits {
+                        entry.materialized_edits = edits;
+                    }
+                    if room.edits() <= entry.materialized_edits {
+                        entry.last_edit = None;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(project, error = %e, "failed to materialize project to disk");
+                let mut open = self.lock();
+                if let Some(entry) = open.get_mut(project) {
+                    entry.last_edit = None;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(project, error = %e, "materialization task failed");
+                let mut open = self.lock();
+                if let Some(entry) = open.get_mut(project) {
+                    entry.last_edit = None;
+                }
+            }
         }
     }
 
@@ -348,19 +453,18 @@ impl Rooms {
     }
 
     /// Closes every room, waiting for the updates and compactions they are
-    /// writing. After this, nothing of any room is on its way to the store.
+    /// writing, and flushes pending disk materializations.
     pub async fn quiesce(&self) {
-        let rooms: Vec<_> = self
+        let entries: Vec<(String, Arc<ProjectRoom>)> = self
             .lock()
-            .values()
-            .filter_map(|e| e.slot.get().cloned())
+            .iter()
+            .filter_map(|(id, e)| Some((id.clone(), e.slot.get().cloned()?)))
             .collect();
-        for room in &rooms {
+        for (id, room) in &entries {
             room.close().await;
+            self.materialize_if_dirty(id).await;
         }
-        // A compaction that made its snapshot before the close does not
-        // write it; wait until each has seen the close.
-        for room in rooms {
+        for (_, room) in entries {
             while room.is_compacting() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -571,6 +675,7 @@ pub async fn run(mut socket: impl Socket, rooms: Rooms, project: String, grant: 
     let remaining = room.leave(peer);
     if remaining == 0 {
         rooms.checkpoint_if_dirty(&project, &room).await;
+        rooms.materialize_if_dirty(&project).await;
     }
     // Whatever was on its way in, and the grant, are given back before the
     // close, which may wait on the client.

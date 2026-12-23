@@ -22,26 +22,240 @@ pub const REFERENCES: &str = "references";
 pub const SETTINGS: &str = "settings";
 pub const THREADS: &str = "threads";
 
-/// Reads the project's `references` map and renders it as Hayagriva YAML
-/// (`references.yml`) using `pinakes`. Returns `None` when the map has no
-/// valid references.
+/// Counts open comment threads and distinct pending suggestion IDs (`ins`/`del` marks)
+/// in the project document.
 #[must_use]
-pub fn references_yml(doc: &LoroDoc) -> Option<String> {
-    let mut entries: Vec<(String, String)> = Vec::new();
-    doc.get_map(REFERENCES).for_each(|id, value| {
-        if let ValueOrContainer::Value(LoroValue::String(json)) = value {
-            entries.push((id.to_owned(), json.to_string()));
+pub fn review_counts(doc: &LoroDoc) -> (u32, u32) {
+    let mut open_comments = 0u32;
+    doc.get_map(THREADS).for_each(|_, val| {
+        if let ValueOrContainer::Container(loro::Container::Map(thread)) = val {
+            let resolved = matches!(
+                thread.get("resolved"),
+                Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+            );
+            if !resolved {
+                open_comments = open_comments.saturating_add(1);
+            }
         }
     });
-    if entries.is_empty() {
-        return None;
-    }
-    let yml = nisaba_compile_core::references::hayagriva_from_csl(
-        entries
-            .iter()
-            .map(|(id, json)| (id.as_str(), json.as_str())),
-    );
-    (!yml.is_empty()).then_some(yml)
+
+    let mut suggestion_ids = BTreeSet::new();
+    doc.get_map(FILES).for_each(|_, val| {
+        let ValueOrContainer::Container(loro::Container::Map(entry)) = val else {
+            return;
+        };
+        let Some(ValueOrContainer::Container(loro::Container::Text(text))) = entry.get("text")
+        else {
+            return;
+        };
+        for delta in text.to_delta() {
+            if let TextDelta::Insert {
+                attributes: Some(attrs),
+                ..
+            } = delta
+            {
+                for key in [INSERTED, DELETED] {
+                    if let Some(LoroValue::String(raw)) = attrs.get(key)
+                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw)
+                        && let Some(id) = parsed.get("id").and_then(serde_json::Value::as_str)
+                        && !id.is_empty()
+                    {
+                        suggestion_ids.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    });
+    (
+        open_comments,
+        u32::try_from(suggestion_ids.len()).unwrap_or(u32::MAX),
+    )
+}
+
+/// Extracts comment threads and tracked suggestions from `doc` in UTF-16
+/// coordinates mapped through `projections` (matching `web/src/workspace/export.ts`)
+/// for annotated / rendered review PDF export.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "extracts comments and suggestions together"
+)]
+pub fn pdf_review_data<S: std::hash::BuildHasher, P: std::hash::BuildHasher>(
+    doc: &LoroDoc,
+    names: &HashMap<String, String, S>,
+    projections: &HashMap<String, ProjectedText, P>,
+) -> (
+    Vec<nisaba_compile_core::PdfComment>,
+    Vec<nisaba_compile_core::PdfSuggestion>,
+) {
+    let project_range = |path: &str, start: usize, end: usize| -> (usize, usize) {
+        if let Some(proj) = projections.get(path) {
+            (
+                proj.to_projected_offset(start),
+                proj.to_projected_offset(end),
+            )
+        } else {
+            (start, end)
+        }
+    };
+    let mut files_by_id: HashMap<String, (String, String, LoroText)> = HashMap::new();
+    let mut suggestions = Vec::new();
+
+    doc.get_map(FILES).for_each(|id, val| {
+        let ValueOrContainer::Container(loro::Container::Map(entry)) = val else {
+            return;
+        };
+        let Some(ValueOrContainer::Value(LoroValue::String(path))) = entry.get("path") else {
+            return;
+        };
+        let Some(ValueOrContainer::Container(loro::Container::Text(text))) = entry.get("text")
+        else {
+            return;
+        };
+        let path_str = path.to_string();
+        let mut utf16_pos = 0usize;
+        for delta in text.to_delta() {
+            if let TextDelta::Insert { insert, attributes } = delta {
+                let len_u16 = insert.encode_utf16().count();
+                if let Some(attrs) = attributes {
+                    for key in [INSERTED, DELETED] {
+                        if let Some(LoroValue::String(raw)) = attrs.get(key)
+                            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw)
+                        {
+                            let sid = parsed
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let author_id = parsed
+                                .get("author")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let author = names
+                                .get(author_id)
+                                .cloned()
+                                .unwrap_or_else(|| author_id.to_owned());
+                            let (start_utf16, end_utf16) =
+                                project_range(&path_str, utf16_pos, utf16_pos + len_u16);
+                            suggestions.push(nisaba_compile_core::PdfSuggestion {
+                                id: sid,
+                                kind: key.to_owned(),
+                                path: path_str.clone(),
+                                start_utf16,
+                                end_utf16,
+                                author,
+                                text: insert.clone(),
+                            });
+                        }
+                    }
+                }
+                utf16_pos += len_u16;
+            }
+        }
+        files_by_id.insert(id.to_owned(), (path_str, text.to_string(), text));
+    });
+
+    let mut comments = Vec::new();
+    doc.get_map(THREADS).for_each(|tid, val| {
+        let ValueOrContainer::Container(loro::Container::Map(thread)) = val else {
+            return;
+        };
+        let Some(ValueOrContainer::Value(LoroValue::String(file_id))) = thread.get("file") else {
+            return;
+        };
+        let Some((path, text_str, _)) = files_by_id.get(file_id.as_str()) else {
+            return;
+        };
+        let quote = match thread.get("quote") {
+            Some(ValueOrContainer::Value(LoroValue::String(q))) => q.to_string(),
+            _ => String::new(),
+        };
+        let resolved = matches!(
+            thread.get("resolved"),
+            Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+        );
+        let pos_u16 = |key: &str| -> usize {
+            let Some(bytes) = map_binary(&thread, key) else {
+                return 0;
+            };
+            let Ok(cursor) = Cursor::decode(&bytes) else {
+                return 0;
+            };
+            let Ok(res) = doc.get_cursor_pos(&cursor) else {
+                return 0;
+            };
+            text_str
+                .chars()
+                .take(res.current.pos)
+                .map(char::len_utf16)
+                .sum()
+        };
+        let s = pos_u16("start");
+        let e = pos_u16("end");
+        let (orig_s, orig_e) = if s <= e { (s, e) } else { (e, s) };
+        let (start_utf16, end_utf16) = project_range(path, orig_s, orig_e);
+
+        let mut messages = Vec::new();
+        let mut first_author = String::new();
+        if let Some(ValueOrContainer::Container(loro::Container::List(list))) =
+            thread.get("messages")
+        {
+            for i in 0..list.len() {
+                if let Some(ValueOrContainer::Container(loro::Container::Map(m))) = list.get(i) {
+                    let author_id = match m.get("author") {
+                        Some(ValueOrContainer::Value(LoroValue::String(a))) => a.to_string(),
+                        _ => String::new(),
+                    };
+                    let author = names.get(&author_id).cloned().unwrap_or(author_id);
+                    if i == 0 {
+                        first_author.clone_from(&author);
+                    }
+                    let body = match m.get("body") {
+                        Some(ValueOrContainer::Value(LoroValue::String(b))) => b.to_string(),
+                        _ => String::new(),
+                    };
+                    let time_ms = match m.get("time") {
+                        Some(ValueOrContainer::Value(LoroValue::I64(t))) => t,
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "JS ms timestamps fit in i64"
+                        )]
+                        Some(ValueOrContainer::Value(LoroValue::Double(t))) => t as i64,
+                        _ => 0,
+                    };
+                    let time_iso = time::OffsetDateTime::from_unix_timestamp(time_ms / 1000)
+                        .map_or_else(
+                            |_| String::new(),
+                            |dt| {
+                                format!(
+                                    "{:04}-{:02}-{:02}",
+                                    dt.year(),
+                                    u8::from(dt.month()),
+                                    dt.day()
+                                )
+                            },
+                        );
+                    messages.push(nisaba_compile_core::PdfCommentMessage {
+                        author,
+                        time_iso,
+                        body,
+                    });
+                }
+            }
+        }
+        comments.push(nisaba_compile_core::PdfComment {
+            id: tid.to_owned(),
+            path: path.clone(),
+            start_utf16,
+            end_utf16,
+            quote,
+            author: first_author,
+            resolved,
+            messages,
+        });
+    });
+
+    (comments, suggestions)
 }
 
 /// A file to add to a project.
@@ -180,6 +394,26 @@ impl ProjectedText {
             self.to_original_offset(end, true).max(orig_start)
         };
         (orig_start, orig_end)
+    }
+
+    /// Maps a UTF-16 offset in original editor text forward to its UTF-16 offset
+    /// in the projected text (matching `web/src/sync/review.ts`).
+    #[must_use]
+    pub fn to_projected_offset(&self, original_offset: usize) -> usize {
+        if self.segments.is_empty() {
+            return 0;
+        }
+        for seg in &self.segments {
+            if original_offset < seg.original_start {
+                return seg.projected_start;
+            }
+            let seg_end = seg.original_start + seg.len_utf16;
+            if original_offset <= seg_end {
+                return seg.projected_start + (original_offset - seg.original_start);
+            }
+        }
+        let last = self.segments.last().expect("non-empty segments");
+        last.projected_start + last.len_utf16
     }
 }
 
@@ -1068,5 +1302,114 @@ mod tests {
             .take(p_end2 - p_start2)
             .collect();
         assert_eq!(anchored2, "crabs");
+    }
+
+    #[test]
+    fn pdf_review_data_projects_comment_and_suggestion_offsets_per_view() {
+        let doc = LoroDoc::new();
+        nisaba_sync::configure_text_styles(&doc);
+        let files = doc.get_map(FILES);
+        let entry = files.insert_container("f1", LoroMap::new()).unwrap();
+        entry.insert("path", "main.typ").unwrap();
+        let text = entry.insert_container("text", LoroText::new()).unwrap();
+        // Original text with astral emoji and tracked changes BEFORE the anchored target.
+        // "A " (2 u16), "🦀old" (5 u16, 4 chars), "new!" (4 u16), " keep " (6 u16), "TARGET" (6 u16)
+        text.insert(0, "A 🦀oldnew! keep TARGET").unwrap();
+        let del_val = serde_json::json!({"id": "d1", "author": "u1", "time": 1}).to_string();
+        let ins_val = serde_json::json!({"id": "i1", "author": "u2", "time": 2}).to_string();
+        text.mark(2..6, DELETED, del_val).unwrap(); // "🦀old" -> UTF-16 [2, 7)
+        text.mark(6..10, INSERTED, ins_val).unwrap(); // "new!" -> UTF-16 [7, 11)
+        doc.commit();
+
+        let full = text.to_string();
+        let target_byte = full.find("TARGET").unwrap();
+        let target_char = full[..target_byte].chars().count();
+        let target_char_end = target_char + "TARGET".chars().count();
+        let target_u16_s = full[..target_byte].encode_utf16().count();
+        let target_u16_e = target_u16_s + "TARGET".len();
+
+        let threads = doc.get_map(THREADS);
+        let thread = threads.insert_container("t1", LoroMap::new()).unwrap();
+        thread.insert("file", "f1").unwrap();
+        thread
+            .insert(
+                "start",
+                text.get_cursor(target_char, Side::Right).unwrap().encode(),
+            )
+            .unwrap();
+        thread
+            .insert(
+                "end",
+                text.get_cursor(target_char_end, Side::Left)
+                    .unwrap()
+                    .encode(),
+            )
+            .unwrap();
+        thread.insert("quote", "TARGET").unwrap();
+        thread.insert("resolved", false).unwrap();
+        doc.commit();
+
+        let names = HashMap::new();
+
+        // Written: unprojected original UTF-16 coordinates.
+        let (written_files, written_proj) = files_in_view_projected(&doc, View::Written);
+        let (w_comments, w_suggs) = pdf_review_data(&doc, &names, &written_proj);
+        assert_eq!(
+            (w_comments[0].start_utf16, w_comments[0].end_utf16),
+            (target_u16_s, target_u16_e)
+        );
+        let w_text = written_files[0].text.as_deref().unwrap();
+        assert_eq!(
+            slice_utf16(w_text, w_comments[0].start_utf16, w_comments[0].end_utf16),
+            "TARGET"
+        );
+        let w_ins = w_suggs.iter().find(|s| s.kind == "ins").unwrap();
+        assert_eq!(
+            slice_utf16(w_text, w_ins.start_utf16, w_ins.end_utf16),
+            "new!"
+        );
+
+        // Applied: "🦀old" (5 UTF-16 units) dropped -> TARGET shifts left by 5.
+        let (applied_files, applied_proj) = files_in_view_projected(&doc, View::Applied);
+        let (a_comments, a_suggs) = pdf_review_data(&doc, &names, &applied_proj);
+        let a_text = applied_files[0].text.as_deref().unwrap();
+        assert_eq!(a_text, "A new! keep TARGET");
+        assert_eq!(
+            (a_comments[0].start_utf16, a_comments[0].end_utf16),
+            (target_u16_s - 5, target_u16_e - 5)
+        );
+        assert_eq!(
+            slice_utf16(a_text, a_comments[0].start_utf16, a_comments[0].end_utf16),
+            "TARGET"
+        );
+        let a_ins = a_suggs.iter().find(|s| s.kind == "ins").unwrap();
+        assert_eq!(
+            slice_utf16(a_text, a_ins.start_utf16, a_ins.end_utf16),
+            "new!"
+        );
+
+        // Original: "new!" (4 UTF-16 units) dropped -> TARGET shifts left by 4.
+        let (orig_files, orig_proj) = files_in_view_projected(&doc, View::Original);
+        let (o_comments, o_suggs) = pdf_review_data(&doc, &names, &orig_proj);
+        let o_text = orig_files[0].text.as_deref().unwrap();
+        assert_eq!(o_text, "A 🦀old keep TARGET");
+        assert_eq!(
+            (o_comments[0].start_utf16, o_comments[0].end_utf16),
+            (target_u16_s - 4, target_u16_e - 4)
+        );
+        assert_eq!(
+            slice_utf16(o_text, o_comments[0].start_utf16, o_comments[0].end_utf16),
+            "TARGET"
+        );
+        let o_del = o_suggs.iter().find(|s| s.kind == "del").unwrap();
+        assert_eq!(
+            slice_utf16(o_text, o_del.start_utf16, o_del.end_utf16),
+            "🦀old"
+        );
+    }
+
+    fn slice_utf16(text: &str, start: usize, end: usize) -> String {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        String::from_utf16(&units[start..end]).unwrap()
     }
 }
