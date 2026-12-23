@@ -179,12 +179,16 @@ export const ReviewRail = Html.component({
       const opening = note.kind === "comment" ? note.thread.messages[0] : undefined
       const decisions =
         note.kind !== "comment"
-          ? own
-            ? studio.commentable && [small("Withdraw", Message.Decide({ note, action: "withdraw" }), { name: decisionName("Withdraw", note), variant: "secondary" })]
-            : studio.editable && [
+          ? studio.editable
+            ? [
                 small("Accept", Message.Decide({ note, action: "accept" }), { name: decisionName("Accept", note), variant: "secondary" }),
-                small("Reject", Message.Decide({ note, action: "reject" }), { name: decisionName("Reject", note), variant: "secondary" }),
+                own
+                  ? small("Withdraw", Message.Decide({ note, action: "withdraw" }), { name: decisionName("Withdraw", note), variant: "secondary" })
+                  : small("Reject", Message.Decide({ note, action: "reject" }), { name: decisionName("Reject", note), variant: "secondary" }),
               ]
+            : own && studio.commentable
+              ? [small("Withdraw", Message.Decide({ note, action: "withdraw" }), { name: decisionName("Withdraw", note), variant: "secondary" })]
+              : null
           : null
       const mayResolve = note.kind === "comment" && studio.commentable && (studio.editable || own)
       const label = note.kind === "comment" ? `${name}, comment` : `${editVerb[note.kind]}, by ${name}`
@@ -214,7 +218,7 @@ export const ReviewRail = Html.component({
             case "e":
               return mayResolve && note.kind === "comment" ? Message.Resolve({ note, resolved: !note.thread.resolved }) : undefined
             case "a":
-              return note.kind !== "comment" && studio.editable && !own ? Message.Decide({ note, action: "accept" }) : undefined
+              return note.kind !== "comment" && studio.editable ? Message.Decide({ note, action: "accept" }) : undefined
             case "x":
               return note.kind === "comment"
                 ? undefined
