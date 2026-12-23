@@ -629,6 +629,7 @@ export const Shell = Html.component({
                     NotesWidth: resized("notes"),
                     PickProblem: ({ index }) => Message.Problem({ index }),
                     CloseProblems: () => Message.Problems({ open: false }),
+                    ShowProblems: () => Message.Problems({ open: true }),
                   },
                 }),
               ),

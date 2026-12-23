@@ -22,6 +22,18 @@ const Focus = Command.make("FocusOn", { args: { selector: Schema.String }, mode:
 /** Focuses the first visible match after the next paint. `|` separates fallbacks. */
 export const focusOn = (selector: string) => Focus.make({ selector })
 
+const Lost = Command.make("FocusIfLost", { args: { selector: Schema.String }, mode: "switch" }, ({ selector }) =>
+  paint.pipe(
+    Effect.map(() => {
+      const now = document.activeElement
+      if (!now || now === document.body || now.closest(popups)) document.querySelector<HTMLElement>(selector)?.focus()
+      return Component.noop
+    }),
+  ),
+)
+/** Focuses something only when the focus would otherwise be nowhere. */
+export const focusIfLost = (selector: string) => Lost.make({ selector })
+
 const popups = "[role=dialog],[role=menu],[role=alertdialog],[role=listbox]"
 let origin: Element | null = null
 /** Where the person last was on the page itself. A menu that opens a dialog is gone by the time the dialog closes. */
@@ -95,7 +107,11 @@ export const showPassage = (ids: readonly string[]) => Passage.make({ ids })
 
 const Await = Command.make("FocusWhenThere", { args: { selector: Schema.String }, mode: "switch" }, ({ selector }) =>
   Effect.promise(async () => {
+    const from = document.activeElement
     for (const end = Date.now() + 5000; Date.now() < end; ) {
+      // A person who has moved on meanwhile is not pulled back.
+      const now = document.activeElement
+      if (now && now !== from && now !== document.body) break
       const node = document.querySelector<HTMLElement>(selector)
       if (node?.getClientRects().length) {
         node.focus()

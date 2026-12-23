@@ -170,12 +170,14 @@
   .page-text ::selection { background: rgb(42 63 152 / 25%); }
   .cm-remote-caret, .cm-remote-name { user-select: none; }
   .cm-remote-name::before { content: attr(data-name); }
-  .cm-remote-caret { position: relative; border-inline-start: 2px solid var(--color-accent); }
-  .cm-remote-name { position: absolute; bottom: 100%; left: 0; white-space: nowrap; background: var(--color-accent); color: var(--color-accent-ink); }
+  .cm-remote-caret { position: relative; border-inline-start: 2px solid var(--who); }
+  .cm-remote-name { position: absolute; bottom: 100%; left: 0; z-index: 1; padding: 0 4px; border-radius: 3px; white-space: nowrap; font: 600 0.6875rem/1.4 var(--font-ui); background: var(--who); color: var(--color-who-ink); animation: name-away 200ms 2s forwards; }
+  /* Shown while they type and a little after; then only the caret stays. */
+  @keyframes name-away { to { opacity: 0; visibility: hidden; } }
   .cm-remote-name-left { right: 0; left: auto; }
 }
 @layer base {
-  .cm-remote-selection { background: color-mix(in srgb, var(--color-accent) 15%, transparent); }
+  .cm-remote-selection { background: color-mix(in srgb, var(--who) 18%, transparent); }
 }
 
 /* ---- Pages ------------------------------------------------------------- */
@@ -190,6 +192,8 @@
     border: 1px solid var(--color-warn); border-radius: var(--radius-note);
     background: var(--color-warn-soft); color: var(--color-ink); font-size: var(--text-note); line-height: var(--text-note--line-height);
   }
+  /* The desk says it above the pages, where scrolling does not take it away. */
+  [data-desk].dimmed .last-good.note { display: none; }
   .preview-jump-marker { position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; background: var(--color-active); animation: jump 900ms var(--ease-settle) forwards; pointer-events: none; }
   @keyframes jump { to { opacity: 0; } }
   [data-tie] path { stroke-width: 1.5; stroke-linejoin: round; }
@@ -240,9 +244,9 @@
 
 /* ---- Controls --------------------------------------------------------------- */
 @layer components {
-  .who { color: var(--color-who-ink); }
-  .who-0 { background: var(--color-who-0); } .who-1 { background: var(--color-who-1); } .who-2 { background: var(--color-who-2); }
-  .who-3 { background: var(--color-who-3); } .who-4 { background: var(--color-who-4); } .who-5 { background: var(--color-who-5); }
+  .who { color: var(--color-who-ink); background: var(--who); }
+  .who-0 { --who: var(--color-who-0); } .who-1 { --who: var(--color-who-1); } .who-2 { --who: var(--color-who-2); }
+  .who-3 { --who: var(--color-who-3); } .who-4 { --who: var(--color-who-4); } .who-5 { --who: var(--color-who-5); }
 
   .dialog-backdrop { background: rgb(18 27 25 / 0.45); transition: opacity 160ms var(--ease-settle); }
   .dialog-popup { transition: opacity 160ms var(--ease-settle), scale 160ms var(--ease-settle); }

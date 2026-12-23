@@ -1,0 +1,278 @@
+import { describe, expect, it, vi } from "vitest"
+import type { Checkpoint, CheckpointDetail } from "../../api/api.gen"
+import type { ReadingBlock } from "../../compiler/protocol"
+import { exportName } from "../../workspace/export"
+import { narrow } from "./CommandPalette"
+import { commandOf, commands, keyLabel } from "./commands"
+import { stripOf } from "./ConnectionStrip"
+import { nextStep, zoomLabel } from "./DeskToolbar"
+import { defaultChoices } from "./DiskReconcileModal"
+import { exportNotes, startView } from "./ExportModal"
+import { changesBetween, versionDays } from "./HistoryDrawer"
+import { arrange, change, clamp, initialLayout, loadLayout, saveLayout, toggle } from "./layout"
+import { decisionName, neighbour, notesOf, rangeOf, type EditNote, type Snapshot } from "./notes"
+import { headingAt, type Heading } from "./Outline"
+import { lineOf, problemSummary } from "./Problems"
+import { passages, pieces, sections, type TextMark } from "./reading"
+import { saveOf } from "./SaveState"
+import { peopleOf, projectMenu } from "./TopBar"
+import { after, clashes, foldersOf, freeName, keyOf, navigate, planUpload, rowsOf, typeahead } from "./tree"
+import { identityOf } from "./Workspace"
+
+vi.mock("../../loro", () => import("loro-crdt/nodejs"))
+
+describe("keys", () => {
+  const press = (key: string, code: string, ...held: string[]) => ({ key, code, shift: false, ctrl: false, alt: false, meta: false, ...Object.fromEntries(held.map((h) => [h, true])) })
+  it("gives every combination to one command", () => {
+    const keys = commands.flatMap((c) => c.keys ?? [])
+    expect(new Set(keys).size).toBe(keys.length)
+    expect(new Set(commands.map((c) => c.id)).size).toBe(commands.length)
+  })
+  it("matches the physical key under Alt+Shift, whatever character it makes", () => {
+    expect(commandOf(press("Ç", "KeyC", "alt", "shift"), true)).toBe("comment")
+    expect(commandOf(press("!", "Digit1", "alt", "shift"), false)).toBe("write")
+  })
+  it("follows the key cap for Ctrl, so other layouts work", () => {
+    expect(commandOf(press("k", "KeyT", "ctrl"), false)).toBe("palette")
+    expect(commandOf(press("t", "KeyK", "ctrl"), false)).toBeUndefined()
+  })
+  it("uses Cmd on a Mac and leaves Ctrl to the system there", () => {
+    expect(commandOf(press("k", "KeyK", "meta"), true)).toBe("palette")
+    expect(commandOf(press("k", "KeyK", "ctrl"), true)).toBeUndefined()
+    expect([keyLabel("Mod+K", true), keyLabel("Mod+K", false)]).toEqual(["Cmd+K", "Ctrl+K"])
+  })
+  it("never takes AltGr", () => {
+    for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+      for (const held of [["ctrl", "alt"], ["ctrl", "alt", "shift"]]) expect(commandOf(press(c.toLowerCase(), "Key" + c, ...held), false)).toBeUndefined()
+  })
+})
+
+describe("layout", () => {
+  const write = initialLayout("editor"),
+    review = initialLayout("commenter")
+  it("starts writers in Write and readers in Review, without the source", () => {
+    expect([write.preset, review.preset, initialLayout("viewer").preset]).toEqual(["write", "review", "review"])
+    expect(arrange(review, 1440).source).toBe(false)
+  })
+  it("docks the files only where there is room", () => {
+    expect([1440, 1100, 800].map((w) => arrange(write, w).files)).toEqual(["docked", "over", "over"])
+  })
+  it("keeps notes beside the pages until the source takes their room", () => {
+    const open = change(review, { source: true })
+    expect([arrange(review, 1000).notes, arrange(open, 1440).notes, arrange(open, 1000).notes]).toEqual(["lane", "lane", "over"])
+    expect(arrange(change(write, { notes: true }), 1440).notes).toBe("over")
+  })
+  it("shows one pane on a phone", () => {
+    const source = toggle(write, "source", 390)
+    expect(arrange(source, 390)).toEqual({ files: "none", source: true, paper: false, notes: "none" })
+    expect(toggle(source, "source", 390).single).toBe("paper")
+    expect(toggle(write, "files", 390, false).single).toBe("paper")
+  })
+  it("remembers panes and survives nonsense in storage", () => {
+    let kept = ""
+    saveLayout(toggle(write, "files", 1440), { setItem: (_, v) => void (kept = v) })
+    expect(loadLayout("editor", { getItem: () => kept }).panes.write.files).toBe(false)
+    for (const bad of ["{", "7", '{"write":{"files":"yes"}}']) expect(loadLayout("editor", { getItem: () => bad })).toEqual(write)
+  })
+  it("never clamps below the least size", () => expect([clamp(5, 10, 20), clamp(50, 10, 5)]).toEqual([10, 10]))
+})
+
+describe("file tree", () => {
+  const file = (path: string) => ({ id: path.toUpperCase(), path, text: true })
+  const files = ["a/one.typ", "a/two.typ", "b/three.typ", "main.typ"].map(file)
+  const rows = rowsOf(files, new Set())
+  const keys = rows.map(keyOf)
+  it("tells a screen reader the place of every row", () => {
+    expect(rows.map((r) => [r.path, r.level, r.pos, r.size])).toEqual([
+      ["a", 1, 1, 3],
+      ["a/one.typ", 2, 1, 2],
+      ["a/two.typ", 2, 2, 2],
+      ["b", 1, 2, 3],
+      ["b/three.typ", 2, 1, 1],
+      ["main.typ", 1, 3, 3],
+    ])
+    expect(rowsOf(files, new Set(["a"])).map((r) => r.path)).toEqual(["a", "b", "b/three.typ", "main.typ"])
+  })
+  it("moves as the tree pattern says", () => {
+    expect(navigate(rows, "a/", "ArrowLeft")).toEqual({ toggle: "a" })
+    expect(navigate(rows, "A/TWO.TYP", "ArrowLeft")).toEqual({ to: "a/" })
+    expect(navigate(rows, "a/", "ArrowRight")).toEqual({ to: "A/ONE.TYP" })
+    expect(navigate(rows, keys.at(-1)!, "ArrowDown")).toBeUndefined()
+    expect(navigate(rows, "a/", "End")).toEqual({ to: "MAIN.TYP" })
+  })
+  it("finds rows by their first letters and goes around", () => {
+    expect(typeahead(rows, "a/", "t")).toBe("A/TWO.TYP")
+    expect(typeahead(rows, "A/TWO.TYP", "tt")).toBe("B/THREE.TYP")
+    expect(typeahead(rows, "B/THREE.TYP", "t")).toBe("A/TWO.TYP")
+    expect(typeahead(rows, "a/", "zz")).toBeUndefined()
+  })
+  it("gives the focus to a row that stays", () => {
+    expect(after(rows, "a/")).toBe("b/")
+    expect(after(rows, "MAIN.TYP")).toBe("B/THREE.TYP")
+    expect(after(rowsOf([file("x.typ")], new Set()), "X.TYP")).toBeUndefined()
+  })
+  it("numbers a second file before its ending", () => {
+    expect(freeName("a/f.svg", new Set(["a/f.svg", "a/f 2.svg"]))).toBe("a/f 3.svg")
+    expect(freeName("a.b/LICENSE", new Set(["a.b/LICENSE"]))).toBe("a.b/LICENSE 2")
+    expect(freeName("a/.env", new Set(["a/.env"]))).toBe("a/.env 2")
+  })
+  it("plans an upload for each answer to a clash", () => {
+    const incoming = ["one.typ", "new.typ"].map((path) => ({ path, file: new File([], path) }))
+    const plan = (c: "replace" | "both" | "skip") => {
+      const p = planUpload(incoming, files, "a", c)
+      return [p.files.map((f) => f.path), p.replace]
+    }
+    expect(clashes(incoming, files, "a")).toEqual(["a/one.typ"])
+    expect(plan("replace")).toEqual([["a/one.typ", "a/new.typ"], ["A/ONE.TYP"]])
+    expect(plan("both")).toEqual([["a/one 2.typ", "a/new.typ"], []])
+    expect(plan("skip")).toEqual([["a/new.typ"], []])
+  })
+  it("lists every folder on the way", () => expect(foldersOf(["a/b/c.typ", "d.typ"])).toEqual(["a", "a/b"]))
+})
+
+describe("text view", () => {
+  const block = (o: object) => ({ id: "b1", kind: "paragraph", page: 0, segments: [], ...o }) as unknown as ReadingBlock
+  const at = (text: string, start: number) => ({ text, path: "main.typ", start, end: start + text.length })
+  const locate = (r: { start: number; end: number }) => ({ fileId: "f", fileRev: 1, from: r.start, to: r.end })
+  const mark = (id: string, from: number, to: number): TextMark => ({ id, kind: "comment", fileId: "f", from, to })
+  it("cuts text where marks begin, end and overlap", () => {
+    const cut = pieces(block({ segments: [at("abcdefgh", 10)] }), [mark("x", 12, 16), mark("y", 14, 30)], locate)
+    expect(cut.map((p) => [p.text, p.marks.map((m) => m.id).join()])).toEqual([["ab", ""], ["cd", "x"], ["ef", "x,y"], ["gh", "y"]])
+  })
+  it("marks a segment whole when its text is not its source", () => {
+    const cite = { text: "[1]", path: "main.typ", start: 10, end: 30 }
+    expect(pieces(block({ segments: [cite] }), [mark("x", 12, 13)], locate).map((p) => [p.text, p.marks.length])).toEqual([["[1]", 1]])
+  })
+  it("offers the block and each of its sentences", () => {
+    const found = passages(block({ segments: [at("First one. ", 0), at("Second ", 11), { text: "[1]", path: "main.typ", start: 18, end: 40 }, at(".", 40)] }))
+    expect(found.map((p) => [p.label, p.range.start, p.range.end])).toEqual([
+      ["Whole paragraph", 0, 41],
+      ["First one.", 0, 10],
+      ["Second [1].", 11, 41],
+    ])
+  })
+  it("offers nothing for generated text", () => expect(passages(block({ segments: [{ text: "Contents" }] }))).toEqual([]))
+  it("joins list items and says where pages begin", () => {
+    const item = (id: string, page: number) => block({ id, kind: "item", page })
+    expect(sections([block({}), item("i1", 0), item("i2", 0), item("i3", 1)]).map((s) => s.type)).toEqual(["page", "block", "list", "page", "list"])
+  })
+})
+
+describe("notes", () => {
+  const thread = (id: string, o: object = {}) => ({ id, fileId: "f", start: 5, end: 9, quote: "q", resolved: false, removed: false, messages: [{ id: id + "m", author: "u", time: 1, body: "" }], ...o })
+  const part = (id: string, kind: string, text: string, from: number) => ({ id, kind, text, from, to: from + text.length, fileId: "f", author: "u", time: 2 })
+  const snap = {
+    files: [{ id: "f", rev: 7 }],
+    threads: [thread("t1"), thread("t2"), thread("t3", { resolved: true }), thread("t4", { removed: true })],
+    edits: [{ id: "e1", kind: "replace", parts: [part("d1", "del", "old", 20), part("i1", "ins", "new words", 23)] }],
+    places: new Map([["t1", { page: 1, y: 5 }], ["i1", { page: 0, y: 90 }], ["d1", { page: 0, y: 80 }]]),
+  } as unknown as Snapshot
+  const notes = notesOf(snap)
+  it("orders by place and sorts out the rest", () => {
+    expect([notes.placed, notes.unplaced, notes.resolved, notes.removed].map((l) => l.map((n) => n.id))).toEqual([["e1", "t1"], ["t2"], ["t3"], ["t4"]])
+    expect([notes.comments, notes.edits]).toEqual([3, 1])
+  })
+  it("finds the neighbour of a replacement by either mark", () => {
+    expect(neighbour(notes.placed, "d1")?.id).toBe("t1")
+    expect(neighbour(notes.placed, "e1", -1)).toBeUndefined()
+    expect(neighbour(notes.placed, "gone")?.id).toBe("e1")
+  })
+  it("covers both parts of a replacement, and names a decision", () => {
+    expect(rangeOf(notes.placed[0]!, snap)).toEqual({ fileId: "f", fileRev: 7, from: 20, to: 32 })
+    expect(decisionName("Accept", notes.placed[0] as EditNote)).toBe("Accept replacement: new words")
+  })
+})
+
+describe("saving", () => {
+  type Status = Snapshot["status"]
+  const status = (link: object, changes: string, demoted = false) => ({ access: "write", link, changes, demoted }) as unknown as Status
+  const live = { kind: "live" },
+    away = { kind: "reconnecting" },
+    out = { kind: "ended", why: "signed-out", reason: "" }
+  it("never says Saved unless it is", () => {
+    const labels = [status(live, "saved"), status(live, "unsent"), status(away, "saved"), status(away, "unsent"), status(out, "unsent"), status(live, "unsent", true), status(live, "unknown")].map((s) => saveOf(s))
+    expect(labels.map((s) => s.kind)).toEqual(["saved", "saving", "offline", "offline", "bad", "bad", "opening"])
+    expect(labels.filter((s) => s.label === "Saved")).toHaveLength(1)
+  })
+  it("warns only when it matters, with a way out", () => {
+    expect(stripOf(status(live, "saved"), false, false)).toBeUndefined()
+    expect(stripOf(status(away, "unsent"), false, true)).toBeUndefined()
+    expect(stripOf(status(away, "unsent"), true, true)).toMatchObject({ bad: false, action: "retry" })
+    expect(stripOf(status(out, "unsent"), false, true)).toMatchObject({ bad: true, action: "sign-in", text: expect.stringContaining("not saved") })
+  })
+})
+
+describe("paper", () => {
+  it("steps the zoom from any size and stops at the ends", () => {
+    expect([nextStep(130, 1), nextStep(130, -1), nextStep(100, 1), nextStep(300, 1), nextStep(50, -1)]).toEqual([150, 125, 125, 300, 50])
+    const paper = { page: 0, count: 1, scale: 1.302, fitPage: 1 }
+    expect(zoomLabel({ mode: "width", factor: 1 }, paper as never)).toBe("Fit width (130%)")
+  })
+  it("reads problems and headings", () => {
+    expect([lineOf("a\nb\nc", 0), lineOf("a\nb\nc", 1), lineOf("a\nb\nc", 4)]).toEqual([1, 1, 3])
+    const p = (severity: string) => ({ severity, message: "" }) as Snapshot["problems"][number]
+    expect(problemSummary({ problems: [p("error"), p("warning"), p("warning")] })).toBe("1 error, 2 warnings")
+    expect(problemSummary({ problems: [] })).toBe("No problems")
+    const headings = [{ line: 3 }, { line: 9 }] as Heading[]
+    expect([headingAt(headings, 2), headingAt(headings, 8)?.line, headingAt(headings, 9)?.line]).toEqual([undefined, 3, 9])
+  })
+})
+
+describe("export", () => {
+  const none = { comments: 0, edits: 0, unplaced: [], removed: [] }
+  it("reviews the text as written, whatever is on screen", () => expect([startView("reviewed", "applied"), startView("pdf", "applied")]).toEqual(["written", "applied"]))
+  it("says what happens to suggestions and lost comments", () => {
+    expect(exportNotes("pdf", "written", none)).toEqual([])
+    expect(exportNotes("pdf", "applied", { ...none, edits: 1 })).toEqual(["1 suggested edit is included as if accepted."])
+    expect(exportNotes("reviewed", "written", { ...none, comments: 1, removed: [{}] as never })).toEqual(["1 comment has no place on a page. They are listed at the end."])
+    expect(exportNotes("annotated", "written", none)[0]).toContain("no open comments")
+  })
+  it("names the file after the paper", () => {
+    expect(exportName("My Papers", "01-jet/manuscript/main.typ", "reviewed")).toBe("01-jet-reviewed.pdf")
+    expect(exportName("My Papers", "main.typ", "pdf")).toBe("my-papers.pdf")
+    expect(exportName("My Papers", "01-jet/main.typ", "archive")).toBe("my-papers.zip")
+  })
+})
+
+describe("history", () => {
+  const now = new Date(2026, 4, 14, 15).getTime()
+  const version = (id: string, minutes: number, kind = "auto", name: string | null = null) => ({ id, kind, name, created_at: now / 1000 - minutes * 60 }) as unknown as Checkpoint
+  it("folds long runs of automatic versions, day by day", () => {
+    const days = versionDays([version("a", 1), version("b", 2), version("c", 3), version("d", 4), version("n", 5, "manual", "Sent"), version("e", 6), version("y", 60 * 24)], now)
+    expect(days.map((d) => [d.day, d.rows.map((r) => (r.type === "fold" ? r.versions.length : r.version.id))])).toEqual([
+      ["Today", [4, "n", "e"]],
+      ["Yesterday", ["y"]],
+    ])
+  })
+  it("compares two versions file by file", () => {
+    const detail = (files: object[]) => ({ files }) as unknown as CheckpointDetail
+    const changes = changesBetween(detail([{ path: "a", text: "1" }, { path: "b", text: "x" }, { path: "p.png", hash: "h1" }]), detail([{ path: "a", text: "2" }, { path: "b", text: "x" }, { path: "p.png", hash: "h2" }, { path: "z", text: "" }]))
+    expect(changes).toEqual([
+      { path: "a", before: "1", after: "2", text: true },
+      { path: "p.png", before: null, after: null, text: false },
+      { path: "z", before: null, after: "", text: true },
+    ])
+  })
+})
+
+describe("people and disk", () => {
+  it("shows a person with two windows once", () => expect(peopleOf({ people: [{ user: "a" }, { user: "b" }, { user: "a" }] as Snapshot["people"] })).toHaveLength(2))
+  it("offers each role only what the server allows it", () => {
+    const menu = (role: "owner" | "editor" | "viewer", guest = false) => projectMenu({ role, guest, disk: true, atDefault: false }).map((i) => i.value)
+    expect(menu("owner")).toEqual(expect.arrayContaining(["make-default", "rename-project", "delete-project", "disk"]))
+    expect(menu("editor")).not.toContain("make-default")
+    expect(menu("viewer", true)).not.toEqual(expect.arrayContaining(["leave"]))
+  })
+  it("acts as the account in its own project and as the guest elsewhere", () => {
+    const session = { user: { id: "u1", name: "Mara" }, guest: { id: "g1", name: "M.", project_id: "p1" } } as never
+    expect(identityOf(session, "p1", [{ user_id: "u1" }])).toEqual({ me: { id: "u1", name: "Mara" }, guest: false })
+    expect(identityOf(session, "p1", [])).toMatchObject({ guest: true, me: { name: "M." } })
+    expect(identityOf(session, "p2", [])).toMatchObject({ guest: false })
+  })
+  it("decides nothing by itself where both sides changed, and deletes nothing", () => {
+    expect(defaultChoices([{ path: "a", status: "modified_in_both" }, { path: "b", status: "deleted_on_disk" }, { path: "c", status: "added_on_disk" }])).toEqual({ b: "keep_nisaba", c: "use_disk" })
+  })
+  it("reads the first character of a search as its kind", () => {
+    expect([narrow(">exp"), narrow("@ intro"), narrow(" main ")]).toEqual([{ kind: "command", text: "exp" }, { kind: "heading", text: "intro" }, { kind: undefined, text: "main" }])
+  })
+})

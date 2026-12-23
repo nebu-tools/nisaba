@@ -78,7 +78,7 @@ export const Outline = Html.component({
                 ),
               ),
             )
-          : h.p.class("px-3 pb-3 text-note text-ink-2").children("Headings show up here. Start a line with = to add one.")),
+          : h.p.class("px-3 pb-3 text-note text-ink-2").children("The headings of the paper show up here. A line that starts with = makes one.")),
     )
   },
 })

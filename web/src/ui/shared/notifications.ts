@@ -76,7 +76,7 @@ export const withToasts = <M, C extends View.Children<M>>(h: Html.H<M>, content:
       h.div.class("contents").children(
         ...content,
         ToasterRelay(h, {}),
-        t.viewport(h.div.class("fixed bottom-9 right-4 z-50 top-auto left-auto m-0 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 border-0 bg-transparent p-0")).children(
+        t.viewport(h.div.class("fixed bottom-9 max-tablet:bottom-16 right-4 z-50 top-auto left-auto m-0 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 border-0 bg-transparent p-0")).children(
           t.toasts.map((toast) =>
             t
               .root({ element: h.div.class("toast flex items-start gap-2 rounded-note bg-ink px-3 py-2 text-surface shadow-float"), toast })

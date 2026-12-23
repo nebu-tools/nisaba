@@ -129,7 +129,8 @@ export const topBar = <M>(h: Html.H<M>, o: TopBarOptions<M>): View.Content<M, an
               onEmit: { Picked: ({ value }) => o.onPerson(value) },
             }),
           ),
-      !focus && mode,
+      // The name of the project gives way first: how your typing counts has to be readable.
+      !focus && h.div.class("flex shrink-0 items-center").children(mode),
       !phone &&
         segmented(h, {
           key: "preset",

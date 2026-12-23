@@ -10,7 +10,7 @@ import type { Location } from "../../workspace/locations"
 import type { StudioEvent, StudioSession } from "../../workspace/session"
 import { act, followUp } from "../shared/act"
 import { button, iconButton, waiting } from "../shared/controls"
-import { focusOn, showPassage } from "../shared/dom"
+import { focusOn, focusWhenThere, showPassage } from "../shared/dom"
 import { bytes } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
@@ -74,6 +74,8 @@ const Message = UiSchema.TaggedEnum({
   ShowSource: { range: opaque<Location>("Location"), id: Schema.String },
   PickProblem: { index: Schema.Number },
   CloseProblems: {},
+  ShowProblems: {},
+  Undone: {},
   DismissHint: {},
   Failed: { message: Schema.String },
 })
@@ -189,6 +191,7 @@ export const ReviewDesk = Html.component({
     NotesWidth: { value: Schema.Number, done: Schema.Boolean },
     PickProblem: { index: Schema.Number },
     CloseProblems: {},
+    ShowProblems: {},
   }),
 }).make({
   init: () => ({
@@ -344,7 +347,7 @@ export const ReviewDesk = Html.component({
       const words = id ? `Comment added${block ? ` to ${blockName(block)}` : ""}. ${notes.comments + 1} open.` : `Edit suggested. ${notes.edits + 1} open.`
       return $.evolve({ composer: null, posting: false, shown: { ...$.model.shown, comments: true } }).run(
         announce(words),
-        focusOn(c?.block ? `#comment-${CSS.escape(c.block)}|[data-desk]` : id ? `#note-${id}|[data-desk]` : "[data-desk]"),
+        !c?.block && id ? focusWhenThere(`#note-${CSS.escape(id)}`) : focusOn(c?.block ? `#comment-${CSS.escape(c.block)}|[data-desk]` : "[data-desk]"),
       )
     },
     Refused: ($, { message }) => $.evolve({ posting: false, ...($.model.composer ? { composer: { ...$.model.composer, error: message } } : {}) }),
@@ -402,12 +405,13 @@ export const ReviewDesk = Html.component({
           () => {
             if (!$.props.studio.undoDecision()) throw Error("This text has changed since. Undo is not possible.")
           },
-          () => Component.noop,
+          () => Message.Undone(),
           failed,
         ),
-        announce("Last decision undone."),
       )
     },
+    Undone: ($) => $.evolve({}).run(announce("Last decision undone.")),
+    ShowProblems: ($) => $.evolve({}).emit({ _tag: "ShowProblems" }),
     DecideAll: ($) => {
       const action = $.model.deciding
       const ids = $.props.notes.edits
@@ -444,7 +448,7 @@ export const ReviewDesk = Html.component({
     const { studio, snap, notes, names, me, side, bare } = h.props
     const text = snap.prefs.previewMode === "text"
     const missing = snap.files.length > 0 && !snap.files.some((f) => f.path === snap.entry)
-    const errors = errorsOf(snap)
+    const stale = snap.prefs.previewMode !== "text" && errorsOf(snap) > 0 && m.paper.count > 0
     const lane = side === "lane"
     const c = m.composer
     const composer = () =>
@@ -546,8 +550,17 @@ export const ReviewDesk = Html.component({
         .class("relative flex min-h-0 flex-1")
         .onMount(deskWatch(studio)({ revision: 0 }).pipe(Mount.map((event) => Message.Watch({ event }))))
         .children(
+          stale &&
+            h.div
+              .class("pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center px-2")
+              .style({ paddingInlineEnd: lane ? `${h.props.notesWidth}px` : "0" })
+              .children(
+                h.p
+                  .class("pointer-events-auto flex min-h-7 items-center gap-2 rounded-note border border-warn bg-warn-soft px-2.5 py-0.5 text-note text-ink")
+                  .children("Showing the last version without errors.", !h.props.problemsOpen && button(h, { label: "Show errors", small: true, onPress: Message.ShowProblems() })),
+              ),
           h.div
-            .class("[container-type:size] min-w-0 flex-1 scroll-py-4 bg-desk focus-visible:-outline-offset-2", !text && errors > 0 && m.paper.count > 0 && "dimmed", snap.places.size > 0 && "has-marks")
+            .class("[container-type:size] min-w-0 flex-1 scroll-py-4 bg-desk focus-visible:-outline-offset-2", stale && "dimmed", snap.places.size > 0 && "has-marks")
             .attrs({ tabindex: "0", role: "region", "aria-label": lane ? "Pages and notes" : text ? "Paper as text" : "Pages" })
             .on("keydown", (k) => {
               if (k.editable || k.composing || k.ctrl || k.meta || k.alt || text) return undefined
@@ -643,7 +656,7 @@ export const ReviewDesk = Html.component({
               .class("pointer-events-none absolute inset-x-0 top-10 flex justify-center")
               .attr("role", "status")
               .children(
-                errors > 0
+                errorsOf(snap) > 0
                   ? h.p.class("rounded-note border border-line bg-surface px-4 py-2").children("The paper has an error, so there are no pages yet.")
                   : waiting(h, m.loading ? `Loading the typesetter, ${bytes(m.loading)}` : "Typesetting…"),
               ),

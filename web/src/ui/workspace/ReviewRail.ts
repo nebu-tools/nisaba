@@ -5,7 +5,8 @@ import { Html } from "effect/ui/html"
 import type { StudioSession } from "../../workspace/session"
 import type { Location } from "../../workspace/locations"
 import { act } from "../shared/act"
-import { avatar, button, colorOf, confirm, iconButton, MenuButton, textArea, toggle } from "../shared/controls"
+import { colorOf } from "../../sync/presence"
+import { avatar, button, confirm, iconButton, MenuButton, textArea, toggle } from "../shared/controls"
 import { focusOn, showPassage } from "../shared/dom"
 import { firstWords, fullDate, initials, plural, shortDate, visibleText } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
@@ -354,7 +355,7 @@ export const railHeader = <M>(
     toggle(h, { label: `Comments ${o.notes.comments}`, pressed: o.shown.comments, onToggle: (comments) => o.onShown({ ...o.shown, comments }) }),
     toggle(h, { label: `Edits ${o.notes.edits}`, pressed: o.shown.edits, onToggle: (edits) => o.onShown({ ...o.shown, edits }) }),
     h.span.class("flex-1"),
-    o.canUndo && o.editable && button(h, { label: "Undo", name: "Undo last decision", small: true, variant: "quiet", shortcut: "Alt+Shift+Z", onPress: o.onPick("undo") }),
+    o.canUndo && o.editable && iconButton(h, { icon: "undo", label: "Undo last decision", shortcut: "Alt+Shift+Z", onPress: o.onPick("undo") }),
     MenuButton(h, {
       key: "notes-menu",
       props: {
