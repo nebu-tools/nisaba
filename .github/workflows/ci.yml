@@ -91,7 +91,7 @@ jobs:
           cargo build --locked -p nisaba-server
           bunx playwright test --project=chromium --grep-invert "speed|screenshots"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: playwright-traces
