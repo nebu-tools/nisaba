@@ -3586,7 +3586,8 @@
             },
             "description": "Forbidden",
             "x-nisaba-error-codes": [
-              "cross_origin"
+              "cross_origin",
+              "forbidden"
             ]
           },
           "413": {

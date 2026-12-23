@@ -209,7 +209,9 @@ pub async fn export(
     Path(project): Path<String>,
     Query(q): Query<ExportQuery>,
 ) -> Answer {
-    member_or_guest(&app, &auth_session, &session, &project, Need::Member).await?;
+    let caller = member_or_guest(&app, &auth_session, &session, &project, Need::Member).await?;
+    let allow_package_download =
+        matches!(caller, ProjectCaller::User { .. }) && app.inner.packages.settings().download;
     let (entrypoint, _) = app
         .store_ref()
         .project_location(&project)?
@@ -249,7 +251,11 @@ pub async fn export(
             (None, None) => {}
         }
     }
-    let packages = app.inner.packages.for_files(&contents).await;
+    let packages = app
+        .inner
+        .packages
+        .for_files(&contents, allow_package_download)
+        .await;
     let request = ExportRequest {
         entrypoint,
         today: crate::dates::export_date(q.today.as_deref(), crate::dates::utc_days()),
@@ -325,7 +331,13 @@ pub async fn package(
         .ok_or_else(|| Fail::not_found("package"))?;
     let spec = crate::packages::Spec::new(&namespace, &name, version)
         .ok_or_else(|| Fail::not_found("package"))?;
-    match app.inner.packages.archive(&spec).await {
+    let allow_download = has_user && app.inner.packages.settings().download;
+    match app
+        .inner
+        .packages
+        .archive_with_download(&spec, allow_download)
+        .await
+    {
         Ok(bytes) => Ok((
             [
                 (header::CONTENT_TYPE, "application/gzip"),

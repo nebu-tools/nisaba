@@ -17,7 +17,7 @@ RUN WASM_BINDGEN_VER="$(awk '/name = "wasm-bindgen"/{getline; gsub(/.*= "|"/,"")
 FROM oven/bun:1.3 AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/bun.lock* ./
-RUN bun install --frozen-lockfile || bun install
+RUN bun install --frozen-lockfile
 COPY web ./
 COPY --from=wasm-builder /app/web/src/wasm-generated ./src/wasm-generated
 COPY --from=wasm-builder /app/web/public/fonts ./public/fonts

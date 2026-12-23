@@ -70,6 +70,8 @@ pub const PACKAGE_FILES_MAX: usize = nisaba_compile_core::packages::PACKAGE_FILE
 pub const PACKAGES_PER_EXPORT: usize = 64;
 /// How long a package download may take.
 pub const PACKAGE_DOWNLOAD: Duration = Duration::from_secs(30);
+/// Maximum total size of cached Typst package archives on disk (1 GiB).
+pub const PACKAGE_CACHE_MAX: u64 = 1024 << 20;
 
 /// How long a stopping server waits for open requests and sockets.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);

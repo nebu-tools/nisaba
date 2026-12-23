@@ -276,3 +276,57 @@ async fn admin_fonts_reports_custom_and_bundled_fonts() {
         "expected Libertinus in bundled fonts"
     );
 }
+
+#[tokio::test]
+async fn guests_cannot_trigger_package_downloads_but_can_read_cached_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry_url, _registry) = mock_registry().await;
+    let server = Server::start_with(dir.path(), &["--package-registry", &registry_url]);
+    let base = &server.base;
+    let (admin, _) = sign_up(base).await;
+    let project = new_project(&admin, base).await;
+
+    // Create a viewer share link and join as a guest.
+    let link: Value = admin
+        .post(format!("{base}/api/projects/{project}/share-links"))
+        .json(&json!({"role": "viewer", "label": "Reader"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = link["token"].as_str().unwrap();
+    let guest = browser(base);
+    let joined = guest
+        .post(format!("{base}/api/share/{token}/join"))
+        .json(&json!({"name": "Guest Reader"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(joined.status(), 200);
+
+    // Uncached package: guest gets 404 (cannot trigger upstream download).
+    let miss = guest
+        .get(format!("{base}/packages/preview/shells/0.1.0.tar.gz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), 404);
+
+    // Signed-in user fetches the package, populating the cache.
+    let fetched = admin
+        .get(format!("{base}/packages/preview/shells/0.1.0.tar.gz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), 200);
+
+    // Now the guest can read the cached package.
+    let hit = guest
+        .get(format!("{base}/packages/preview/shells/0.1.0.tar.gz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hit.status(), 200);
+}

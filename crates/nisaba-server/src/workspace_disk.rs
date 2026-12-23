@@ -175,8 +175,8 @@ pub fn validate_disk_path(projects_root: Option<&Path>, raw: &str) -> Result<Str
     for part in suffix.into_iter().rev() {
         resolved.push(part);
     }
-    if !resolved.starts_with(&root_canon) {
-        return Err("disk_path must stay inside projects_root".into());
+    if !resolved.starts_with(&root_canon) || resolved == root_canon {
+        return Err("disk_path must be a subdirectory inside projects_root".into());
     }
     Ok(resolved.to_string_lossy().into_owned())
 }
@@ -302,8 +302,8 @@ fn ensure_canonical_project_dir(
         };
         let root_canon = std::fs::canonicalize(root)
             .map_err(|e| format!("cannot access projects_root {}: {e}", root.display()))?;
-        if !dir_canon.starts_with(&root_canon) {
-            return Err("disk_path must stay inside projects_root".into());
+        if !dir_canon.starts_with(&root_canon) || dir_canon == root_canon {
+            return Err("disk_path must be a subdirectory inside projects_root".into());
         }
     }
     Ok(Some(dir_canon))
@@ -424,6 +424,110 @@ fn scan_disk(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     }
     scan_dir(dir, dir, &mut out);
     out
+}
+
+fn scan_disk_bounded(
+    dir: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+    max_file_bytes: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut out = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    scan_dir_bounded(
+        dir,
+        dir,
+        max_files,
+        max_total_bytes,
+        max_file_bytes,
+        &mut total_bytes,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn scan_dir_bounded(
+    root: &Path,
+    current: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+    max_file_bytes: usize,
+    total_bytes: &mut u64,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(current)
+        .map_err(|e| format!("cannot read {}: {e}", current.display()))?;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if file_type.is_dir() {
+            if IGNORED_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            scan_dir_bounded(
+                root,
+                &path,
+                max_files,
+                max_total_bytes,
+                max_file_bytes,
+                total_bytes,
+                out,
+            )?;
+        } else if file_type.is_file() {
+            if IGNORED_FILES.contains(&name_str.as_ref()) {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if project::check_path(&rel_str).is_err() {
+                continue;
+            }
+            if out.len() >= max_files {
+                return Err(format!("disk_path contains more than {max_files} files"));
+            }
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot inspect {rel_str}: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            if len > max_file_bytes as u64 {
+                return Err(format!(
+                    "file {rel_str} in disk_path exceeds the {} MiB file size limit",
+                    max_file_bytes >> 20
+                ));
+            }
+            *total_bytes = total_bytes.saturating_add(len);
+            if *total_bytes > max_total_bytes {
+                return Err(format!(
+                    "disk_path exceeds the {} MiB total size limit",
+                    max_total_bytes >> 20
+                ));
+            }
+            let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {rel_str}: {e}"))?;
+            out.insert(rel_str, bytes);
+        }
+    }
+    Ok(())
 }
 
 type FileStat = (u64, i64, u32);
@@ -555,7 +659,12 @@ pub fn scan_existing_files(
     if !dir_canon.is_dir() {
         return Err("disk_path exists and is not a directory".into());
     }
-    let disk_files = scan_disk(&dir_canon);
+    let disk_files = scan_disk_bounded(
+        &dir_canon,
+        crate::limits::ARCHIVE_ENTRIES_MAX,
+        crate::limits::ARCHIVE_UNCOMPRESSED_MAX,
+        crate::limits::MAX_ASSET,
+    )?;
     let mut files = Vec::with_capacity(disk_files.len());
     let mut assets = Vec::new();
     let mut has_main_typ = false;

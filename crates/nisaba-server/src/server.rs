@@ -98,6 +98,7 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
     println!("{}", exporter.describe());
     println!("public address {}", public.origin());
     let (stopping, mut stopped) = tokio::sync::watch::channel(false);
+    spawn_session_sweeper(store.clone(), stopping.subscribe());
     let shutdown = {
         let app = app.clone();
         async move {
@@ -137,6 +138,31 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+/// Periodically removes expired sessions and orphaned guest rows until shutdown.
+fn spawn_session_sweeper(store: Store, mut stop: tokio::sync::watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow_and_update() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let store = store.clone();
+                    match tokio::task::spawn_blocking(move || store.delete_expired_sessions()).await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!(error = %e, "cannot prune expired sessions"),
+                        Err(e) => tracing::warn!(error = %e, "expired session cleanup task failed"),
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Past a file size limit, the kernel sends `SIGXFSZ`, which would end the

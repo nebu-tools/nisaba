@@ -126,10 +126,18 @@ pub async fn create(
         }
     }
     let disk_path = match body.disk_path {
-        Some(raw) if !raw.trim().is_empty() => Some(
-            workspace_disk::validate_disk_path(app.projects_root(), &raw)
-                .map_err(|why| Fail::field("disk_path", why))?,
-        ),
+        Some(raw) if !raw.trim().is_empty() => {
+            if !caller.user.is_admin {
+                return Err(Fail::new(
+                    ErrorCode::Forbidden,
+                    "only a server administrator may link a project to a host directory",
+                ));
+            }
+            Some(
+                workspace_disk::validate_disk_path(app.projects_root(), &raw)
+                    .map_err(|why| Fail::field("disk_path", why))?,
+            )
+        }
         _ => None,
     };
     let mut scanned_entrypoint: Option<String> = None;
@@ -255,10 +263,18 @@ pub async fn update(
     };
     let disk_path = match body.disk_path {
         Some(raw) if raw.trim().is_empty() => Some(None),
-        Some(raw) => Some(Some(
-            workspace_disk::validate_disk_path(app.projects_root(), &raw)
-                .map_err(|why| Fail::field("disk_path", why))?,
-        )),
+        Some(raw) => {
+            if !caller.user.is_admin {
+                return Err(Fail::new(
+                    ErrorCode::Forbidden,
+                    "only a server administrator may link a project to a host directory",
+                ));
+            }
+            Some(Some(
+                workspace_disk::validate_disk_path(app.projects_root(), &raw)
+                    .map_err(|why| Fail::field("disk_path", why))?,
+            ))
+        }
         None => None,
     };
     let dp_ref = disk_path.as_ref().map(|o| o.as_deref());

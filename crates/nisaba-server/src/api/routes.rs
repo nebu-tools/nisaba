@@ -490,7 +490,12 @@ pub const ROUTES: &[Route] = &[
         },
         ok: (201, Reply::Json(ty!(Project))),
         also: &[],
-        errors: &[E::InvalidField, E::ProjectFull, E::StorageFull],
+        errors: &[
+            E::InvalidField,
+            E::Forbidden,
+            E::ProjectFull,
+            E::StorageFull,
+        ],
         example: Some(
             r#"{"name":"Rock pools","files":[{"path":"main.typ","text":"= Rock pools\n"}]}"#,
         ),

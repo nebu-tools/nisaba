@@ -599,4 +599,42 @@ mod tests {
         assert_eq!(store.delete_account("b").unwrap(), Ok(()));
         assert_eq!(store.accounts().unwrap().len(), 1);
     }
+
+    #[test]
+    fn delete_expired_sessions_prunes_expired_sessions_and_orphaned_guests() {
+        let (_dir, store) = store();
+        store
+            .create_account(&person("a", true), "x")
+            .unwrap()
+            .unwrap();
+        store.create_project("p", "P", "a").unwrap();
+        let link = store
+            .create_share_link("p", crate::api::ShareRole::Viewer, None, "a", "tok123")
+            .unwrap();
+
+        // Active session + active guest.
+        store
+            .upsert_tower_session("active-sess", b"{}", now_secs() + 3600, None, Some("g-ok"))
+            .unwrap();
+        store
+            .join_share_link(&link.token, "g-ok", "Active Guest", "active-sess")
+            .unwrap()
+            .unwrap();
+
+        // Expired session + expired guest.
+        store
+            .upsert_tower_session("expired-sess", b"{}", now_secs() - 10, None, Some("g-old"))
+            .unwrap();
+        store
+            .join_share_link(&link.token, "g-old", "Expired Guest", "expired-sess")
+            .unwrap()
+            .unwrap();
+
+        store.delete_expired_sessions().unwrap();
+
+        assert!(store.active_guest("g-ok", "p").unwrap().is_some());
+        assert!(store.active_guest("g-old", "p").unwrap().is_none());
+        assert!(store.load_tower_session("active-sess").unwrap().is_some());
+        assert!(store.load_tower_session("expired-sess").unwrap().is_none());
+    }
 }
