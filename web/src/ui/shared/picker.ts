@@ -24,7 +24,7 @@ export function search(entries: readonly Entry[], text: string, limit = 60): Ent
     const all = `${label} ${e.detail?.toLowerCase() ?? ""}`
     if (!words.every((w) => all.includes(w))) return -1
     const first = words[0]!
-    return label.startsWith(first) ? 3 : new RegExp(`[\\s/._-]${first.replace(/[^\p{L}\p{N}]/gu, "\\$&")}`, "u").test(label) ? 2 : label.includes(first) ? 1 : 0
+    return label.startsWith(first) ? 3 : new RegExp(`[\\s/._-]${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "u").test(label) ? 2 : label.includes(first) ? 1 : 0
   }
   const scored = entries.map((e, i) => ({ e, i, s: score(e) })).filter((x) => x.s >= 0)
   const best = new Map<string, number>()

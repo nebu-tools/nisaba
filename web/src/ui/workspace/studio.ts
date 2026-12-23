@@ -32,9 +32,10 @@ export const studioOf = <M>(visit: Visit, tell: (told: Told) => M) =>
         // The first text to show: what the address names, else the manuscript itself.
         let opened = false
         const open = (snap: Snapshot) => {
-          if (opened || !snap.files.length) return
-          opened = true
+          if (opened) return
           const file = snap.files.find((f) => f.path === visit.file && f.text) ?? snap.files.find((f) => f.path === snap.entry && f.text)
+          // The files may arrive before the manuscript does; then the next frame looks again.
+          opened = !!(snap.fileId || file)
           if (file && !snap.fileId) studio.open(file.id)
         }
         let frame = 0

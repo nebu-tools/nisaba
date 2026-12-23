@@ -4,7 +4,7 @@ import { Command, Component, Head, Router, Subscription, UiSchema } from "effect
 import { Html, HtmlHead } from "effect/ui/html"
 import type { Session } from "../api/api.gen"
 import { whenSignedOut } from "../api/client"
-import { Routes, type AppRoute } from "./Router"
+import { Go, Routes, type AppRoute } from "./Router"
 import { Account } from "./screens/Account"
 import { Admin } from "./screens/Admin"
 import { GuestShareLink, Invite, ResetPassword, Setup, SignIn } from "./screens/Entry"
@@ -17,14 +17,14 @@ import { Problem, request } from "./shared/request"
 import { Workspace } from "./workspace/Workspace"
 
 const SessionSchema = opaque<Session>("Session")
-const Message = UiSchema.TaggedEnum({
+export const Message = UiSchema.TaggedEnum({
   ChangedRoute: { route: Routes },
   LoadedSession: { session: SessionSchema },
   FailedSession: { problem: Problem },
   Entered: {},
   SignedOut: {},
 })
-const LoadSession = Command.make("LoadSession", { mode: "switch" }, () =>
+export const LoadSession = Command.make("LoadSession", { mode: "switch" }, () =>
   request("session", {}, { ok: (session) => Message.LoadedSession({ session }), fail: (problem) => Message.FailedSession({ problem }) }),
 )
 const signedOut = Subscription.make("signed-out", null, () =>
@@ -35,19 +35,24 @@ const signedOut = Subscription.make("signed-out", null, () =>
 
 export type Gate =
   | { readonly show: "setup" | "sign-in" | "route" }
+  /** Already signed in at the sign-in address: the list of projects takes its place. */
+  | { readonly show: "home" }
   /** A guest belongs to one project; every other address leads back to it. */
   | { readonly show: "guest-elsewhere"; readonly project: string }
 /** Which screen a person may see at an address. Links that let people in are open to everyone. */
 export function gate(session: Session, route: AppRoute): Gate {
   if (route._tag === "Share" || route._tag === "Invite" || route._tag === "Reset") return { show: "route" }
   if (session.setup_needed) return { show: "setup" }
-  if (session.user) return { show: "route" }
+  if (session.user) return { show: route._tag === "Login" ? "home" : "route" }
   if (!session.guest) return { show: "sign-in" }
   if (route._tag === "Workspace" && route.params.id === session.guest.project_id) return { show: "route" }
   // The guest page offers "Sign in", which leads to the list; a guest has to be able to get there.
-  if (route._tag === "Projects") return { show: "sign-in" }
+  if (route._tag === "Projects" || route._tag === "Login") return { show: "sign-in" }
   return { show: "guest-elsewhere", project: session.guest.project_id }
 }
+/** Corrects the address when what is shown lives at another one. */
+const settleAddress = (session: Session | null, route: AppRoute) =>
+  session && gate(session, route).show === "home" ? [Go.Projects.replace().pipe(Command.asNoop)] : []
 
 export const App = Html.component({
   name: "App",
@@ -58,8 +63,8 @@ export const App = Html.component({
   .make({
     init: ($) => $.set({ route: $.props.route, session: null, problem: null }).run(LoadSession.make()),
     update: {
-      ChangedRoute: ($, { route }) => $.evolve({ route }),
-      LoadedSession: ($, { session }) => $.evolve({ session, problem: null }),
+      ChangedRoute: ($, { route }) => $.evolve({ route }).run(...settleAddress($.model.session, route)),
+      LoadedSession: ($, { session }) => $.evolve({ session, problem: null }).run(...settleAddress(session, $.model.route)),
       FailedSession: ($, { problem }) => $.evolve({ problem }),
       Entered: ($) => $.evolve({ problem: null }).run(LoadSession.make()),
       // The workspace stays open: it may hold changes that are not sent, and offers them itself.
@@ -86,9 +91,13 @@ export const App = Html.component({
             href: Routes.Workspace.href({ params: { id: may.project } }),
             action: "Back to the paper",
           })
+        // The same key at both addresses, so the list is not made twice while the address changes.
+        const projects = () => Projects(h, { key: Routes.Projects.href(), props: { user: session.user! } })
+        if (may.show === "home") return projects()
         const key = Routes.printPath(route)
         return Routes.match(route, {
-          Projects: () => Projects(h, { key, props: { user: session.user! } }),
+          Projects: projects,
+          Login: projects,
           Workspace: (route) => Workspace(h, { key, props: { route, session } }),
           Share: ({ params }) => GuestShareLink(h, { key, props: { token: params.token, session }, ...entered }),
           Invite: ({ params }) => Invite(h, { key, props: { token: params.token, session }, ...entered }),

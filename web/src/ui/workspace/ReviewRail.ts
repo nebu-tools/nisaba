@@ -8,10 +8,10 @@ import { act } from "../shared/act"
 import { colorOf } from "../../sync/presence"
 import { avatar, button, confirm, iconButton, MenuButton, textArea, toggle } from "../shared/controls"
 import { focusOn, showPassage } from "../shared/dom"
-import { firstWords, fullDate, initials, plural, shortDate, visibleText } from "../shared/format"
+import { cleanQuote, firstWords, fullDate, initials, plural, shortDate, visibleText } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
-import { decisionName, deleted, editVerb, holds, inserted, neighbour, rangeOf, type EditNote, type Note, type Notes, type Snapshot } from "./notes"
+import { decisionName, deleted, editVerb, holds, inserted, neighbour, rangeOf, type CommentNote, type EditNote, type Note, type Notes, type Snapshot } from "./notes"
 
 const Studio = opaque<StudioSession>("Studio")
 const Snap = opaque<Snapshot>("Snapshot")
@@ -171,6 +171,12 @@ export const ReviewRail = Html.component({
       const small = (label: string, onPress: typeof Message.Type, more: { name?: string; variant?: "secondary" | "quiet" } = {}) =>
         button(h, { label, onPress, small: true, variant: more.variant ?? "quiet", ...(more.name ? { name: more.name } : {}) })
           .attr("tabindex", tab ? "0" : "-1")
+      const edit = (msg: CommentNote["thread"]["messages"][number]) =>
+        isActive &&
+        msg.author === me &&
+        studio.commentable &&
+        small("Edit", Message.StartReply({ note, message: msg.id, text: msg.body }), { name: `Edit comment: ${firstWords(msg.body)}` })
+      const opening = note.kind === "comment" ? note.thread.messages[0] : undefined
       const decisions =
         note.kind !== "comment"
           ? own
@@ -189,10 +195,10 @@ export const ReviewRail = Html.component({
           "data-note-id": note.id,
           tabindex: tab ? "0" : "-1",
           "aria-current": isActive ? "true" : undefined,
-          "aria-label": `${label}. ${firstWords(note.kind === "comment" ? note.thread.quote : visibleText(note.kind === "del" ? deleted(note) : inserted(note)), 12)}${where}${o.quiet ? ", " + o.quiet : ""}`,
+          "aria-label": `${label}. ${firstWords(note.kind === "comment" ? cleanQuote(note.thread.quote) : visibleText(note.kind === "del" ? deleted(note) : inserted(note)), 12)}${where}${o.quiet ? ", " + o.quiet : ""}`,
         })
         .class(
-          "note mb-2 rounded-note border bg-raised px-3 py-2.5 text-ink contain-layout",
+          "note mb-2 rounded-note border bg-raised px-2.5 py-2.5 text-ink wide:px-3 contain-layout",
           isActive ? "border-accent shadow-float ring-1 ring-accent" : "border-line",
           o.quiet && !isActive && "bg-transparent text-ink-2",
         )
@@ -226,7 +232,7 @@ export const ReviewRail = Html.component({
         })
         .children(
           h.div.on("click", Message.Activated({ note, scroll: true })).children(
-          h.header.class("flex items-center gap-2").children(
+          h.header.class("flex items-center gap-1.5").children(
             avatar(h, { name, letters: initials(name), color: colorOf(note.author) }),
             h.h3.class("min-w-0 flex-1 truncate font-bold").children(name),
             h.time.class("shrink-0 text-note text-ink-2").attrs({ datetime: new Date(note.time).toISOString(), title: fullDate(note.time) }).children(shortDate(note.time)),
@@ -241,16 +247,13 @@ export const ReviewRail = Html.component({
                 .class(i > 0 && "mt-2 border-t border-line pt-2")
                 .children(
                   i > 0 &&
-                    h.p
-                      .class("text-note")
-                      .children(h.span.class("font-bold").children(author), h.span.class("text-ink-2").children(", " + shortDate(msg.time))),
+                    h.div.class("flex items-center gap-2 text-note").children(
+                      h.p.class("min-w-0 flex-1").children(h.span.class("font-bold").children(author), h.span.class("text-ink-2").children(", " + shortDate(msg.time))),
+                      edit(msg),
+                    ),
                   h.p
                     .class("whitespace-pre-wrap break-words", !isActive && "line-clamp-4")
                     .children(msg.body, msg.edited && h.span.class("text-note text-ink-2").children(" (edited)")),
-                  isActive &&
-                    msg.author === me &&
-                    studio.commentable &&
-                    small("Edit", Message.StartReply({ note, message: msg.id, text: msg.body }), { name: `Edit comment: ${firstWords(msg.body)}` }),
                 )
             }),
           note.kind === "comment" && !isActive && note.thread.messages.length > 1 && h.p.class("text-note text-ink-2").children(plural(note.thread.messages.length - 1, "reply", "replies")),
@@ -281,11 +284,12 @@ export const ReviewRail = Html.component({
                 studio.commentable &&
                 !note.thread.resolved &&
                 small("Reply", Message.StartReply({ note, message: null, text: "" }), { variant: "secondary" }).attr("data-reply", ""),
+              opening && edit(opening),
               (isActive || o.quiet) &&
                 mayResolve &&
                 note.kind === "comment" &&
                 small(note.thread.resolved ? "Reopen" : "Resolve", Message.Resolve({ note, resolved: !note.thread.resolved }), {
-                  name: `${note.thread.resolved ? "Reopen" : "Resolve"}: ${firstWords(note.thread.quote)}`,
+                  name: `${note.thread.resolved ? "Reopen" : "Resolve"}: ${firstWords(cleanQuote(note.thread.quote))}`,
                 }),
               (isActive || o.quiet) && !(note.kind === "comment" && note.thread.removed) && small("Show source", Message.ShowSource({ note })),
               isActive && note.place && small("Back to passage", Message.Activated({ note, scroll: true })),
@@ -336,7 +340,7 @@ export const visible = <N extends Note>(list: readonly N[], shown: Shown) => lis
 const quote = <M>(h: Html.H<M>, text: string, whole: boolean) =>
   h.blockquote
     .class("my-1 border-l-2 border-comment-line pl-2 font-paper text-quote italic break-words text-ink-2", !whole && "line-clamp-2")
-    .children(text || "No text")
+    .children(cleanQuote(text) || "No text")
 const editText = <M>(h: Html.H<M>, note: EditNote) =>
   h.p.class("my-1 break-words").children(
     h.span.class("text-ink-2").children(editVerb[note.kind] + " "),

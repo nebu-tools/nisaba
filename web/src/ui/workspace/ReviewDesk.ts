@@ -10,8 +10,8 @@ import type { Location } from "../../workspace/locations"
 import type { StudioEvent, StudioSession } from "../../workspace/session"
 import { act, followUp } from "../shared/act"
 import { button, iconButton, waiting } from "../shared/controls"
-import { focusOn, focusWhenThere, showPassage } from "../shared/dom"
-import { bytes } from "../shared/format"
+import { focusOn, focusWhenThere, holdFocus, showPassage } from "../shared/dom"
+import { bytes, cleanQuote } from "../shared/format"
 import { announce, failure } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
 import { issue, onCommand } from "./commands"
@@ -21,7 +21,7 @@ import { deskWatch, type Paper, type WatchEvent } from "./deskWatch"
 import { clamp, limits } from "./layout"
 import { holds, neighbour, rangeOf, type Notes, type Snapshot } from "./notes"
 import { errorsOf, problemList } from "./Problems"
-import { blockName, passages, type TextMark } from "./reading"
+import { blockName, passages, settle, trimmed, type Passage, type TextMark } from "./reading"
 import { decideAll, Draft, NamesSchema, railHeader, ReviewRail, Shown, visible } from "./ReviewRail"
 import { Divider } from "./SplitPane"
 import { textView } from "./TextView"
@@ -98,7 +98,8 @@ function selectionOf(studio: StudioSession, event: Extract<StudioEvent, { type: 
   if (!scene || !paper || !box?.width) return null
   const x = Math.max(8, Math.min(box.left, paper.right - 372) - scene.left)
   const y = box.bottom + 8 - scene.top
-  const range = event.range && studio.original(event.range)
+  const found = event.range && studio.original(event.range)
+  const range = found && trimmed(studio.read(found.fileId) ?? "", found)
   return {
     x,
     y,
@@ -120,7 +121,7 @@ const composerFor = (kind: "comment" | "edit", studio: StudioSession, s: Selecti
   return {
     kind,
     text: kind === "edit" ? source : "",
-    quote: kind === "edit" ? source : s.quote || source,
+    quote: kind === "edit" ? source : s.quote || cleanQuote(source),
     held: s.held,
     at: { x: s.x, y: s.y },
     block: null,
@@ -130,9 +131,13 @@ const composerFor = (kind: "comment" | "edit", studio: StudioSession, s: Selecti
     error: null,
   }
 }
+/** The source under a passage of the text, also when someone typed above it since the paper was typeset. */
+const placeOf = (studio: StudioSession, passage: Passage) => studio.original(settle(studio.shown(passage.range.path) ?? "", passage))
+/** Back to the Comment button of the block, or to the paper when an edit took the block away. */
+const returnTo = (block: string | null) => holdFocus(block ? `#comment-${CSS.escape(block)}|[data-desk]` : "[data-desk]")
 const composerForBlock = (studio: StudioSession, block: ReadingBlock): Composer | null => {
   const all = passages(block, document.documentElement.lang || "en")
-  const range = all[0] && studio.original(all[0].range)
+  const range = all[0] && placeOf(studio, all[0])
   if (!range) return null
   return {
     kind: "comment",
@@ -254,6 +259,9 @@ export const ReviewDesk = Html.component({
             : $.model.pressing
               ? $.evolve({ pressing: false })
               : $.model
+        case "key":
+          if ($.props.snap.prefs.previewMode === "text") return $.model
+          return $.evolve({}).run(followUp(event.does === "page" ? Message.FocusPage() : Message.Zoom({ value: event.does })))
         case "wheel": {
           const factor = clamp($.model.zoom.factor * event.by, 0.25, 4)
           return $.evolve({ zoom: { mode: "percent", factor } }).run(act("Zoom", () => $.props.studio.zoom(factor, event.y), none, failed))
@@ -278,7 +286,7 @@ export const ReviewDesk = Html.component({
             const block = snap.prefs.previewMode === "text" ? blocks.find((b) => b.id === row) : undefined
             if (block) return composerForBlock(studio, block)
             if (!sourceOpen || !selected || selected.from === selected.to) return null
-            const quote = studio.read(selected.fileId)?.slice(selected.from, selected.to) ?? ""
+            const quote = cleanQuote(studio.read(selected.fileId)?.slice(selected.from, selected.to) ?? "")
             return { kind: "comment", text: "", quote, held: studio.hold(selected), at: null, block: null, passages: [], passage: 0, open: true, error: null }
           },
           (composer) => Message.ComposeAt({ composer }),
@@ -301,7 +309,7 @@ export const ReviewDesk = Html.component({
     Passage: ($, { index }) => {
       const { composer } = $.model
       const passage = composer?.passages[index]
-      const range = passage && $.props.studio.original(passage.range)
+      const range = passage && placeOf($.props.studio, passage)
       if (!composer || !passage) return $.model
       if (!range) return $.evolve({ composer: { ...composer, error: "This sentence comes from more than one place in the source." } })
       return $.evolve({ composer: { ...composer, passage: index, quote: passage.text, held: $.props.studio.hold(range), error: null } })
@@ -313,7 +321,7 @@ export const ReviewDesk = Html.component({
       if (!c) return $.model
       const keep = c.text.trim() !== "" && !(c.kind === "edit" && c.text === c.quote)
       const next = $.evolve({ composer: keep ? { ...c, open: false } : null })
-      return (keep ? next.run(announce("Your draft is kept.")) : next).run(focusOn(c.block ? `#comment-${CSS.escape(c.block)}|[data-desk]` : "[data-desk]"))
+      return (keep ? next.run(announce("Your draft is kept.")) : next).run(returnTo(c.block))
     },
     Reopen: ($) => {
       const c = $.model.composer
@@ -347,7 +355,7 @@ export const ReviewDesk = Html.component({
       const words = id ? `Comment added${block ? ` to ${blockName(block)}` : ""}. ${notes.comments + 1} open.` : `Edit suggested. ${notes.edits + 1} open.`
       return $.evolve({ composer: null, posting: false, shown: { ...$.model.shown, comments: true } }).run(
         announce(words),
-        !c?.block && id ? focusWhenThere(`#note-${CSS.escape(id)}`) : focusOn(c?.block ? `#comment-${CSS.escape(c.block)}|[data-desk]` : "[data-desk]"),
+        !c?.block && id ? focusWhenThere(`#note-${CSS.escape(id)}`) : returnTo(c?.block ?? null),
       )
     },
     Refused: ($, { message }) => $.evolve({ posting: false, ...($.model.composer ? { composer: { ...$.model.composer, error: message } } : {}) }),
@@ -357,8 +365,8 @@ export const ReviewDesk = Html.component({
     },
     Escape: ($) => $.evolve({ selection: null }),
     Mode: ($, { mode }) => {
-      const { studio, snap } = $.props
-      return $.evolve({ selection: null }).run(act("Mode", () => studio.configure({ ...snap.prefs, previewMode: mode }), none, failed))
+      const { studio } = $.props
+      return $.evolve({ selection: null }).run(act("Mode", () => studio.configure(() => ({ previewMode: mode })), none, failed))
     },
     ToggleMode: ($) => $.evolve({}).run(followUp(Message.Mode({ mode: $.props.snap.prefs.previewMode === "text" ? "pages" : "text" }))),
     View: ($, { view }) => $.evolve({}).run(act("View", () => $.props.studio.setView(view), none, failed)),
@@ -448,7 +456,7 @@ export const ReviewDesk = Html.component({
     const { studio, snap, notes, names, me, side, bare } = h.props
     const text = snap.prefs.previewMode === "text"
     const missing = snap.files.length > 0 && !snap.files.some((f) => f.path === snap.entry)
-    const stale = snap.prefs.previewMode !== "text" && errorsOf(snap) > 0 && m.paper.count > 0
+    const stale = errorsOf(snap) > 0 && (text ? m.blocks.length > 0 : m.paper.count > 0)
     const lane = side === "lane"
     const c = m.composer
     const composer = () =>
@@ -562,14 +570,6 @@ export const ReviewDesk = Html.component({
           h.div
             .class("[container-type:size] min-w-0 flex-1 scroll-py-4 bg-desk focus-visible:-outline-offset-2", stale && "dimmed", snap.places.size > 0 && "has-marks")
             .attrs({ tabindex: "0", role: "region", "aria-label": lane ? "Pages and notes" : text ? "Paper as text" : "Pages" })
-            .on("keydown", (k) => {
-              if (k.editable || k.composing || k.ctrl || k.meta || k.alt || text) return undefined
-              if (k.key === "+" || k.key === "=") return Message.Zoom({ value: "in" })
-              if (k.key === "-") return Message.Zoom({ value: "out" })
-              if (k.key === "0") return Message.Zoom({ value: "width" })
-              if (k.key === "g" || k.key === "G") return Message.FocusPage()
-              return undefined
-            })
             .onMount(studio.DeskMount({ revision: 0 }).pipe(Mount.map((event) => Message.Desk({ event }))))
             .children(
               h.div

@@ -6,14 +6,15 @@ import { narrow } from "./CommandPalette"
 import { commandOf, commands, keyLabel } from "./commands"
 import { stripOf } from "./ConnectionStrip"
 import { nextStep, zoomLabel } from "./DeskToolbar"
+import { paperKeyOf } from "./deskWatch"
 import { defaultChoices } from "./DiskReconcileModal"
 import { exportNotes, startView } from "./ExportModal"
 import { changesBetween, versionDays } from "./HistoryDrawer"
 import { arrange, change, clamp, initialLayout, loadLayout, saveLayout, toggle } from "./layout"
 import { decisionName, neighbour, notesOf, rangeOf, type EditNote, type Snapshot } from "./notes"
-import { headingAt, type Heading } from "./Outline"
+import { headingAt, outlined, type Heading } from "./Outline"
 import { lineOf, problemSummary } from "./Problems"
-import { passages, pieces, sections, type TextMark } from "./reading"
+import { passages, pieces, sections, settle, trimmed, type TextMark } from "./reading"
 import { saveOf } from "./SaveState"
 import { peopleOf, projectMenu } from "./TopBar"
 import { after, clashes, foldersOf, freeName, keyOf, navigate, planUpload, rowsOf, typeahead } from "./tree"
@@ -152,9 +153,66 @@ describe("text view", () => {
     ])
   })
   it("offers nothing for generated text", () => expect(passages(block({ segments: [{ text: "Contents" }] }))).toEqual([]))
+  describe("after an edit the paper does not show yet", () => {
+    const cite = "@duane"
+    const written = "= Title\n\nFirst one. When both maps agree, " + cite + " applies.\nLast words here.\n"
+    const start = written.indexOf("First")
+    const seg = (text: string) => at(text, written.indexOf(text))
+    const paragraph = block({
+      segments: [seg("First one. When both maps agree, "), { text: "[1]", path: "main.typ", start: written.indexOf(cite), end: written.indexOf(cite) + cite.length }, at(" applies. Last words here.", written.indexOf(" applies"))],
+    })
+    const [whole, , both] = passages(paragraph)
+    const found = (source: string, p = both!) => {
+      const now = settle(source, p)
+      return source.slice(now.start, now.end)
+    }
+    it("leaves a passage that did not move", () => {
+      expect(settle(written, both!)).toEqual(both!.range)
+      expect(settle(written, whole!)).toEqual({ path: "main.typ", start, end: written.length - 1 })
+    })
+    it("follows a passage moved by an insertion or a deletion before it", () => {
+      expect(found("New line of text.\n" + written)).toBe("When both maps agree, @duane applies.")
+      expect(found(written.slice(5))).toBe("When both maps agree, @duane applies.")
+      expect(found("ab" + written, whole)).toBe(written.slice(start, -1))
+    })
+    it("takes the nearest of equal passages", () => {
+      const far = "When both maps agree, @other applies.\n" + "x".repeat(300) + "\n"
+      expect(settle(far + written, { ...both!, range: { ...both!.range, start: both!.range.start + far.length - 3, end: both!.range.end + far.length - 3 }, verbatim: both!.verbatim.map((v) => ({ ...v, start: v.start + far.length - 3 })) }).start).toBe(both!.range.start + far.length)
+    })
+    it("covers a passage whose middle was edited, from its first words to its last", () => {
+      const edited = "Hi. " + written.replace("When both maps agree, @duane", "When both maps agree, as in @duane")
+      expect(found(edited)).toBe("When both maps agree, as in @duane applies.")
+    })
+    it("knows typeset quotes and spaces in the source", () => {
+      const source = `It's "fine" with~us.`
+      const [only] = passages(block({ segments: [at("It’s “fine” with\u00a0us.", 0)] }))
+      expect(found("Oh, " + source, only)).toBe(source)
+    })
+    it("keeps the range of a passage it cannot find", () => {
+      expect(settle("Something else entirely", both!)).toEqual(both!.range)
+      expect(settle("x".repeat(5000) + written, both!)).toEqual(both!.range)
+      expect(settle(written, { range: both!.range, verbatim: [] })).toEqual(both!.range)
+    })
+  })
   it("joins list items and says where pages begin", () => {
     const item = (id: string, page: number) => block({ id, kind: "item", page })
     expect(sections([block({}), item("i1", 0), item("i2", 0), item("i3", 1)]).map((s) => s.type)).toEqual(["page", "block", "list", "page", "list"])
+  })
+})
+
+describe("a selection on the page", () => {
+  const source = "Use damped Halley steps with fourth-order \tterms.\n"
+  const cut = (from: number, to: number) => {
+    const r = trimmed(source, { fileId: "f", from, to })
+    return source.slice(r.from, r.to)
+  }
+  it("takes no spaces or tabs at its ends", () => {
+    expect(cut(3, source.indexOf("terms"))).toBe("damped Halley steps with fourth-order")
+    expect(cut(4, 10)).toBe("damped")
+  })
+  it("keeps a line break, and a range of only spaces", () => {
+    expect(cut(source.indexOf("terms"), source.length)).toBe("terms.\n")
+    expect(cut(3, 4)).toBe(" ")
   })
 })
 
@@ -218,6 +276,30 @@ describe("paper", () => {
   })
 })
 
+describe("keys on the paper", () => {
+  const press = (key: string, o: object = {}) => ({ key, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, defaultPrevented: false, ...o })
+  /** Something in the desk, inside elements that match `around`. */
+  const on = (...around: string[]) => ({ closest: (selector: string) => (selector.split(",").some((s) => around.includes(s)) ? {} : null) }) as unknown as Element
+  it("work wherever the focus stands in the desk", () => expect(["+", "=", "-", "0", "g", "G", "j"].map((k) => paperKeyOf(press(k), on()))).toEqual(["in", "in", "out", "width", "page", "page", undefined]))
+  it("leave text fields, notes, menus and dialogs alone", () => {
+    for (const place of ["input", "textarea", "[contenteditable=true]", "[data-note-id]", "[role=menu]", "[role=listbox]", "[role=dialog]"]) expect(paperKeyOf(press("0"), on(place))).toBeUndefined()
+  })
+  it("leave combinations and used keys alone", () => {
+    for (const o of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }, { defaultPrevented: true }]) expect(paperKeyOf(press("0", o), on())).toBeUndefined()
+  })
+})
+
+describe("outline", () => {
+  const files = ["lib.typ", "main.typ", "refs.bib"].map((path) => ({ id: path, path })) as unknown as Snapshot["files"]
+  const at = (fileId: string | undefined, open: boolean, entry = "main.typ") => outlined({ files, fileId, entry }, open)?.path
+  it("shows the manuscript while no source is open", () => {
+    expect([at(undefined, false), at(undefined, true), at("lib.typ", false)]).toEqual(["main.typ", "main.typ", "main.typ"])
+  })
+  it("follows the open file, and has nothing for one without headings", () => {
+    expect([at("lib.typ", true), at("refs.bib", true), at(undefined, false, "gone.typ")]).toEqual(["lib.typ", undefined, undefined])
+  })
+})
+
 describe("export", () => {
   const none = { comments: 0, edits: 0, unplaced: [], removed: [] }
   it("reviews the text as written, whatever is on screen", () => expect([startView("reviewed", "applied"), startView("pdf", "applied")]).toEqual(["written", "applied"]))
@@ -262,6 +344,10 @@ describe("people and disk", () => {
     expect(menu("owner")).toEqual(expect.arrayContaining(["make-default", "rename-project", "delete-project", "disk"]))
     expect(menu("editor")).not.toContain("make-default")
     expect(menu("viewer", true)).not.toEqual(expect.arrayContaining(["leave"]))
+  })
+  it("offers Appearance to everyone", () => {
+    for (const role of ["owner", "editor", "commenter", "viewer"] as const)
+      for (const guest of [true, false]) expect(projectMenu({ role, guest, disk: false, atDefault: true })).toContainEqual({ value: "appearance", label: "Appearance" })
   })
   it("acts as the account in its own project and as the guest elsewhere", () => {
     const session = { user: { id: "u1", name: "Mara" }, guest: { id: "g1", name: "M.", project_id: "p1" } } as never

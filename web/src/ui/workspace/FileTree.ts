@@ -329,7 +329,7 @@ export const FileTree = Html.component({
       let row = h.div
         .key(key)
         .class(
-          "group relative flex cursor-default items-center gap-1.5 pr-1 focus-visible:-outline-offset-2",
+          "group relative flex cursor-default items-center gap-1 pr-1 focus-visible:-outline-offset-2",
           selected ? "bg-accent-soft font-bold" : "hover:bg-sunken",
           renaming?.error ? "flex-wrap" : "h-7 pointer-coarse:h-11",
         )
@@ -373,8 +373,9 @@ export const FileTree = Html.component({
         !renaming && count > 0 && h.span.class("text-note font-normal text-ink-2 tabular-nums").children(String(count)),
         !renaming && (isDefault || isEntry) && tag(h, isDefault ? "Default" : "Entry"),
         !renaming &&
+          // With a mouse it lies over the end of the row, so the name keeps that room. On touch it has its own.
           h.button
-            .class("grid size-6 shrink-0 place-items-center rounded-control text-ink-2 opacity-0 group-hover:opacity-100 group-focus:opacity-100 hover:bg-raised pointer-coarse:size-11 pointer-coarse:opacity-100")
+            .class("absolute top-0.5 right-1 grid size-6 shrink-0 place-items-center rounded-control bg-raised text-ink-2 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 hover:text-ink pointer-coarse:static pointer-coarse:size-11 pointer-coarse:bg-transparent pointer-coarse:opacity-100")
             .attrs({ type: "button", tabindex: "-1", "aria-hidden": "true", "data-more": key })
             .on("click", Message.Menu({ row: r }))
             .children(icon(h, "more")),

@@ -77,6 +77,7 @@ struct LastTextPos {
     end_x: f64,
     y: f64,
     size: f64,
+    after_inline_eq: bool,
 }
 
 struct OpenBlock {
@@ -161,25 +162,32 @@ impl OpenBlock {
         if let (Some(p), Some(s)) = (&path, start) {
             self.set_anchor(p, s);
         }
-        let can_coalesce = link.is_none()
+        let prev_link = self
+            .seg_links
+            .last()
+            .filter(|(idx, _)| *idx + 1 == self.segments.len())
+            .map(|(_, d)| d);
+        let can_coalesce = prev_link == link.as_ref()
             && self.segments.last().is_some_and(|prev| {
-                if self
-                    .seg_links
-                    .last()
-                    .is_some_and(|(idx, _)| *idx == self.segments.len() - 1)
-                {
-                    return false;
-                }
-                match (&prev.path, prev.end, &path, start) {
-                    (Some(pp), Some(pe), Some(np), Some(ns)) => pp == np && pe == ns,
-                    (None, None, None, None) => true,
+                match ((&prev.path, prev.start, prev.end), (&path, start, end)) {
+                    ((Some(pp), Some(ps), Some(pe)), (Some(np), Some(ns), Some(ne))) => {
+                        let verbatim_adjacent = pp == np
+                            && pe == ns
+                            && pe.checked_sub(ps) == Some(prev.text.encode_utf16().count())
+                            && ne.checked_sub(ns) == Some(text.encode_utf16().count());
+                        // Generated cross-reference links (e.g. `@sec:a` -> "Section 1")
+                        // emit each glyph against the same `@label` span and link target.
+                        let same_link_span = link.is_some() && pp == np && ps == ns;
+                        verbatim_adjacent || same_link_span
+                    }
+                    ((None, None, None), (None, None, None)) => true,
                     _ => false,
                 }
             });
         if can_coalesce && let Some(prev) = self.segments.last_mut() {
             prev.text.push_str(text);
-            if end.is_some() {
-                prev.end = end;
+            if let (Some(pe), Some(ne)) = (prev.end, end) {
+                prev.end = Some(pe.max(ne));
             }
             return;
         }
@@ -209,22 +217,43 @@ impl OpenBlock {
             last.text.pop();
             if last.text.is_empty() {
                 self.segments.pop();
+            } else if let (Some(start), Some(end)) = (last.start, last.end) {
+                let len = last.text.encode_utf16().count();
+                if end.saturating_sub(start) == len + 1 {
+                    last.end = Some(start + len);
+                }
             }
         }
     }
 
-    fn ends_with_whitespace(&self) -> bool {
+    fn last_char(&self) -> Option<char> {
         self.segments
-            .last()
-            .and_then(|s| s.text.chars().next_back())
-            .is_some_and(char::is_whitespace)
+            .iter()
+            .rev()
+            .find_map(|s| s.text.chars().next_back())
+    }
+
+    fn ends_with_whitespace(&self) -> bool {
+        self.last_char().is_some_and(char::is_whitespace)
     }
 
     fn push_separator(&mut self, sep: &str) {
-        if let Some(last) = self.segments.last_mut()
-            && !last.text.ends_with(sep)
-        {
+        let Some(last) = self.segments.last_mut() else {
+            return;
+        };
+        if last.text.ends_with(sep) {
+            return;
+        }
+        if last.path.is_none() {
             last.text.push_str(sep);
+        } else {
+            self.segments.push(ReadingSegment {
+                text: sep.to_owned(),
+                path: None,
+                start: None,
+                end: None,
+                target: None,
+            });
         }
     }
 }
@@ -834,9 +863,8 @@ impl<'a> Extractor<'a> {
             .as_ref()
             .map(|s| s.as_str().trim().to_owned())
             .filter(|s| !s.is_empty());
-        let readable = explicit_alt.clone().or_else(|| raw_source.clone());
-
         if is_block {
+            let readable = explicit_alt.or(raw_source);
             self.flush_fallback_blocks();
             self.mark_enclosing_figure_structured();
             let mut block = OpenBlock::new("equation", self.current_page, loc, BlockOrigin::Tagged);
@@ -861,17 +889,25 @@ impl<'a> Extractor<'a> {
                 },
             });
         } else {
+            let readable =
+                explicit_alt.or_else(|| raw_source.filter(|src| !is_inline_symbol_equation(src)));
             let suppressed = readable.is_some();
             if let Some(text) = readable
                 && let Some(block) = self.ensure_block_mut()
             {
-                if !block.segments.is_empty() && !block.ends_with_whitespace() {
+                if block
+                    .last_char()
+                    .is_some_and(|ch| !is_no_space_before_inline_math(ch))
+                {
                     block.push_separator(" ");
                 }
                 if let Some((path, start, end)) = span_info {
                     block.push_raw_text(&text, Some(path), Some(start), Some(end), None);
                 } else {
                     block.push_raw_text(&text, None, None, None, None);
+                }
+                if let Some(last) = &mut block.last_text {
+                    last.after_inline_eq = true;
                 }
             }
             if suppressed {
@@ -1070,7 +1106,10 @@ impl<'a> Extractor<'a> {
             let new_line = (run_y - prev.y).abs() > prev.size.max(font_size) * 0.45;
             let gap = run_x - prev.end_x;
             let word_gap = gap > font_size * 0.15;
-            if new_line || word_gap {
+            let after_opener = block.last_char().is_some_and(is_no_space_after_char);
+            let before_closer = first_char.is_some_and(is_closing_punct)
+                || (prev.after_inline_eq && first_char.is_some_and(is_dash_char));
+            if !after_opener && !before_closer && (new_line || word_gap) {
                 block.push_separator(" ");
             }
         }
@@ -1113,6 +1152,7 @@ impl<'a> Extractor<'a> {
             end_x: run_end_x,
             y: run_y,
             size: font_size,
+            after_inline_eq: false,
         });
     }
 
@@ -1287,6 +1327,197 @@ fn resolve_glyph_utf16_range(
     Some((path, start_utf16, end_utf16))
 }
 
+fn is_inline_symbol_equation(src: &str) -> bool {
+    let name = src.trim();
+    let name = name.strip_prefix("sym.").unwrap_or(name);
+    matches!(
+        name,
+        "dot"
+            | "dot.c"
+            | "dot.op"
+            | "dot.basic"
+            | "middot"
+            | "bullet"
+            | "dash.en"
+            | "dash.em"
+            | "times"
+            | "ast"
+            | "minus"
+            | "plus.minus"
+            | "approx"
+            | "equiv"
+            | "tilde"
+            | "arrow.r"
+            | "arrow.l"
+            | "arrow.l.r"
+    )
+}
+
+fn is_no_space_before_inline_math(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | '[' | '{' | '-' | '–' | '—' | '/' | '“' | '‘' | '"' | '\''
+        )
+}
+
+fn is_no_space_after_char(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '-' | '–' | '—' | '“' | '‘')
+}
+
+fn is_closing_punct(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '}' | ',' | '.' | ';' | ':' | '!' | '?')
+}
+
+fn is_dash_char(ch: char) -> bool {
+    matches!(ch, '-' | '–' | '—')
+}
+
+fn is_rel_op_char(ch: char) -> bool {
+    matches!(ch, '<' | '>' | '=' | '!')
+}
+
+fn is_arrow_op_char(ch: char) -> bool {
+    matches!(ch, '<' | '>' | '=' | '-')
+}
+
+/// Parses `op("...")` at `start` (allowing optional whitespace around the string)
+/// and returns the unescaped content plus the byte index immediately after `)`.
+fn parse_op_string_call(input: &str, start: usize) -> Option<(String, usize)> {
+    if !input[start..].starts_with("op(") {
+        return None;
+    }
+    if let Some(prev) = input[..start].chars().next_back()
+        && (prev.is_ascii_alphanumeric() || prev == '_')
+    {
+        return None;
+    }
+    let mut i = start + "op(".len();
+    let bytes = input.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let mut content = String::new();
+    let mut chars = input[i..].char_indices();
+    let mut closed = false;
+    while let Some((rel, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, escaped)) = chars.next() {
+                match escaped {
+                    '"' | '\\' => content.push(escaped),
+                    other => {
+                        content.push('\\');
+                        content.push(other);
+                    }
+                }
+            } else {
+                content.push('\\');
+            }
+        } else if ch == '"' {
+            i += rel + ch.len_utf8();
+            closed = true;
+            break;
+        } else {
+            content.push(ch);
+        }
+    }
+    if !closed {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b')' {
+        Some((content, i + 1))
+    } else {
+        None
+    }
+}
+
+fn humanize_math_source(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut pending_space = false;
+
+    let push_token = |out: &mut String, pending_space: &mut bool, s: &str| {
+        if *pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        *pending_space = false;
+        out.push_str(s);
+    };
+    let push_char = |out: &mut String, pending_space: &mut bool, ch: char| {
+        if *pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        *pending_space = false;
+        out.push(ch);
+    };
+
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        if ch.is_whitespace() {
+            pending_space = true;
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if ch == 'o'
+            && let Some((label, end)) = parse_op_string_call(raw, i)
+        {
+            push_token(&mut out, &mut pending_space, &label);
+            i = end;
+            continue;
+        }
+
+        if ch == '\\'
+            && let Some(next) = rest[ch.len_utf8()..].chars().next()
+            && matches!(next, '%' | '$' | '_')
+        {
+            push_char(&mut out, &mut pending_space, next);
+            i += ch.len_utf8() + next.len_utf8();
+            continue;
+        }
+
+        let prev = raw[..i].chars().next_back();
+        if let Some((op, symbol, is_arrow)) = [
+            ("<=", "≤", false),
+            (">=", "≥", false),
+            ("!=", "≠", false),
+            ("->", "→", true),
+            ("<-", "←", true),
+        ]
+        .into_iter()
+        .find(|(op, _, _)| rest.starts_with(op))
+        {
+            let next = raw[i + op.len()..].chars().next();
+            let boundary_blocked = if is_arrow {
+                prev.is_some_and(is_arrow_op_char) || next.is_some_and(is_arrow_op_char)
+            } else {
+                prev.is_some_and(is_rel_op_char) || next.is_some_and(is_rel_op_char)
+            };
+            if !boundary_blocked {
+                push_token(&mut out, &mut pending_space, symbol);
+                i += op.len();
+                continue;
+            }
+        }
+
+        push_char(&mut out, &mut pending_space, ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn extract_equation_source(world: &ProjectWorld, span: Span) -> Option<String> {
     let id = span.id()?;
     let rooted = id.get();
@@ -1308,7 +1539,11 @@ fn extract_equation_source(world: &ProjectWorld, span: Span) -> Option<String> {
     if inner.is_empty() {
         return None;
     }
-    Some(inner.to_owned())
+    let humanized = humanize_math_source(inner);
+    if humanized.is_empty() {
+        return None;
+    }
+    Some(humanized)
 }
 
 fn collect_link_rects(frame: &Frame, ts: Transform, out: &mut Vec<LinkRect>) {
@@ -1634,5 +1869,215 @@ Body text#footnote[Footnote detail.].
                 "mismatch at byte {b}"
             );
         }
+    }
+
+    #[test]
+    fn multiline_paragraph_and_macro_arg_keep_verbatim_segment_ranges() {
+        let mut c = compiler();
+        let src = "\
+#set page(width: 240pt, margin: 20pt)
+#let paper(abstract: none, body) = {
+  block(abstract)
+  body
+}
+
+#show: paper.with(
+  abstract: [
+    First sentence of the abstract
+    continues across a second line here.
+    Third sentence ends cleanly.
+  ],
+)
+
+Regular paragraph line one
+continues on line two
+and finishes on line three.
+
+Alpha#h(1em)Beta
+";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+
+        let blocks = c.reading_blocks();
+        let paras: Vec<_> = blocks.iter().filter(|b| b.kind == "paragraph").collect();
+        assert!(paras.len() >= 2, "got blocks: {blocks:?}");
+
+        for para in &paras {
+            let ptext = text_of(para);
+            for seg in &para.segments {
+                if let (Some(path), Some(start), Some(end)) = (&seg.path, seg.start, seg.end) {
+                    assert_eq!(path, "main.typ");
+                    assert_eq!(
+                        seg.text.encode_utf16().count(),
+                        end - start,
+                        "non-verbatim segment in {ptext:?}: {seg:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            blocks
+                .iter()
+                .flat_map(|b| &b.segments)
+                .any(|s| s.path.is_none() && s.text == " "),
+            "expected at least one unanchored separator space across wrapped lines"
+        );
+    }
+
+    #[test]
+    fn inline_symbol_equations_and_inline_math_spacing() {
+        let mut c = compiler();
+        let src = "\
+WORKING PREPRINT $dot$ December 2026
+
+WORKING PREPRINT $dot.c$ December 2026
+
+We use a Student-$t$ distribution ($d <= 30$) here.
+";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+
+        let blocks = c.reading_blocks();
+        let paras: Vec<_> = blocks.iter().filter(|b| b.kind == "paragraph").collect();
+        assert_eq!(paras.len(), 3, "got blocks: {blocks:?}");
+
+        let dot_text = text_of(paras[0]);
+        assert!(
+            !dot_text.contains("dot"),
+            "expected middle dot glyph instead of 'dot', got: {dot_text:?}"
+        );
+        assert!(
+            dot_text.contains('·') || dot_text.contains('⋅'),
+            "expected '·' or '⋅' in {dot_text:?}"
+        );
+
+        let dot_c_text = text_of(paras[1]);
+        assert!(
+            !dot_c_text.contains("dot"),
+            "expected middle dot glyph instead of 'dot.c', got: {dot_c_text:?}"
+        );
+        assert!(
+            dot_c_text.contains('·') || dot_c_text.contains('⋅'),
+            "expected '·' or '⋅' in {dot_c_text:?}"
+        );
+
+        let spacing_text = text_of(paras[2]);
+        assert!(
+            spacing_text.contains("Student-t"),
+            "expected 'Student-t', got: {spacing_text:?}"
+        );
+        assert!(
+            spacing_text.contains("(d ≤ 30)"),
+            "expected '(d ≤ 30)', got: {spacing_text:?}"
+        );
+    }
+
+    #[test]
+    fn humanizes_inline_math_and_avoids_space_before_dash_or_closing_paren() {
+        assert_eq!(
+            super::humanize_math_source(r#"op("ESS")   < 45\% or khat > 0.55 for d <= 30"#),
+            "ESS < 45% or khat > 0.55 for d ≤ 30"
+        );
+        assert_eq!(
+            super::humanize_math_source(r#"Z_(k)^(op("PoU"))"#),
+            "Z_(k)^(PoU)"
+        );
+        assert_eq!(
+            super::humanize_math_source(r"x >= 0, a != b, x -> y, y <- x, \$c\_1"),
+            "x ≥ 0, a ≠ b, x → y, y ← x, $c_1"
+        );
+        assert_eq!(
+            super::humanize_math_source(r#"stop("x") <-- --> <=>"#),
+            r#"stop("x") <-- --> <=>"#
+        );
+
+        let mut c = compiler();
+        let src = "\
+#set page(width: 240pt, margin: 20pt)
+
+Threshold ($op(\"ESS\") < 45\\%$) for the $K$-th step and ($d <= 30$).
+
+Long prefix wrapping right before ($op(\"ESS\") < 45\\% or \"khat\" > 0.55 \"for\" d <= 30$) end.
+";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+
+        let blocks = c.reading_blocks();
+        let paras: Vec<_> = blocks.iter().filter(|b| b.kind == "paragraph").collect();
+        assert_eq!(paras.len(), 2, "got blocks: {blocks:?}");
+
+        let p0 = text_of(paras[0]);
+        assert!(p0.contains("(ESS < 45%)"), "got: {p0:?}");
+        assert!(p0.contains("K-th"), "got: {p0:?}");
+        assert!(p0.contains("(d ≤ 30)"), "got: {p0:?}");
+
+        let p1 = text_of(paras[1]);
+        assert!(p1.contains("ESS < 45%"), "got: {p1:?}");
+        assert!(p1.contains("d ≤ 30)"), "got: {p1:?}");
+        assert!(!p1.contains(" )"), "unexpected space before ')': {p1:?}");
+    }
+
+    #[test]
+    fn soft_hyphen_stripping_keeps_segment_end_accurate() {
+        let mut block = super::OpenBlock::new("paragraph", 0, None, super::BlockOrigin::Tagged);
+        // Literal U+00AD in source (UTF-16 length 1)
+        block.push_raw_text(
+            "in\u{00AD}",
+            Some("main.typ".into()),
+            Some(10),
+            Some(13),
+            None,
+        );
+        block.strip_trailing_soft_hyphen();
+        assert_eq!(block.segments.len(), 1);
+        assert_eq!(block.segments[0].text, "in");
+        assert_eq!(block.segments[0].start, Some(10));
+        assert_eq!(block.segments[0].end, Some(12));
+
+        // Should NOT coalesce with text starting at 13 across the stripped soft hyphen.
+        block.push_raw_text("ter", Some("main.typ".into()), Some(13), Some(16), None);
+        assert_eq!(block.segments.len(), 2);
+        assert_eq!(block.segments[1].text, "ter");
+
+        // push_separator must not mutate a source-linked segment.
+        block.push_separator(" ");
+        assert_eq!(block.segments.len(), 3);
+        assert_eq!(block.segments[1].text, "ter");
+        assert_eq!(block.segments[1].end, Some(16));
+        assert_eq!(block.segments[2].path, None);
+        assert_eq!(block.segments[2].text, " ");
+    }
+
+    #[test]
+    fn internal_cross_reference_coalesces_into_single_link_segment() {
+        let mut c = compiler();
+        let src = "#set heading(numbering: \"1.\")\n= Overview <sec:overview>\n\nSee @sec:overview for details.\n";
+        c.write("main.typ", FileContents::Text(src.into()));
+        let res = c.compile();
+        assert!(res.ok, "{:?}", res.problems);
+
+        let blocks = c.reading_blocks();
+        let para = blocks
+            .iter()
+            .find(|b| b.kind == "paragraph" && text_of(b).contains("Section"))
+            .unwrap_or_else(|| panic!("expected paragraph with ref, got: {blocks:?}"));
+        let link_segs: Vec<_> = para
+            .segments
+            .iter()
+            .filter(|s| s.target.is_some())
+            .collect();
+        assert_eq!(
+            link_segs.len(),
+            1,
+            "expected cross-ref to coalesce into 1 link segment, got: {link_segs:?}"
+        );
+        assert!(
+            link_segs[0].text.contains("Section"),
+            "unexpected link text: {:?}",
+            link_segs[0]
+        );
     }
 }

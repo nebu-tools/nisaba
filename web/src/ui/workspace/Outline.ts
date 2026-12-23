@@ -1,4 +1,4 @@
-/** The headings of the open file. In Text view they lead into the paper, otherwise into the source. */
+/** The headings of the file at work. In Text view they lead into the paper, otherwise into the source. */
 import { Effect, Schema, Stream } from "effect"
 import { Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
@@ -15,6 +15,12 @@ const Message = UiSchema.TaggedEnum({ Read: { headings: Headings }, Toggled: {},
 /** The heading a line belongs to. */
 export const headingAt = (headings: readonly Heading[], line: number) => headings.filter((x) => x.line <= line).at(-1)
 
+/** The Typst file whose headings lead the way: the one in the source, or the manuscript while no source shows. */
+export function outlined({ files, fileId, entry }: Pick<Snapshot, "files" | "fileId" | "entry">, sourceOpen: boolean) {
+  const open = sourceOpen ? files.find((f) => f.id === fileId) : undefined
+  const file = open ?? files.find((f) => f.path === entry)
+  return file && /\.typ$/i.test(file.path) ? file : undefined
+}
 /** Reads the outline of a file again once its text has rested for a moment. */
 export const outlineOf = <M>(studio: StudioSession, path: string, rev: number, tell: (headings: readonly Heading[]) => M) =>
   Subscription.make("outline", [path, rev], () =>
@@ -27,21 +33,21 @@ export const outlineOf = <M>(studio: StudioSession, path: string, rev: number, t
   )
 export const Outline = Html.component({
   name: "Outline",
-  props: Schema.Struct({ studio: opaque<StudioSession>("Studio"), snap: opaque<Snapshot>("Snapshot"), line: Schema.Number }),
+  props: Schema.Struct({ studio: opaque<StudioSession>("Studio"), snap: opaque<Snapshot>("Snapshot"), sourceOpen: Schema.Boolean, line: Schema.Number }),
   model: Schema.Struct({ headings: Headings, open: Schema.Boolean }),
   message: Message,
   events: UiSchema.TaggedEnum({ Picked: { range: opaque<Location>("Location"), title: Schema.String } }),
 }).make({
   init: () => ({ headings: [], open: true }),
   subscriptions: ({ props }) => {
-    const file = props.snap.files.find((f) => f.id === props.snap.fileId)
-    return file && /\.typ$/i.test(file.path) ? [outlineOf(props.studio, file.path, file.rev, (headings) => Message.Read({ headings }))] : []
+    const file = outlined(props.snap, props.sourceOpen)
+    return file ? [outlineOf(props.studio, file.path, file.rev, (headings) => Message.Read({ headings }))] : []
   },
   update: {
     Read: ($, { headings }) => $.evolve({ headings }),
     Toggled: ($) => $.evolve({ open: !$.model.open }),
     Picked: ($, { heading }) => {
-      const file = $.props.snap.files.find((f) => f.id === $.props.snap.fileId)
+      const file = outlined($.props.snap, $.props.sourceOpen)
       if (!file) return $.model
       return $.evolve({}).emit({
         _tag: "Picked",
@@ -51,9 +57,7 @@ export const Outline = Html.component({
     },
   },
   view: (h, m) => {
-    const file = h.props.snap.files.find((f) => f.id === h.props.snap.fileId)
-    const typst = file && /\.typ$/i.test(file.path)
-    const list = typst ? m.headings : []
+    const list = outlined(h.props.snap, h.props.sourceOpen) ? m.headings : []
     const here = headingAt(list, h.props.line)
     const top = Math.min(...list.map((x) => x.level))
     return h.section.class("flex max-h-[45%] shrink-0 flex-col border-t border-line").attr("aria-label", "Outline").children(

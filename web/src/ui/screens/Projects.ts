@@ -151,7 +151,10 @@ export const Projects = Html.component({
     Delete: ($) => (Open.guards.Delete($.model.open) ? $.evolve({ failed: null }).run(Remove.make($.model.open.project)) : $.model),
     Changed: ($, { words }) => $.evolve({ open: null, failed: null }).run(toast(words), Load.make(), returnFocus()),
     Failed: ($, { problem }) => $.evolve({ failed: problem }),
-    Exported: ($, { error, name }) => $.evolve({}).run(error ? failure("The archive could not be exported", error) : toast(`Exported ${name}`)),
+    Exported: ($, { error, name }) =>
+      error
+        ? $.evolve({}).run(announce("Export failed."), failure("The archive could not be exported", error))
+        : $.evolve({}).run(announce(`Exported ${name}.`), toast(`Exported ${name}`)),
   },
   view: (h, m) => {
     const { user } = h.props

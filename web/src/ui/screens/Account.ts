@@ -3,14 +3,14 @@ import { Effect, Schema } from "effect"
 import { Command, Head, UiSchema, type View } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { LIMITS, type User } from "../../api/api.gen"
-import { loadPrefs, savePrefs, type Prefs } from "../../workspace/prefs"
+import { editPrefs, loadPrefs, savePrefs, type Prefs, type PrefsEdit } from "../../workspace/prefs"
 import { applyAppearance } from "../shared/appearance"
-import { button, checkbox, confirm, errorLine, segmented, textField } from "../shared/controls"
+import { button, confirm, errorLine, segmented, textField } from "../shared/controls"
 import { focusOn, rememberFocus, returnFocus } from "../shared/dom"
 import { heading, page } from "../shared/frame"
 import { failure, toast } from "../shared/notifications"
 import { opaque } from "../shared/opaque"
-import { editorPrefs, stepper, themePrefs } from "../shared/PrefsForm"
+import { editorPrefs, readingPrefs, themePrefs } from "../shared/PrefsForm"
 import { at, general, Problem, problem, request } from "../shared/request"
 
 const PrefsSchema = opaque<Prefs>("Prefs")
@@ -21,7 +21,7 @@ const Message = UiSchema.TaggedEnum({
   SavePassword: {},
   SavedPassword: {},
   Failed: { problem: Problem, form: Schema.Literals(["name", "password", "session"]) },
-  Changed: { prefs: PrefsSchema },
+  Changed: { edit: opaque<PrefsEdit>("PrefsEdit") },
   Stored: { ok: Schema.Boolean },
   SignOut: {},
   AskEverywhere: { open: Schema.Boolean },
@@ -89,7 +89,10 @@ export const Account = Html.component({
       const next = $.evolve({ problem, form, asking: false })
       return form === "session" ? next.run(failure(problem.message)) : next.run(focusOn("main [aria-invalid=true]|main [role=alert]"))
     },
-    Changed: ($, { prefs }) => $.evolve({ prefs }).run(Store.make({ prefs })),
+    Changed: ($, { edit }) => {
+      const prefs = editPrefs($.model.prefs, edit)
+      return $.evolve({ prefs }).run(Store.make({ prefs }))
+    },
     Stored: ($, { ok }) => (ok ? $.model : $.evolve({}).run(failure("This browser does not keep settings", "They last until you close the page."))),
     SignOut: ($) => $.evolve({}).run(SignOut.make({ everywhere: false })),
     AskEverywhere: ($, { open }) => $.evolve({ asking: open }).run(open ? rememberFocus() : returnFocus()),
@@ -98,7 +101,7 @@ export const Account = Html.component({
   },
   view: (h, m) => {
     const { user } = h.props
-    const change = (prefs: Prefs) => Message.Changed({ prefs })
+    const change = (edit: PrefsEdit) => Message.Changed({ edit })
     const shown = (form: "name" | "password") => (m.form === form ? m.problem : null)
     return h.div(
       page(h, {
@@ -172,23 +175,10 @@ export const Account = Html.component({
                   { value: "pages", label: "Pages" },
                   { value: "text", label: "Text" },
                 ],
-                onPick: (previewMode) => change({ ...m.prefs, previewMode }),
+                onPick: (previewMode) => change(() => ({ previewMode })),
               }),
             ),
-            stepper(h, {
-              label: "Text view size",
-              value: m.prefs.textViewFontSize,
-              min: 14,
-              max: 28,
-              unit: "px",
-              onChange: (textViewFontSize) => change({ ...m.prefs, textViewFontSize }),
-            }),
-            checkbox(h, {
-              label: "Describe marks while reading",
-              hint: 'For screen readers. Text view says "inserted" and "end insertion" around each comment and edit.',
-              checked: m.prefs.srMarkBoundaries,
-              onChange: (srMarkBoundaries) => change({ ...m.prefs, srMarkBoundaries }),
-            }),
+            ...readingPrefs(h, m.prefs, change),
             h.p.class("text-note text-ink-2").children("These settings are kept on this device."),
           ]),
           section(h, "sessions", "Sessions", [

@@ -214,7 +214,7 @@ export const ShareModal = Html.component({
     const owner = project.role === "owner"
     const owners = m.members?.filter((p) => p.role === "owner").length ?? 0
     const copyLabel = (key: string, words: string) => (m.copied === key ? "Copied" : words)
-    const rowClass = "flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line py-2.5"
+    const rowClass = "flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line py-2"
     if (m.asked) {
       const words = Asked.match(m.asked, {
         Revoke: ({ guests }) => ({
@@ -246,13 +246,13 @@ export const ShareModal = Html.component({
         m.loadProblem && errorLine(h, m.loadProblem.message),
         owner &&
           h.section
-            .class("mb-6")
+            .class("mb-4")
             .attr("aria-labelledby", "share-links")
             .children(
               h.h3.id("share-links").class("font-bold").children("Share links"),
               h.p.class("text-ink-2").children("Anyone with a link can join with just a name. No account needed."),
               h.form
-                .class("my-3 flex flex-wrap items-end gap-2")
+                .class("my-2.5 flex flex-wrap items-end gap-2")
                 .attr("data-share-new", "")
                 .on("submit", Message.CreateLink(), { preventDefault: true })
                 .children(
@@ -319,7 +319,7 @@ export const ShareModal = Html.component({
           h.h3.id("share-members").class("font-bold").attr("tabindex", "-1").children("Members"),
           owner &&
             h.form
-              .class("my-3 flex flex-wrap items-end gap-2")
+              .class("my-2.5 flex flex-wrap items-end gap-2")
               .on("submit", Message.AddMember(), { preventDefault: true })
               .children(
                 h.div.class("min-w-48 flex-1").children(
@@ -402,7 +402,7 @@ export const ShareModal = Html.component({
                       ),
                   ),
               ),
-          h.div.class("mt-4").children(
+          h.div.class("mt-3 pb-1").children(
             h.button
               .class("rounded-control text-accent underline underline-offset-2")
               .attrs({ type: "button", "aria-expanded": m.roles ? "true" : "false" })

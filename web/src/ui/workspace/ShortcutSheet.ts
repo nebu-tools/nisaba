@@ -7,12 +7,12 @@ const groups: readonly Group[] = ["Go to", "View", "Review", "Write", "Project"]
 export const shortcutSheet = <M>(h: Html.H<M>, onClose: M, access: CommandAccess) => {
   const commands = availableCommands(access)
   const table = (title: string, rows: readonly (readonly [string, string])[]) =>
-    rows.length > 0 && h.section.key(title).class("break-inside-avoid pb-4").children(
+    rows.length > 0 && h.section.key(title).class("break-inside-avoid pb-4 last:pb-0").children(
       h.h3.class("pb-1 font-bold").children(title),
-      h.dl.class("grid grid-cols-[1fr_auto] gap-x-4").children(
+      h.dl.class("grid grid-cols-[minmax(0,1fr)_auto] gap-x-4").children(
         rows.flatMap(([keys, label]) => [
           h.dt.class("border-t border-line py-1").children(label),
-          h.dd.class("border-t border-line py-1 text-right text-ink-2").children(h.kbd.class("font-ui").children(keys)),
+          h.dd.class("border-t border-line py-1 text-right whitespace-nowrap text-ink-2").children(h.kbd.class("font-ui").children(keys)),
         ]),
       ),
     )
@@ -23,7 +23,7 @@ export const shortcutSheet = <M>(h: Html.H<M>, onClose: M, access: CommandAccess
     onClose,
     body: [
       h.div
-        .class("gap-8 tablet:columns-2")
+        .class("scroll-p-2 gap-8 rounded-control p-1 pr-3 focus-visible:-outline-offset-2 tablet:columns-2")
         .attrs({ tabindex: "0", role: "region", "aria-label": "Shortcuts" })
         .children(
           groups.map((g) =>

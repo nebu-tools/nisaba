@@ -205,6 +205,27 @@ describe("Preview worker routing and PDF revision consistency", () => {
     index.destroy()
   })
 
+  it.each([false, true])("says it shows older pages only while it does, and leaves it to the desk around it (%s)", async (inDesk) => {
+    const said: { textContent: string; hidden: boolean }[] = []
+    const pane = Object.assign(stubDom(), { append: (node: (typeof said)[number]) => said.push(node), closest: () => (inDesk ? {} : null) })
+    const { Preview } = await import("./preview")
+    const doc = new LoroDoc()
+    const id = createTextFile(doc, "main.typ", "good")
+    const index = new FileIndex(doc)
+    const preview = new Preview(pane as unknown as HTMLElement, index, "p1", { problems: vi.fn(), failed: vi.fn(), loading: vi.fn(), pages: vi.fn() })
+    const [label] = said
+    expect(label).toMatchObject({ textContent: "", hidden: true })
+    await preview.pdf()
+    expect(label).toMatchObject({ textContent: "", hidden: true })
+    index.get(id)!.text!.insert(0, "#broken(")
+    doc.commit()
+    preview.changed()
+    await expect(preview.pdf()).rejects.toThrow(/errors/i)
+    expect(label).toMatchObject(inDesk ? { textContent: "", hidden: true } : { textContent: "Showing the last version without errors.", hidden: false })
+    preview.destroy()
+    index.destroy()
+  })
+
   it("rejects with an error after a compile failure instead of returning the previous good PDF", async () => {
     const pane = stubDom()
     const { Preview } = await import("./preview")

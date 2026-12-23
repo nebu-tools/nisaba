@@ -10,7 +10,7 @@ import { opaque } from "../shared/opaque"
 import { Picker, search, type Entry } from "../shared/picker"
 import { availableCommands, keyLabel, type CommandId } from "./commands"
 import { deleted, editVerb, inserted, type Notes, type Snapshot } from "./notes"
-import { outlineOf, type Heading } from "./Outline"
+import { outlined, outlineOf, type Heading } from "./Outline"
 import { nameOf, NamesSchema } from "./ReviewRail"
 
 const Headings = opaque<readonly Heading[]>("Headings")
@@ -40,6 +40,7 @@ export const CommandPalette = Html.component({
     notes: opaque<Notes>("Notes"),
     names: NamesSchema,
     guest: Schema.Boolean,
+    sourceOpen: Schema.Boolean,
     /** Mod+P asks for files only. */
     filesOnly: Schema.Boolean,
   }),
@@ -55,8 +56,8 @@ export const CommandPalette = Html.component({
 }).make({
   init: () => ({ text: "", headings: [] }),
   subscriptions: ({ props }) => {
-    const file = props.snap.files.find((f) => f.id === props.snap.fileId)
-    return file && !props.filesOnly && /\.typ$/i.test(file.path) ? [outlineOf(props.studio, file.path, file.rev, (headings) => Message.Read({ headings }))] : []
+    const file = props.filesOnly ? undefined : outlined(props.snap, props.sourceOpen)
+    return file ? [outlineOf(props.studio, file.path, file.rev, (headings) => Message.Read({ headings }))] : []
   },
   update: {
     Typed: ($, { value }) => $.evolve({ text: value }),
@@ -71,7 +72,7 @@ export const CommandPalette = Html.component({
       if (kind === "file") return next.emit({ _tag: "OpenFile", id })
       if (kind === "note") return next.emit({ _tag: "Note", id })
       const heading = $.model.headings[Number(id)]
-      const file = $.props.snap.files.find((f) => f.id === $.props.snap.fileId)
+      const file = outlined($.props.snap, $.props.sourceOpen)
       if (!heading || !file) return $.model
       return next.emit({ _tag: "Heading", range: { fileId: file.id, fileRev: file.rev, from: heading.start_utf16, to: heading.start_utf16 } })
     },
