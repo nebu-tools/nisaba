@@ -119,7 +119,28 @@ export const topBar = <M>(h: Html.H<M>, o: TopBarOptions<M>): View.Content<M, an
         h.div
           .class("flex items-center")
           .children(
-            !small && h.div.class("flex items-center gap-0.5").children(people.slice(0, 4).map((p) => h.span.key(p.user).children(avatar(h, { name: p.name, letters: initials(p.name), color: p.color })))),
+            !small &&
+              h.div.class("flex items-center gap-0.5").children(
+                people.slice(0, 4).map((p) => {
+                  const file = snap.files.find((f) => f.id === p.file)
+                  const fileName = file?.path.split("/").at(-1)
+                  const tip = fileName ? `Go to ${p.name}'s cursor (${fileName})` : p.name
+                  return h.button
+                    .key(p.user)
+                    .class(
+                      "inline-grid size-7 shrink-0 place-items-center rounded-full pointer-coarse:size-11",
+                      file ? "cursor-pointer transition-transform hover:bg-sunken active:scale-95" : "cursor-default",
+                    )
+                    .attrs({
+                      type: "button",
+                      "aria-label": fileName ? `Go to ${p.name}'s cursor, ${fileName}` : `${p.name}, no file open`,
+                      title: tip,
+                    })
+                    .disabled(!file)
+                    .on("click", o.onPerson(p.peer))
+                    .children(avatar(h, { name: p.name, letters: initials(p.name), color: p.color, label: tip }))
+                }),
+              ),
             MenuButton(h, {
               key: "people",
               props: {
@@ -128,7 +149,7 @@ export const topBar = <M>(h: Html.H<M>, o: TopBarOptions<M>): View.Content<M, an
                 align: "end",
                 items: people.map((p) => {
                   const file = snap.files.find((f) => f.id === p.file)
-                  return { value: p.peer, label: file ? `Go to ${p.name}'s file` : p.name, disabled: !file, ...(file ? { hint: file.path.split("/").at(-1)! } : {}) }
+                  return { value: p.peer, label: file ? `Go to ${p.name}'s cursor` : p.name, disabled: !file, ...(file ? { hint: file.path.split("/").at(-1)! } : {}) }
                 }),
               },
               onEmit: { Picked: ({ value }) => o.onPerson(value) },

@@ -58,7 +58,13 @@ vi.mock("../sync/session", () => ({
     sync
     index
     decisions
-    presence = { subscribe: () => () => {}, people: () => [], cursors: () => [], setLocal: () => {} }
+    presence = {
+      subscribe: () => () => {},
+      people: () => [],
+      cursors: () => [],
+      place: (_peer: string, _length: (file: string) => number | undefined): { file: string; offset?: number } | undefined => undefined,
+      setLocal: () => {},
+    }
     constructor() {
       const doc = new LoroDoc()
       configureTextStyles(doc)
@@ -248,5 +254,33 @@ describe("a studio session", () => {
     expect(fakeEditor.open).toHaveBeenCalledTimes(1)
     studio.open(lib)
     expect(fakeEditor.open).toHaveBeenCalledTimes(2)
+  })
+
+  it("resolves a collaborator's current cursor range and passes select when revealing another file", () => {
+    const rev = studio.snapshot().files.find((f) => f.id === lib)!.rev
+    studio["session"].presence.place = vi.fn(() => ({ file: lib, offset: 5 }))
+    expect(studio.personPlace("peer-2")).toEqual({
+      fileId: lib,
+      range: { fileId: lib, fileRev: rev, from: 5, to: 5 },
+    })
+
+    const fakeEditor = {
+      current: main as string | undefined,
+      open: vi.fn((file: { id: string }) => {
+        fakeEditor.current = file.id
+      }),
+      highlight: vi.fn(),
+      reveal: vi.fn(),
+      setCursors: vi.fn(),
+      setProblems: vi.fn(),
+      setCommentAnchors: vi.fn(),
+      destroy: vi.fn(),
+    }
+    studio["editor"] = fakeEditor as never
+    studio["fileId"] = main
+    const target = studio.personPlace("peer-2")!.range!
+    studio.reveal(target)
+    expect(fakeEditor.open).toHaveBeenCalledWith(expect.objectContaining({ id: lib }), { from: 5, to: 5 })
+    expect(fakeEditor.reveal).toHaveBeenCalledWith(5, 5)
   })
 })

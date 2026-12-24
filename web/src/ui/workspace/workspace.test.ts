@@ -1,5 +1,6 @@
-import { Effect } from "effect"
-import { Component } from "effect/ui"
+import { Effect, Schema } from "effect"
+import { Component, UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
 import { Locator, Story } from "effect/ui/testing"
 import { describe, expect, it, vi } from "vitest"
@@ -27,7 +28,7 @@ import { ReviewDesk } from "./ReviewDesk"
 import { saveOf } from "./SaveState"
 import { Shell } from "./Shell"
 import { Divider } from "./SplitPane"
-import { peopleOf, projectMenu } from "./TopBar"
+import { peopleOf, projectMenu, topBar } from "./TopBar"
 import { after, clashes, foldersOf, freeName, keyOf, navigate, planUpload, rowsOf, typeahead } from "./tree"
 import { identityOf } from "./Workspace"
 
@@ -613,6 +614,103 @@ describe("dividers, file tree menu, review desk, and export modal", () => {
       s.send({ _tag: "OutlineHeight", value: 300, done: true })
       expect(s.model.liveSizes.outline).toBeNull()
       expect(s.pending.length).toBe(1)
+      settlePending(s)
+    }).pipe(Effect.scoped, Effect.runPromise))
+
+  it("renders clickable top-bar avatars and jumps to a collaborator's cursor", () =>
+    Effect.gen(function* () {
+      const range = { fileId: "f2", fileRev: 1, from: 12, to: 12 }
+      const studio = {
+        follow: false,
+        reveal: vi.fn(),
+        focusEditor: vi.fn(),
+        open: vi.fn(),
+        read: (id: string) => (id === "f2" ? "Line 1\nLine 2\nLine 3" : ""),
+        personPlace: (peer: string) => (peer === "peer-ada" ? { fileId: "f2", range } : peer === "peer-ben" ? { fileId: "f2" } : undefined),
+      } as never
+      const snap = {
+        role: "owner",
+        status: { link: { kind: "live" }, access: "write", demoted: false, changes: "saved", pendingSince: undefined },
+        files: [
+          { id: "f1", path: "main.typ", text: true, rev: 1 },
+          { id: "f2", path: "chapters/intro.typ", text: true, rev: 1 },
+        ],
+        entrypoints: ["main.typ"],
+        entry: "main.typ",
+        view: "written",
+        fileId: "f1",
+        activeId: undefined,
+        threads: [],
+        suggestions: [],
+        edits: [],
+        canUndoDecision: false,
+        people: [
+          { peer: "peer-ada", user: "u-ada", name: "Ada Lovelace", file: "f2", color: 1 },
+          { peer: "peer-cara", user: "u-cara", name: "Cara", file: "", color: 2 },
+        ],
+        problems: [],
+        places: new Map(),
+        prefs: structuredClone(defaults),
+        suggesting: false,
+        canFormat: false,
+      } as unknown as Snapshot
+
+      // TopBar renders each collaborator avatar as a button and emits onPerson when clicked.
+      const BarHost = Html.component({
+        name: "BarHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: UiSchema.TaggedEnum({ Pick: { peer: Schema.String }, Ignore: {} }),
+        events: UiSchema.TaggedEnum({ Picked: { peer: Schema.String } }),
+      }).make({
+        init: () => ({}),
+        update: {
+          Pick: ($, { peer }) => $.set({}).emit({ _tag: "Picked", peer }),
+          Ignore: ($) => $.model,
+        },
+        view: (h) =>
+          topBar(h, {
+            studio,
+            snap,
+            project: { id: "p1", name: "Paper", role: "owner", entrypoint: "main.typ" } as never,
+            guest: false,
+            agent: false,
+            preset: "write",
+            size: "wide",
+            path: "main.typ",
+            send: () => ({ _tag: "Ignore" }),
+            onPerson: (peer) => ({ _tag: "Pick", peer }),
+            onLate: () => ({ _tag: "Ignore" }),
+          }),
+      })
+      const bar = yield* HtmlScene.make(BarHost, {})
+      const adaBtn = HtmlLocator.role("button", { name: "Go to Ada Lovelace's cursor, intro.typ" })
+      const caraBtn = HtmlLocator.role("button", { name: "Cara, no file open" })
+      bar.expect(adaBtn).toBeDisabled(false)
+      bar.expect(caraBtn).toBeDisabled(true)
+      bar.click(adaBtn)
+      bar.emitted({ _tag: "Picked", peer: "peer-ada" })
+
+      // Shell opens the source pane and reveals the collaborator's cursor (or falls back to OpenFile).
+      const s = yield* Story.make(Shell, {
+        visit: { project: { id: "p1", name: "Paper", role: "owner", entrypoint: "main.typ" } as never, names: {}, me: { id: "u1", name: "Me" }, entry: undefined, file: undefined },
+        guest: true,
+        route: { _tag: "Workspace", params: { id: "p1" }, search: {} } as never,
+      })
+      s.send({ _tag: "Told", told: { type: "opened", studio, snap } })
+      s.send({ _tag: "Resized", width: 1280, height: 800 })
+      s.send({ _tag: "Preset", preset: "review" })
+      settlePending(s)
+
+      const actNames = () => s.pending.map((p) => (p.command as { args?: { name?: string } }).args?.name)
+      s.send({ _tag: "Person", peer: "peer-ada" })
+      expect(s.model.editor).toBe(true)
+      expect(arrange(s.model.layout, s.model.width).source).toBe(true)
+      expect(actNames()).toContain("Reveal")
+      settlePending(s)
+
+      s.send({ _tag: "Person", peer: "peer-ben" })
+      expect(actNames()).toContain("OpenFile")
       settlePending(s)
     }).pipe(Effect.scoped, Effect.runPromise))
 })

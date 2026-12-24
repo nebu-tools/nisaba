@@ -210,15 +210,23 @@ export class StudioSession {
     if (!file || !text || !this.preview) return false
     return this.preview.jumpToSource(file.path, toProjectedOffset(text, range.from))
   }
-  open(id: string) {
+  open(id: string, select?: { from: number; to: number }) {
     if (this.fileId === id && this.editor?.current === id) return
     const f = this.session.index.get(id)
     if (!f?.text) return
     this.fileId = id
-    this.editor?.open({ id, path: f.path, text: f.text })
+    this.editor?.open({ id, path: f.path, text: f.text }, select)
     this.cursors()
     this.decorate()
     this.changed()
+  }
+  /** Where another person in the project has their cursor now, when they have a file open. */
+  personPlace(peer: string): { fileId: string; range?: Location } | undefined {
+    const at = this.session.presence.place(peer, (id) => this.session.index.get(id)?.text?.length)
+    if (!at) return undefined
+    return at.offset === undefined
+      ? { fileId: at.file }
+      : { fileId: at.file, range: this.locations.range(at.file, at.offset, at.offset) }
   }
   setView(view: View) {
     this.projection = view
@@ -392,10 +400,10 @@ export class StudioSession {
   }
   reveal(range: Location, id?: string) {
     if (!this.locations.valid(range)) return
-    if (this.fileId !== range.fileId) {
+    if (this.fileId !== range.fileId || this.editor?.current !== range.fileId) {
       this.opening = true
       try {
-        this.open(range.fileId)
+        this.open(range.fileId, { from: range.from, to: range.to })
       } finally {
         this.opening = false
       }
