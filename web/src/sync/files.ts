@@ -12,7 +12,7 @@
  */
 import { LoroMap, LoroText, type ContainerID, type LoroDoc, type LoroEventBatch } from "loro-crdt"
 import { LIMITS, type View } from "../api/api.gen"
-import { projectTextInView, type ProjectedText } from "./review"
+import { listSuggestions, projectTextInView, type ProjectedText, type SuggestionSpan } from "./review"
 
 export interface ProjectFile {
   id: string
@@ -181,7 +181,15 @@ export function buildTree(files: ProjectFile[]): TreeNode[] {
  */
 export class FileIndex {
   private files: ProjectFile[] | undefined
-  private readonly texts = new Map<string, { rev: number; string: string | undefined; views: Partial<Record<View, ProjectedText>> }>()
+  private readonly texts = new Map<
+    string,
+    {
+      rev: number
+      string: string | undefined
+      views: Partial<Record<View, ProjectedText>>
+      suggestions?: { path: string; spans: readonly SuggestionSpan[] } | undefined
+    }
+  >()
   private readonly byContainer = new Map<ContainerID, string>()
   private readonly unsubscribe: () => void
   private readonly listeners = new Set<(change: { tree: boolean; texts: string[]; threads?: boolean }) => void>()
@@ -218,6 +226,7 @@ export class FileIndex {
           held.rev++
           held.string = undefined
           held.views = {}
+          held.suggestions = undefined
         }
         texts.push(id)
         continue
@@ -295,6 +304,17 @@ export class FileIndex {
       held.views[view] = proj
     }
     return proj
+  }
+
+  /** Every suggestion of the project, by file. A file is read again only after its text or path changed. */
+  suggestions(): SuggestionSpan[] {
+    return this.list().flatMap((file) => {
+      const held = this.texts.get(file.id)
+      if (!file.text || !held) return []
+      if (held.suggestions?.path !== file.path)
+        held.suggestions = { path: file.path, spans: listSuggestions(file.text, file.id, file.path) }
+      return held.suggestions.spans
+    })
   }
 
   rev(id: string): number {

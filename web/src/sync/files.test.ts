@@ -2,6 +2,7 @@ import { LoroDoc } from "loro-crdt/nodejs"
 import { describe, expect, it, vi } from "vitest"
 import { FileIndex, buildTree, createTextFile, deleteFiles, isTextPath, moveFile, moveFolder, pathProblem, projectFiles } from "./files"
 import { indexStates } from "../preview/feed"
+import { INSERTED, allSuggestions, configureTextStyles } from "./review"
 
 vi.mock("../loro", () => import("loro-crdt/nodejs"))
 
@@ -105,6 +106,36 @@ describe("the file index", () => {
     expect(index.list().map((f) => f.path)).toEqual(["moved.typ"])
     expect(index.read(ids["main.typ"]!)).toBeUndefined()
     expect(index.at("moved.typ")?.id).toBe(added)
+  })
+
+  it("lists suggestions as they are in the document and reads only changed files again", async () => {
+    const { doc, ids } = project("a.typ", "b.typ")
+    configureTextStyles(doc)
+    const suggest = (path: string, start: number) => {
+      const mark = JSON.stringify({ id: `${path}.${start}`, author: "u", time: 1 })
+      projectFiles(doc)
+        .find((f) => f.id === ids[path])!
+        .text!.mark({ start, end: start + 2 }, INSERTED, mark)
+      doc.commit()
+    }
+    suggest("a.typ", 0)
+    suggest("b.typ", 0)
+    const index = new FileIndex(doc)
+    const current = async () => {
+      await flush()
+      expect(index.suggestions()).toEqual(allSuggestions(index.list()))
+      return index.suggestions()
+    }
+    const before = await current()
+    expect(before.map((s) => s.filePath)).toEqual(["a.typ", "b.typ"])
+    suggest("a.typ", 4)
+    const after = await current()
+    expect(after).toHaveLength(3)
+    expect(after[2]).toBe(before[1])
+    moveFile(doc, ids["b.typ"]!, "c.typ")
+    expect((await current()).map((s) => s.filePath)).toEqual(["a.typ", "a.typ", "c.typ"])
+    deleteFiles(doc, [ids["a.typ"]!])
+    expect(await current()).toHaveLength(1)
   })
 
   it("gives the preview one file per path and reads text only on demand", async () => {

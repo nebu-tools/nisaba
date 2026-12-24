@@ -138,7 +138,7 @@ export class StudioSession {
   snapshot() {
     const s = this.session,
       files = s.index.list()
-    const suggestions = allSuggestions(files)
+    const suggestions = s.index.suggestions()
     return {
       role: this.project.role,
       status: this.status,
@@ -435,7 +435,7 @@ export class StudioSession {
       ...listThreads(s.sync.doc, files)
         .filter((t) => !t.removed && !t.resolved)
         .map((t) => ({ id: t.id, kind: "comment" as const, range: this.locations.range(t.fileId, t.start, t.end) })),
-      ...allSuggestions(files).map((t) => ({ id: t.id, kind: t.kind, range: this.locations.range(t.fileId, t.from, t.to) })),
+      ...s.index.suggestions().map((t) => ({ id: t.id, kind: t.kind, range: this.locations.range(t.fileId, t.from, t.to) })),
     ]
   }
   /** A new edit at the cursor stands where the cursor is on the pages, until the next layout knows better. */

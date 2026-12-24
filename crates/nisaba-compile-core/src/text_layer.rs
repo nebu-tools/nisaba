@@ -1,8 +1,10 @@
 //! Text layer extraction and bidirectional source ↔ preview coordinate mapping.
 
-use typst::WorldExt;
+use std::ops::Range;
+use std::sync::OnceLock;
+
 use typst::layout::{Abs, Frame, FrameItem, Point, Transform};
-use typst::syntax::{FileId, Span, VirtualRoot};
+use typst::syntax::{FileId, Source, Span, VirtualRoot};
 use typst::visualize::Geometry;
 use typst_layout::PagedDocument;
 
@@ -69,17 +71,105 @@ pub(crate) fn byte_to_utf16(text: &str, byte: usize) -> usize {
     text[..b].encode_utf16().count()
 }
 
-/// Converts a UTF-16 code-unit offset in `text` to a UTF-8 byte offset.
-pub(crate) fn utf16_to_byte(text: &str, utf16: usize) -> usize {
-    let mut u16_count = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        let next = u16_count + ch.len_utf16();
-        if utf16 < next {
-            return byte_idx;
-        }
-        u16_count = next;
+/// Converts a UTF-16 code-unit offset in `source` to a UTF-8 byte offset. An
+/// offset inside a surrogate pair gives the start of that character.
+pub(crate) fn utf16_to_byte(source: &Source, utf16: usize) -> usize {
+    let (text, lines) = (source.text(), source.lines());
+    let byte = lines.utf16_to_byte(utf16).unwrap_or(text.len());
+    // Typst's line index rounds up to the next character.
+    if lines.byte_to_utf16(byte).is_some_and(|found| found > utf16) {
+        text.floor_char_boundary(byte - 1)
+    } else {
+        byte
     }
-    text.len()
+}
+
+/// Asks for the ranges of glyphs in order. Neighbouring glyphs mostly come
+/// from one syntax node, so it remembers the last answer.
+struct GlyphRanges<'a> {
+    world: &'a ProjectWorld,
+    last: Option<(Span, Option<Range<usize>>)>,
+}
+
+impl<'a> GlyphRanges<'a> {
+    fn new(world: &'a ProjectWorld) -> Self {
+        Self { world, last: None }
+    }
+
+    fn get(&mut self, span: Span) -> Option<Range<usize>> {
+        if let Some((last, range)) = &self.last
+            && *last == span
+        {
+            return range.clone();
+        }
+        let range = self.world.span_range(span);
+        self.last = Some((span, range.clone()));
+        range
+    }
+}
+
+/// The project source the glyphs of one text run come from.
+enum RunSource {
+    /// Generated text, or text of a package.
+    None,
+    /// One file, with the first and the last glyph offset in it.
+    One(FileId, usize, usize),
+    /// More than one file.
+    Many,
+}
+
+/// Where each text run of a layout comes from, in the order the frames hold
+/// them. Finding a source range then looks only into runs that may hold it.
+/// It is made for one layout and one state of the files.
+pub(crate) struct RunSources(Vec<RunSource>);
+
+impl RunSources {
+    pub(crate) fn new(world: &ProjectWorld, document: &PagedDocument) -> Self {
+        let mut out = Vec::new();
+        for page in document.pages() {
+            Self::visit(world, &page.frame, &mut out);
+        }
+        Self(out)
+    }
+
+    fn visit(world: &ProjectWorld, frame: &Frame, out: &mut Vec<RunSource>) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => Self::visit(world, &group.frame, out),
+                FrameItem::Text(text) => out.push(Self::of(world, text)),
+                _ => {}
+            }
+        }
+    }
+
+    fn of(world: &ProjectWorld, text: &typst::text::TextItem) -> RunSource {
+        let mut ranges = GlyphRanges::new(world);
+        let mut found = RunSource::None;
+        for glyph in &text.glyphs {
+            let (span, offset) = glyph.span;
+            let Some(id) = span.id() else { continue };
+            if !matches!(id.get().root(), VirtualRoot::Project) {
+                continue;
+            }
+            let Some(range) = ranges.get(span) else {
+                continue;
+            };
+            let at = glyph_byte(&range, offset);
+            found = match found {
+                RunSource::None => RunSource::One(id, at, at),
+                RunSource::One(file, first, last) if file == id => {
+                    RunSource::One(file, first.min(at), last.max(at))
+                }
+                _ => return RunSource::Many,
+            };
+        }
+        found
+    }
+}
+
+/// The source byte a glyph starts at, `offset` bytes into its node.
+fn glyph_byte(range: &Range<usize>, offset: u16) -> usize {
+    (range.start + usize::from(offset)).min(range.end)
 }
 
 /// Extracts all text runs on page `index`.
@@ -169,10 +259,11 @@ pub(crate) fn resolve_project_span(
     if !matches!(rooted.root(), VirtualRoot::Project) {
         return None;
     }
-    let Entry::Text(source, _) = world.files.get(&id)? else {
+    let Entry::Text(file) = world.files.get(&id)? else {
         return None;
     };
-    let range = world.range(span)?;
+    let source = file.source();
+    let range = world.span_range(span)?;
     let byte = (range.start + span_offset).min(range.end);
     let path = rooted.vpath().get_without_slash().to_owned();
     Some((path, byte_to_utf16(source.text(), byte)))
@@ -375,14 +466,15 @@ pub(crate) fn preview_at(
     let Ok(target_id) = crate::file_id(path) else {
         return Vec::new();
     };
-    let Some(Entry::Text(source, _)) = world.files.get(&target_id) else {
+    let Some(Entry::Text(file)) = world.files.get(&target_id) else {
         return Vec::new();
     };
+    let source = file.source();
     let Some(document) = document else {
         return Vec::new();
     };
 
-    let byte_offset = utf16_to_byte(source.text(), utf16_offset);
+    let byte_offset = utf16_to_byte(source, utf16_offset);
     let mut matches = Vec::new();
     for (page_index, page) in document.pages().iter().enumerate() {
         search_preview_at(
@@ -472,6 +564,7 @@ fn search_preview_at(
             FrameItem::Text(text) => {
                 let metrics = text.font.metrics();
                 let ascender = metrics.ascender.at(text.size);
+                let mut ranges = GlyphRanges::new(world);
                 let mut cursor_x = 0.0_f64;
                 let mut best_in_run: Option<(usize, usize, usize, f64)> = None;
 
@@ -479,7 +572,7 @@ fn search_preview_at(
                     let adv = glyph.x_advance.at(text.size).to_pt();
                     let span = glyph.span.0;
                     if span.id() == Some(target_id)
-                        && let Some(range) = world.range(span)
+                        && let Some(range) = ranges.get(span)
                     {
                         let b_dist = span_distance(&range, byte_offset);
                         let s_len = range.len();
@@ -507,7 +600,7 @@ fn search_preview_at(
             }
             FrameItem::Shape(_, span) | FrameItem::Image(_, _, span) => {
                 if span.id() == Some(target_id)
-                    && let Some(range) = world.range(*span)
+                    && let Some(range) = world.span_range(*span)
                 {
                     let pt = Point::zero().transform(item_ts);
                     out.push(PreviewMatch {
@@ -552,6 +645,7 @@ fn transformed_bbox(x0: f64, y0: f64, x1: f64, y1: f64, ts: Transform) -> (f64, 
 pub(crate) fn range_rects(
     world: &ProjectWorld,
     document: Option<&PagedDocument>,
+    runs: &OnceLock<RunSources>,
     path: &str,
     start_utf16: usize,
     end_utf16: usize,
@@ -559,9 +653,10 @@ pub(crate) fn range_rects(
     let Ok(target_id) = crate::file_id(path) else {
         return Vec::new();
     };
-    let Some(Entry::Text(source, _)) = world.files.get(&target_id) else {
+    let Some(Entry::Text(file)) = world.files.get(&target_id) else {
         return Vec::new();
     };
+    let source = file.source();
     let Some(document) = document else {
         return Vec::new();
     };
@@ -571,11 +666,8 @@ pub(crate) fn range_rects(
     } else {
         (end_utf16, start_utf16)
     };
-    let start_byte = utf16_to_byte(source.text(), u_start);
-    let end_byte = utf16_to_byte(source.text(), u_end);
-
-    let mut text_rects = Vec::new();
-    let mut fallback_rects = Vec::new();
+    let start_byte = utf16_to_byte(source, u_start);
+    let end_byte = utf16_to_byte(source, u_end);
 
     if start_byte == end_byte {
         let mut best: Option<(usize, usize, usize, PageRect)> = None;
@@ -593,24 +685,23 @@ pub(crate) fn range_rects(
         return best.map(|(_, _, _, r)| vec![r]).unwrap_or_default();
     }
 
+    let runs = runs.get_or_init(|| RunSources::new(world, document));
+    let mut search = RangeSearch {
+        world,
+        target_id,
+        start_byte,
+        end_byte,
+        runs: runs.0.iter(),
+        text: Vec::new(),
+        fallback: Vec::new(),
+    };
     for (page_index, page) in document.pages().iter().enumerate() {
-        collect_range_rects(
-            world,
-            target_id,
-            start_byte,
-            end_byte,
-            page_index,
-            &page.frame,
-            Transform::identity(),
-            &mut text_rects,
-            &mut fallback_rects,
-        );
+        search.visit(page_index, &page.frame, Transform::identity());
     }
-
-    let raw = if text_rects.is_empty() {
-        fallback_rects
+    let raw = if search.text.is_empty() {
+        search.fallback
     } else {
-        text_rects
+        search.text
     };
     merge_line_rects(raw)
 }
@@ -661,13 +752,14 @@ fn search_caret_rect(
             }
             FrameItem::Text(text) => {
                 let (base_top, base_bottom) = highlight_vertical_bounds(text);
+                let mut ranges = GlyphRanges::new(world);
                 let mut cursor_x = 0.0_f64;
 
                 for glyph in &text.glyphs {
                     let adv = glyph.x_advance.at(text.size).to_pt();
                     let span = glyph.span.0;
                     if span.id() == Some(target_id)
-                        && let Some(range) = world.range(span)
+                        && let Some(range) = ranges.get(span)
                     {
                         let b_dist = span_distance(&range, byte_offset);
                         let s_len = range.len();
@@ -711,95 +803,92 @@ fn search_caret_rect(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive frame traversal carries query bounds"
-)]
-fn collect_range_rects(
-    world: &ProjectWorld,
+/// Collects the boxes of the glyphs from one source range.
+struct RangeSearch<'a> {
+    world: &'a ProjectWorld,
     target_id: FileId,
     start_byte: usize,
     end_byte: usize,
-    page_index: usize,
-    frame: &Frame,
-    ts: Transform,
-    text_out: &mut Vec<PageRect>,
-    fallback_out: &mut Vec<PageRect>,
-) {
-    for (pos, item) in frame.items() {
-        let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
-        match item {
-            FrameItem::Group(group) => {
-                collect_range_rects(
-                    world,
-                    target_id,
-                    start_byte,
-                    end_byte,
-                    page_index,
-                    &group.frame,
-                    item_ts.pre_concat(group.transform),
-                    text_out,
-                    fallback_out,
-                );
-            }
-            FrameItem::Text(text) => {
-                if text.glyphs.is_empty() {
-                    continue;
-                }
-                let (base_top, base_bottom) = highlight_vertical_bounds(text);
+    /// The sources of the text runs not visited yet.
+    runs: std::slice::Iter<'a, RunSource>,
+    text: Vec<PageRect>,
+    /// Boxes of images, for a range that holds no text.
+    fallback: Vec<PageRect>,
+}
 
-                let mut cursor_x = 0.0_f64;
-                let mut active: Option<(f64, f64, f64, f64)> = None;
-                for glyph in &text.glyphs {
-                    let adv = glyph.x_advance.at(text.size).to_pt();
-                    let span = glyph.span.0;
-                    let matches = span.id() == Some(target_id)
-                        && world.range(span).is_some_and(|range| {
-                            let glyph_byte =
-                                (range.start + usize::from(glyph.span.1)).min(range.end);
-                            glyph_byte >= start_byte && glyph_byte < end_byte
-                        });
-                    if matches {
-                        let dy = -glyph.y_offset.at(text.size).to_pt();
-                        let g_top = base_top + dy;
-                        let g_bottom = base_bottom + dy;
-                        match &mut active {
-                            Some((_, gx1, min_t, max_b)) => {
-                                *gx1 = cursor_x + adv;
-                                *min_t = min_t.min(g_top);
-                                *max_b = max_b.max(g_bottom);
-                            }
-                            None => active = Some((cursor_x, cursor_x + adv, g_top, g_bottom)),
+impl RangeSearch<'_> {
+    fn visit(&mut self, page: usize, frame: &Frame, ts: Transform) {
+        for (pos, item) in frame.items() {
+            let item_ts = ts.pre_concat(Transform::translate(pos.x, pos.y));
+            match item {
+                FrameItem::Group(group) => {
+                    self.visit(page, &group.frame, item_ts.pre_concat(group.transform));
+                }
+                FrameItem::Text(text) => {
+                    let may_match = match self.runs.next() {
+                        Some(&RunSource::One(id, first, last)) => {
+                            id == self.target_id && first < self.end_byte && last >= self.start_byte
                         }
-                    } else if let Some((gx0, gx1, min_t, max_b)) = active.take() {
+                        Some(RunSource::Many) => true,
+                        Some(RunSource::None) | None => false,
+                    };
+                    if may_match {
+                        self.visit_text(page, text, item_ts);
+                    }
+                }
+                FrameItem::Image(_, size, span) => {
+                    if span.id() == Some(self.target_id)
+                        && self.world.span_range(*span).is_some_and(|range| {
+                            range.start < self.end_byte && range.end > self.start_byte
+                        })
+                    {
                         push_transformed_rect(
-                            page_index, gx0, min_t, gx1, max_b, item_ts, text_out,
+                            page,
+                            0.0,
+                            0.0,
+                            size.x.to_pt().max(0.0),
+                            size.y.to_pt().max(0.0),
+                            item_ts,
+                            &mut self.fallback,
                         );
                     }
-                    cursor_x += adv;
                 }
-                if let Some((gx0, gx1, min_t, max_b)) = active {
-                    push_transformed_rect(page_index, gx0, min_t, gx1, max_b, item_ts, text_out);
-                }
+                FrameItem::Shape(..) | FrameItem::Link(..) | FrameItem::Tag(..) => {}
             }
-            FrameItem::Image(_, size, span) => {
-                if span.id() == Some(target_id)
-                    && world
-                        .range(*span)
-                        .is_some_and(|range| range.start < end_byte && range.end > start_byte)
-                {
-                    push_transformed_rect(
-                        page_index,
-                        0.0,
-                        0.0,
-                        size.x.to_pt().max(0.0),
-                        size.y.to_pt().max(0.0),
-                        item_ts,
-                        fallback_out,
-                    );
+        }
+    }
+
+    fn visit_text(&mut self, page: usize, text: &typst::text::TextItem, ts: Transform) {
+        let (base_top, base_bottom) = highlight_vertical_bounds(text);
+        let mut ranges = GlyphRanges::new(self.world);
+        let mut cursor_x = 0.0_f64;
+        let mut active: Option<(f64, f64, f64, f64)> = None;
+        for glyph in &text.glyphs {
+            let adv = glyph.x_advance.at(text.size).to_pt();
+            let (span, offset) = glyph.span;
+            let matches = span.id() == Some(self.target_id)
+                && ranges.get(span).is_some_and(|range| {
+                    (self.start_byte..self.end_byte).contains(&glyph_byte(&range, offset))
+                });
+            if matches {
+                let dy = -glyph.y_offset.at(text.size).to_pt();
+                let g_top = base_top + dy;
+                let g_bottom = base_bottom + dy;
+                match &mut active {
+                    Some((_, gx1, min_t, max_b)) => {
+                        *gx1 = cursor_x + adv;
+                        *min_t = min_t.min(g_top);
+                        *max_b = max_b.max(g_bottom);
+                    }
+                    None => active = Some((cursor_x, cursor_x + adv, g_top, g_bottom)),
                 }
+            } else if let Some((gx0, gx1, min_t, max_b)) = active.take() {
+                push_transformed_rect(page, gx0, min_t, gx1, max_b, ts, &mut self.text);
             }
-            FrameItem::Shape(..) | FrameItem::Link(..) | FrameItem::Tag(..) => {}
+            cursor_x += adv;
+        }
+        if let Some((gx0, gx1, min_t, max_b)) = active {
+            push_transformed_rect(page, gx0, min_t, gx1, max_b, ts, &mut self.text);
         }
     }
 }
@@ -990,9 +1079,10 @@ pub(crate) fn source_range_at(
     }
 
     let id = crate::file_id(&best_path).ok()?;
-    let Entry::Text(source, _) = world.files.get(&id)? else {
+    let Entry::Text(file) = world.files.get(&id)? else {
         return None;
     };
+    let source = file.source();
     let text = source.text();
     Some(SourceRange {
         path: best_path,
@@ -1034,6 +1124,7 @@ fn collect_glyph_boxes(
                 let raw_height = (ascender - descender).max(text.size);
                 let top = -ascender.to_pt();
                 let bottom = top + raw_height.to_pt();
+                let mut ranges = GlyphRanges::new(world);
                 let mut cursor_x = 0.0_f64;
 
                 for (idx, glyph) in text.glyphs.iter().enumerate() {
@@ -1042,8 +1133,8 @@ fn collect_glyph_boxes(
                     if let Some(id) = span.id()
                         && let rooted = id.get()
                         && matches!(rooted.root(), VirtualRoot::Project)
-                        && let Some(Entry::Text(source, _)) = world.files.get(&id)
-                        && let Some(range) = world.range(span)
+                        && let Some(Entry::Text(file)) = world.files.get(&id)
+                        && let Some(range) = ranges.get(span)
                     {
                         let byte_start = (range.start + usize::from(glyph.span.1)).min(range.end);
                         let next_same_span_offset = text
@@ -1054,7 +1145,7 @@ fn collect_glyph_boxes(
                         let byte_end = match next_same_span_offset {
                             Some(nb) if nb > byte_start => nb,
                             Some(_) => range.end,
-                            None => next_char_end(source.text(), byte_start, range.end),
+                            None => next_char_end(file.source().text(), byte_start, range.end),
                         };
                         let (x_min, y_min, x_max, y_max) =
                             transformed_bbox(cursor_x, top, cursor_x + adv, bottom, item_ts);
@@ -1387,5 +1478,63 @@ mod tests {
                 "{needle}: rect bottom ({rect_bottom}) should stay tight relative to run bottom ({run_bottom})"
             );
         }
+    }
+
+    /// The run index must follow every edit: a compiler that has answered
+    /// before gives the same places as one that has not.
+    #[test]
+    fn range_rects_follow_edits_like_a_fresh_compiler() {
+        let texts = [
+            "= One\n\nAlpha *beta* gamma.\n#include \"part.typ\"\n#pagebreak()\nDelta $x + y$ end.",
+            "Intro words first.\n\n= One\n\nAlpha *beta* gamma.\n#include \"part.typ\"\nDelta end.",
+            "= One\n\nAlpha #broken(",
+        ];
+        let part = "From another file, *here*.";
+        let mut used = compiler();
+        used.write("part.typ", FileContents::Text(part.into()));
+        for (n, text) in texts.iter().enumerate() {
+            let places = |c: &LiveCompiler| -> Vec<_> {
+                (0..text.len())
+                    .map(|at| c.range_rects("main.typ", at, at + 6))
+                    .chain((0..part.len()).map(|at| c.range_rects("part.typ", at, at + 6)))
+                    .collect()
+            };
+            // The files are newer than the layout until the next compile.
+            let mut fresh = compiler();
+            fresh.write("part.typ", FileContents::Text(part.into()));
+            if n > 0 {
+                fresh.write("main.typ", FileContents::Text(texts[n - 1].into()));
+                fresh.compile();
+            }
+            fresh.write("main.typ", FileContents::Text((*text).into()));
+            used.write("main.typ", FileContents::Text((*text).into()));
+            assert_eq!(places(&used), places(&fresh), "written, text {n}");
+            // A question between write and compile must not outlive the compile.
+            let mut compiled = compiler();
+            compiled.write("part.typ", FileContents::Text(part.into()));
+            for earlier in &texts[..=n] {
+                compiled.write("main.typ", FileContents::Text((*earlier).into()));
+                compiled.compile();
+            }
+            used.compile();
+            let after = places(&used);
+            assert_eq!(after, places(&compiled), "compiled, text {n}");
+            assert!(after.iter().any(|rects| !rects.is_empty()));
+        }
+    }
+
+    #[test]
+    fn utf16_offsets_give_the_start_of_their_character() {
+        let text = "aß\n🎉x\r\n\n𝒳";
+        let source = typst::syntax::Source::detached(text);
+        let mut at = 0;
+        for (byte, ch) in text.char_indices() {
+            for unit in 0..ch.len_utf16() {
+                assert_eq!(super::utf16_to_byte(&source, at + unit), byte);
+            }
+            at += ch.len_utf16();
+        }
+        assert_eq!(super::utf16_to_byte(&source, at), text.len());
+        assert_eq!(super::utf16_to_byte(&source, at + 9), text.len());
     }
 }

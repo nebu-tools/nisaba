@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use typst::WorldExt;
 use typst::foundations::{Content, Smart, StyleChain};
 use typst::introspection::{Location, Tag};
 use typst::layout::{Abs, Frame, FrameItem, HideElem, Point, RepeatElem, Transform};
@@ -1279,10 +1278,11 @@ fn span_range_utf16(
     if !matches!(rooted.root(), VirtualRoot::Project) {
         return None;
     }
-    let Entry::Text(source, _) = world.files.get(&id)? else {
+    let Entry::Text(file) = world.files.get(&id)? else {
         return None;
     };
-    let range = world.range(span)?;
+    let source = file.source();
+    let range = world.span_range(span)?;
     let path = rooted.vpath().get_without_slash().to_owned();
     let text = source.text();
     Some((
@@ -1305,10 +1305,11 @@ fn resolve_glyph_utf16_range(
     if !matches!(rooted.root(), VirtualRoot::Project) {
         return None;
     }
-    let Entry::Text(source, _) = world.files.get(&id)? else {
+    let Entry::Text(file) = world.files.get(&id)? else {
         return None;
     };
-    let range = world.range(span)?;
+    let source = file.source();
+    let range = world.span_range(span)?;
     let path = rooted.vpath().get_without_slash().to_owned();
     let byte_start = (range.start + span_offset).min(range.end);
     let next_same_span_offset = text
@@ -1524,10 +1525,11 @@ fn extract_equation_source(world: &ProjectWorld, span: Span) -> Option<String> {
     if !matches!(rooted.root(), VirtualRoot::Project) {
         return None;
     }
-    let Entry::Text(source, _) = world.files.get(&id)? else {
+    let Entry::Text(file) = world.files.get(&id)? else {
         return None;
     };
-    let range = world.range(span)?;
+    let source = file.source();
+    let range = world.span_range(span)?;
     let raw = source.text().get(range)?.trim();
     if raw.is_empty() {
         return None;
