@@ -79,9 +79,9 @@ jobs:
       - name: cargo test
         run: cargo test --locked --workspace
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium and Firefox
         working-directory: web
-        run: bunx playwright install --with-deps chromium
+        run: bunx playwright install --with-deps chromium firefox
 
       - name: Browser E2E and accessibility tests
         working-directory: web
@@ -89,7 +89,7 @@ jobs:
           NISABA_BIN: ${{ github.workspace }}/target/debug/nisaba
         run: |
           cargo build --locked -p nisaba-server
-          bunx playwright test --project=chromium --grep-invert "speed|screenshots"
+          bunx playwright test --grep-invert "speed|screenshots"
 
       - uses: actions/upload-artifact@v7
         if: failure()

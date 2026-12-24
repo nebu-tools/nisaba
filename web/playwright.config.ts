@@ -1,5 +1,8 @@
 import { defineConfig, devices } from "@playwright/test"
 
+/** Set per browser: a device brings its own, smaller one, where the paper's toolbar folds into a menu. */
+const viewport = { width: 1440, height: 900 }
+
 /**
  * Browser tests against the real server binary. Each test starts its own
  * server on a free port with an empty data directory (e2e/harness.ts).
@@ -18,9 +21,9 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   reporter: [["list"]],
-  use: { actionTimeout: 10000, trace: "retain-on-failure", viewport: { width: 1440, height: 900 } },
+  use: { actionTimeout: 10000, trace: "retain-on-failure" },
   projects: [
-    { name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } } },
-    { name: "firefox", use: { ...devices["Desktop Firefox"] } },
+    { name: "chromium", use: { ...devices["Desktop Chrome"], viewport } },
+    { name: "firefox", use: { ...devices["Desktop Firefox"], viewport } },
   ],
 })
