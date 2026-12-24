@@ -48,6 +48,12 @@ Server throughput and latency measurements are available via:
 cargo test --release -p nisaba-server --test measure -- --ignored --nocapture
 ```
 
+What the preview worker does after a keystroke, for a paper of 40 sections with 50 annotations:
+
+```sh
+cargo run --release -p nisaba-compile-core --example measure -- 40 50
+```
+
 ## Conventions
 
 - **API schema and generated types**: `crates/nisaba-server/src/api/` (`types.rs` and `routes.rs`) is the single source of truth for the HTTP API, WebSocket close codes, and limits. After changing any of them, regenerate and commit `api/openapi.json` and `web/src/api/api.gen.ts`:

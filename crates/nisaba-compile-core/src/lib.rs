@@ -21,6 +21,7 @@ mod ide;
 pub mod packages;
 mod pdf_review;
 mod reading;
+mod text_file;
 mod text_layer;
 
 pub use ide::{CompletionItem, CompletionResult, HeadingEntry, TooltipInfo, format_typst};
@@ -29,18 +30,22 @@ pub use reading::{ReadingBlock, ReadingCell, ReadingSegment};
 pub use text_layer::{PageRect, SourceRange, TextRun};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
 use typst::diag::{FileError, FileResult, PackageError, Severity, SourceDiagnostic};
 use typst::foundations::{Bytes, Datetime};
 use typst::syntax::package::PackageSpec;
-use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+use typst::syntax::{FileId, RootedPath, Source, Span, SpanKind, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World, WorldExt};
 use typst_layout::PagedDocument;
 
 pub use typst::text::FontInfo;
+
+use text_file::TextFile;
+use text_layer::RunSources;
 
 /// One file of a project: Typst or other text, or binary bytes (images, data).
 pub enum FileContents {
@@ -142,6 +147,9 @@ pub struct LiveCompiler {
     world: ProjectWorld,
     entry: String,
     document: Option<PagedDocument>,
+    /// Where the text of `document` comes from in the files as they are now.
+    /// Cleared when either changes; made again when a question needs it.
+    run_sources: OnceLock<RunSources>,
     /// Number of entries in `world.{fonts,faces,infos}` that belong to the host catalogue.
     catalogue_len: usize,
     /// Fonts added explicitly via [`LiveCompiler::add_font_file`].
@@ -175,6 +183,7 @@ impl LiveCompiler {
             },
             entry: entry.to_owned(),
             document: None,
+            run_sources: OnceLock::new(),
             catalogue_len,
             extra_fonts: Vec::new(),
             project_fonts: BTreeMap::new(),
@@ -203,22 +212,19 @@ impl LiveCompiler {
     /// tracked by path so replacing or removing them updates the font book.
     pub fn write(&mut self, path: &str, contents: FileContents) {
         let Ok(id) = file_id(path) else { return };
+        self.run_sources = OnceLock::new();
         let key = id.get().vpath().get_with_slash().to_owned();
         match contents {
             FileContents::Text(text) => {
                 if self.project_fonts.remove(&key).is_some() {
                     self.rebuild_fonts();
                 }
-                if let Some(Entry::Text(source, bytes)) = self.world.files.get_mut(&id) {
-                    if source.text() != text {
-                        source.replace(&text);
-                        *bytes = Bytes::from_string(text);
-                    }
+                if let Some(Entry::Text(file)) = self.world.files.get_mut(&id) {
+                    file.replace(text);
                 } else {
-                    let source = Source::new(id, text.clone());
                     self.world
                         .files
-                        .insert(id, Entry::Text(source, Bytes::from_string(text)));
+                        .insert(id, Entry::Text(TextFile::new(id, text)));
                 }
             }
             FileContents::Bytes(bytes) => {
@@ -245,6 +251,7 @@ impl LiveCompiler {
     /// Removes a file. Removing a missing file does nothing.
     pub fn remove(&mut self, path: &str) {
         if let Ok(id) = file_id(path) {
+            self.run_sources = OnceLock::new();
             let key = id.get().vpath().get_with_slash().to_owned();
             self.world.files.remove(&id);
             if self.project_fonts.remove(&key).is_some() {
@@ -292,7 +299,7 @@ impl LiveCompiler {
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("typ")) =>
                 {
-                    Entry::Text(Source::new(id, text.clone()), Bytes::from_string(text))
+                    Entry::Text(TextFile::new(id, text))
                 }
                 Ok(text) => Entry::Bytes(Bytes::from_string(text)),
                 Err(e) => Entry::Bytes(Bytes::new(e.into_bytes())),
@@ -350,6 +357,7 @@ impl LiveCompiler {
         let ok = match result.output {
             Ok(document) => {
                 self.document = Some(document);
+                self.run_sources = OnceLock::new();
                 true
             }
             Err(errors) => {
@@ -468,6 +476,7 @@ impl LiveCompiler {
             self.world.main = main;
             entry.clone_into(&mut self.entry);
             self.document = None;
+            self.run_sources = OnceLock::new();
         }
         Ok(())
     }
@@ -507,6 +516,7 @@ impl LiveCompiler {
         text_layer::range_rects(
             &self.world,
             self.document.as_ref(),
+            &self.run_sources,
             path,
             start_utf16,
             end_utf16,
@@ -558,7 +568,7 @@ fn file_id(path: &str) -> Result<FileId, String> {
 
 enum Entry {
     /// A text file: parsed for `#include` and `#import`, raw for `read()`.
-    Text(Source, Bytes),
+    Text(TextFile),
     Bytes(Bytes),
 }
 
@@ -616,6 +626,20 @@ impl ProjectWorld {
         self.files.get(&id).ok_or_else(not_found)
     }
 
+    /// The byte range of `span` in its file. The same answer as
+    /// [`WorldExt::range`], which searches the syntax tree on every call;
+    /// this is cheap enough to ask for every glyph of a document.
+    fn span_range(&self, span: Span) -> Option<Range<usize>> {
+        match span.get() {
+            SpanKind::Detached => None,
+            SpanKind::Number { id, .. } => match self.entry(id).ok()? {
+                Entry::Text(file) => file.span_range(span),
+                Entry::Bytes(_) => None,
+            },
+            SpanKind::Range { range, .. } => Some(range),
+        }
+    }
+
     fn problem(&self, diag: &SourceDiagnostic) -> Problem {
         let severity = match diag.severity {
             Severity::Error => "error",
@@ -623,7 +647,7 @@ impl ProjectWorld {
         };
         let id = diag.span.id();
         let text = id.and_then(|id| match self.entry(id) {
-            Ok(Entry::Text(source, _)) => Some(source.text()),
+            Ok(Entry::Text(file)) => Some(file.source().text()),
             _ => None,
         });
         let range = self.range(diag.span);
@@ -660,14 +684,15 @@ impl World for ProjectWorld {
 
     fn source(&self, id: FileId) -> FileResult<Source> {
         match self.entry(id)? {
-            Entry::Text(source, _) => Ok(source.clone()),
+            Entry::Text(file) => Ok(file.source().clone()),
             Entry::Bytes(_) => Err(FileError::NotSource),
         }
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         match self.entry(id)? {
-            Entry::Text(_, bytes) | Entry::Bytes(bytes) => Ok(bytes.clone()),
+            Entry::Text(file) => Ok(file.bytes().clone()),
+            Entry::Bytes(bytes) => Ok(bytes.clone()),
         }
     }
 

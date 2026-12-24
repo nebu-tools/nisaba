@@ -93,7 +93,7 @@ fn kind_name(kind: &CompletionKind) -> &'static str {
 fn source_for<'a>(world: &'a ProjectWorld, path: &str) -> Option<&'a Source> {
     let id = crate::file_id(path).ok()?;
     match world.files.get(&id)? {
-        Entry::Text(source, _) => Some(source),
+        Entry::Text(file) => Some(file.source()),
         Entry::Bytes(_) => None,
     }
 }
@@ -128,7 +128,7 @@ pub(crate) fn complete(
     explicit: bool,
 ) -> Option<CompletionResult> {
     let source = source_for(world, path)?;
-    let byte_offset = utf16_to_byte(source.text(), utf16_offset);
+    let byte_offset = utf16_to_byte(source, utf16_offset);
     let (from_byte, completions) =
         typst_ide::autocomplete(world, document, source, byte_offset, explicit)?;
 
@@ -173,7 +173,7 @@ pub(crate) fn tooltip(
     utf16_offset: usize,
 ) -> Option<TooltipInfo> {
     let source = source_for(world, path)?;
-    let byte_offset = utf16_to_byte(source.text(), utf16_offset);
+    let byte_offset = utf16_to_byte(source, utf16_offset);
     let tip = typst_ide::tooltip(world, document, source, byte_offset, Side::Before)
         .or_else(|| typst_ide::tooltip(world, document, source, byte_offset, Side::After))?;
 
