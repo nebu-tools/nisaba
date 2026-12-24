@@ -14,6 +14,7 @@ use super::{Answer, App, Caller, Fail, Json, Need, Path, member};
 use crate::api::{
     CheckpointKind, DiskChangeKind, DiskReconcileRequest, DiskReconcileResult, DiskResolution,
     DiskResolutionAction, ErrorCode, GitConnectRequest, GitPullResult, GitPushRequest,
+    GitTokenRequest,
 };
 use crate::auth::AuthSession;
 use crate::git_sync::{self, GitError};
@@ -98,6 +99,31 @@ pub async fn connect(
         has_token = status.has_token,
         "git repository connected"
     );
+    Ok(axum::Json(status).into_response())
+}
+
+/// `PUT /api/projects/{project}/git/token` (`Auth::Owner`, no guests).
+pub async fn update_token(
+    State(app): State<App>,
+    auth_session: AuthSession,
+    session: TowerSession,
+    Path(project): Path<String>,
+    Json(body): Json<GitTokenRequest>,
+) -> Answer {
+    let (caller, _) = member(&app, &auth_session, &session, &project, Need::Owner).await?;
+    let lock = app.git_locks().lock_for(&project);
+    let _guard = lock.lock().await;
+    let room = app.rooms().get(&project).await.map_err(refused_update)?;
+    let files = room.read(project::files);
+    let status = git_sync::update_token(
+        app.store_ref(),
+        &project,
+        &body.token,
+        &files,
+        app.allow_local_git(),
+    )
+    .await?;
+    tracing::info!(project = %project, user = %caller.user.id, "git access token replaced");
     Ok(axum::Json(status).into_response())
 }
 
@@ -340,6 +366,30 @@ pub async fn reconcile(
     let store = app.store_ref();
     let (target_dir, head_commit) =
         git_sync::current_target_and_head(store, &project, app.allow_local_git()).await?;
+
+    // Reconciling marks the whole commit as merged, so no differing file may be left out.
+    let room = app.rooms().get(&project).await.map_err(refused_update)?;
+    let files = room.read(project::files);
+    let store_plan = store.clone();
+    let pid_plan = project.clone();
+    let mkey_plan = git_sync::manifest_key(&project);
+    let target_plan = target_dir.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        workspace_disk::plan_git_pull(&store_plan, &pid_plan, &mkey_plan, &target_plan, &files)
+    })
+    .await
+    .map_err(Fail::internal)?
+    .map_err(|msg| Fail::new(ErrorCode::GitFailed, msg))?;
+    if let Some(open) = plan
+        .changes
+        .iter()
+        .find(|c| !body.resolutions.iter().any(|r| r.path == c.path))
+    {
+        return Err(Fail::field(
+            "resolutions",
+            format!("choose a side for {} too, or pull again", open.path),
+        ));
+    }
 
     // Capture the Git HEAD tree as baseline manifest BEFORE overwriting keep_nisaba files on disk,
     // so a subsequent Pull before Push still sees remote == base and preserves keep_nisaba edits.

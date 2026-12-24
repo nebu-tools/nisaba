@@ -25,6 +25,10 @@ const Message = UiSchema.TaggedEnum({
   TypedToken: { value: Schema.String },
   Connect: {},
   Connected: { status: StatusSchema },
+  AskToken: {},
+  CancelToken: {},
+  SaveToken: {},
+  SavedToken: { status: StatusSchema },
   Pull: {},
   Pulled: { result: opaque<GitPullResult>("GitPullResult") },
   TypedMessage: { value: Schema.String },
@@ -64,6 +68,10 @@ const Connect = Command.make(
       },
       { ok: (status) => Message.Connected({ status }), fail: (problem) => Message.Failed({ problem }) },
     ),
+)
+
+const SaveToken = Command.make("GitToken", { args: { project: Schema.String, token: Schema.String } }, ({ project, token }) =>
+  request("git_token_update", { params: { project }, body: { token } }, { ok: (status) => Message.SavedToken({ status }), fail: (problem) => Message.Failed({ problem }) }),
 )
 
 const Disconnect = Command.make("GitDisconnect", { args: { project: Schema.String } }, ({ project }) =>
@@ -111,6 +119,7 @@ export const GitSyncModal = Html.component({
     choices: ChoicesSchema,
     compare: Schema.NullOr(Schema.String),
     askingDisconnect: Schema.Boolean,
+    enteringToken: Schema.Boolean,
   }),
   message: Message,
   events: UiSchema.TaggedEnum({ Closed: {} }),
@@ -129,6 +138,7 @@ export const GitSyncModal = Html.component({
       choices: {},
       compare: null,
       askingDisconnect: false,
+      enteringToken: false,
     }).run(Load.make({ project: $.props.project.id })),
   update: {
     Loaded: ($, { status }) => $.evolve({ status, loadProblem: null }),
@@ -151,6 +161,13 @@ export const GitSyncModal = Html.component({
         : $.model,
     Connected: ($, { status }) =>
       $.evolve({ status, problem: null, token: "", conflicts: [], choices: {}, compare: null }).run(toast("Connected to GitHub")),
+    AskToken: ($) => $.evolve({ enteringToken: true, token: "", problem: null }),
+    CancelToken: ($) => $.evolve({ enteringToken: false, token: "", problem: null }),
+    SaveToken: ($) =>
+      $.model.token.trim()
+        ? $.evolve({ problem: null }).run(SaveToken.make({ project: $.props.project.id, token: $.model.token.trim() }))
+        : $.model,
+    SavedToken: ($, { status }) => $.evolve({ status, enteringToken: false, token: "", problem: null }).run(toast("Token saved")),
     Pull: ($) => $.evolve({ problem: null }).run(Pull.make({ project: $.props.project.id })),
     Pulled: ($, { result }) => {
       if (result.conflicts.length > 0) {
@@ -193,7 +210,7 @@ export const GitSyncModal = Html.component({
       $.evolve({
         askingDisconnect: false,
         problem: null,
-        status: { connected: false, has_token: false, changes: [] },
+        status: { connected: false, has_token: false, token_unreadable: false, changes: [] },
         conflicts: [],
         choices: {},
         compare: null,
@@ -230,7 +247,7 @@ export const GitSyncModal = Html.component({
         onClose: Message.CancelConflicts(),
         body: [
           m.problem && errorLine(h, m.problem.message),
-          h.p.class("mb-3 text-ink-2").children("Both Nisaba and GitHub changed files since the last sync. Choose which side to keep for each file."),
+          h.p.class("mb-3 text-ink-2").children("These files are different in Nisaba and on GitHub. Choose which side to keep for each."),
           h.ul(
             m.conflicts.map((c) =>
               h.li
@@ -242,7 +259,7 @@ export const GitSyncModal = Html.component({
                     tag(h, conflictWords[c.status]),
                     writer &&
                       segmented(h, {
-                        key: "side",
+                        key: "side-" + c.path,
                         label: `Keep for ${c.path}`,
                         value: m.choices[c.path] ?? ("" as DiskResolutionAction),
                         items:
@@ -309,7 +326,8 @@ export const GitSyncModal = Html.component({
       })
     }
 
-    const busy = h.isRunning(Pull) || h.isRunning(Push) || h.isRunning(Connect)
+    const busy = h.isRunning(Pull) || h.isRunning(Push) || h.isRunning(Connect) || h.isRunning(SaveToken)
+    const locked = m.status?.token_unreadable === true
     const sha = shortCommit(m.status?.last_commit)
 
     return dialog(h, {
@@ -385,22 +403,58 @@ export const GitSyncModal = Html.component({
                 m.status.branch && tag(h, m.status.branch),
                 m.status.subdir && tag(h, m.status.subdir),
                 sha && tag(h, sha),
-                tag(h, m.status.has_token ? "Token saved" : "Public / no token"),
+                tag(h, locked ? "Token needed" : m.status.has_token ? "Token saved" : "No token"),
+                owner &&
+                  !locked &&
+                  !m.enteringToken &&
+                  button(h, { label: m.status.has_token ? "Replace token" : "Add token", variant: "quiet", onPress: Message.AskToken(), disabled: busy }),
               ),
               h.p.class("mt-2 text-note text-ink-2").children(
                 [
                   m.status.last_synced_at ? `Last synced ${shortDate(m.status.last_synced_at * 1000)}` : "Not synced yet",
                   m.status.in_sync === true
-                    ? "In sync with local clone"
+                    ? "Nisaba and GitHub had the same files then."
                     : (m.status.changes?.length ?? 0) > 0
-                      ? `${plural(m.status.changes?.length ?? 0, "file")} differ from local clone`
+                      ? `${plural(m.status.changes?.length ?? 0, "file")} changed in Nisaba or on GitHub since then.`
                       : null,
                 ]
                   .filter(Boolean)
-                  .join(" · "),
+                  .join(". "),
               ),
             ),
-            m.problem && errorLine(h, m.problem.message),
+            locked &&
+              h.p.children(
+                "The server's secret key has changed, so it cannot read the saved token. " +
+                  (owner ? "Enter a token to pull and push again." : "An owner of the project has to enter a token before anyone can pull or push."),
+              ),
+            owner &&
+              (locked || m.enteringToken) &&
+              h.form
+                .class("flex flex-col gap-2.5 border-b border-line pb-4")
+                .on("submit", Message.SaveToken(), { preventDefault: true })
+                .children(
+                  textField(h, {
+                    key: "new-token",
+                    label: "GitHub personal access token",
+                    type: "password",
+                    autocomplete: "new-password",
+                    value: m.token,
+                    hint: "A fine-grained token needs Contents: Read and write.",
+                    error: at(m.problem, "token"),
+                    onUpdate: (value) => Message.TypedToken({ value }),
+                  }),
+                  h.div.class("flex justify-end gap-2").children(
+                    !locked && button(h, { label: "Cancel", onPress: Message.CancelToken() }),
+                    button(h, {
+                      label: "Save token",
+                      variant: "primary",
+                      submit: true,
+                      busy: h.isRunning(SaveToken),
+                      blocked: m.token.trim() ? undefined : "Enter a token first.",
+                    }),
+                  ),
+                ),
+            general(m.problem, "token", "message") && errorLine(h, m.problem!.message),
             writer
               ? h.div.class("flex flex-col gap-4").children(
                   h.section.class("flex flex-wrap items-center justify-between gap-2 border-b border-line pb-4").children(
@@ -412,7 +466,7 @@ export const GitSyncModal = Html.component({
                       label: "Pull from GitHub",
                       onPress: Message.Pull(),
                       busy: h.isRunning(Pull),
-                      disabled: busy && !h.isRunning(Pull),
+                      disabled: locked || (busy && !h.isRunning(Pull)),
                     }),
                   ),
                   h.form
@@ -443,7 +497,7 @@ export const GitSyncModal = Html.component({
                           variant: "primary",
                           submit: true,
                           busy: h.isRunning(Push),
-                          disabled: busy && !h.isRunning(Push),
+                          disabled: locked || (busy && !h.isRunning(Push)),
                           blocked: m.message.trim() ? undefined : "Enter a commit message first.",
                         }),
                       ),

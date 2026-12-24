@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 use tower_sessions::session::{Id, Record};
 use tower_sessions::session_store::{self, ExpiredDeletion, SessionStore};
 
-use super::{Store, StoreResult, now_secs};
+use super::{Store, StoreResult, now_secs, session_key};
 use crate::api::GuestSession;
 
 /// Session data key holding the authenticated account's `user_id` (String).
@@ -56,7 +56,7 @@ impl Store {
                    expiry_date = excluded.expiry_date,
                    user_id = excluded.user_id,
                    guest_id = excluded.guest_id",
-                params![id, data, expiry_date, user_id, guest_id],
+                params![session_key(id), data, expiry_date, user_id, guest_id],
             )?;
             Ok(())
         })
@@ -67,7 +67,7 @@ impl Store {
         self.read(|c| {
             Ok(c.query_row(
                 "SELECT data, expiry_date FROM tower_sessions WHERE id = ?1 AND expiry_date > ?2",
-                params![id, now],
+                params![session_key(id), now],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
@@ -94,7 +94,7 @@ impl Store {
         self.read(|c| {
             Ok(c.query_row(
                 "SELECT expiry_date FROM tower_sessions WHERE id = ?1 AND expiry_date > ?2",
-                params![id, now],
+                params![session_key(id), now],
                 |r| r.get(0),
             )
             .optional()?)
@@ -104,7 +104,10 @@ impl Store {
     /// Removes the session row and ends every open sync grant belonging to it.
     pub fn delete_session(&self, session_id: &str) -> StoreResult<()> {
         self.write(|c| {
-            c.execute("DELETE FROM tower_sessions WHERE id = ?1", [session_id])?;
+            c.execute(
+                "DELETE FROM tower_sessions WHERE id = ?1",
+                [session_key(session_id)],
+            )?;
             self.grants().signed_out(session_id);
             Ok(())
         })
@@ -131,19 +134,17 @@ impl SessionStore for Store {
             let mut candidate = initial_id;
             store.write(|c| {
                 loop {
-                    let id_str = candidate.to_string();
+                    let key = session_key(&candidate.to_string());
                     let exists: Option<i64> = c
-                        .query_row(
-                            "SELECT 1 FROM tower_sessions WHERE id = ?1",
-                            [&id_str],
-                            |r| r.get(0),
-                        )
+                        .query_row("SELECT 1 FROM tower_sessions WHERE id = ?1", [&key], |r| {
+                            r.get(0)
+                        })
                         .optional()?;
                     if exists.is_none() {
                         c.execute(
                             "INSERT INTO tower_sessions (id, data, expiry_date, user_id, guest_id)
                              VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![id_str, data, expiry_date, user_id, guest_id],
+                            params![key, data, expiry_date, user_id, guest_id],
                         )?;
                         return Ok(candidate);
                     }
@@ -172,7 +173,7 @@ impl SessionStore for Store {
                        expiry_date = excluded.expiry_date,
                        user_id = excluded.user_id,
                        guest_id = excluded.guest_id",
-                    params![id_str, data, expiry_date, user_id, guest_id],
+                    params![session_key(&id_str), data, expiry_date, user_id, guest_id],
                 )?;
                 store.grants().renewed(&id_str, expiry_date);
                 Ok(())

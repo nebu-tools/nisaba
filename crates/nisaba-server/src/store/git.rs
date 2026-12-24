@@ -2,7 +2,16 @@
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::{Store, StoreResult, now_secs};
+use super::{Place, Store, StoreResult, Vault, now_secs};
+
+/// The personal access token saved with a repository.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SavedToken {
+    None,
+    Ready(String),
+    /// Saved, but encrypted with a key this server does not have.
+    Unreadable,
+}
 
 /// One project's linked Git repository configuration.
 ///
@@ -15,7 +24,7 @@ pub struct ProjectGitRecord {
     pub repo_url: String,
     pub branch: String,
     pub subdir: Option<String>,
-    pub token: Option<String>,
+    pub token: SavedToken,
     pub last_commit: Option<String>,
     pub last_synced_at: Option<i64>,
     pub created_at: i64,
@@ -28,7 +37,7 @@ impl std::fmt::Debug for ProjectGitRecord {
             .field("repo_url", &self.repo_url)
             .field("branch", &self.branch)
             .field("subdir", &self.subdir)
-            .field("has_token", &self.token.is_some())
+            .field("has_token", &(self.token != SavedToken::None))
             .field("last_commit", &self.last_commit)
             .field("last_synced_at", &self.last_synced_at)
             .field("created_at", &self.created_at)
@@ -36,13 +45,27 @@ impl std::fmt::Debug for ProjectGitRecord {
     }
 }
 
-fn record(r: &Row<'_>) -> rusqlite::Result<ProjectGitRecord> {
+fn record(vault: &Vault, r: &Row<'_>) -> rusqlite::Result<ProjectGitRecord> {
+    let project_id: String = r.get(0)?;
+    let repo_url: String = r.get(1)?;
+    let token = match r.get::<_, Option<String>>(4)? {
+        None => SavedToken::None,
+        Some(sealed) => {
+            let place = Place::Git {
+                project: &project_id,
+                repo_url: &repo_url,
+            };
+            vault
+                .open(place, &sealed)
+                .map_or(SavedToken::Unreadable, SavedToken::Ready)
+        }
+    };
     Ok(ProjectGitRecord {
-        project_id: r.get(0)?,
-        repo_url: r.get(1)?,
+        project_id,
+        repo_url,
         branch: r.get(2)?,
         subdir: r.get(3)?,
-        token: r.get(4)?,
+        token,
         last_commit: r.get(5)?,
         last_synced_at: r.get(6)?,
         created_at: r.get(7)?,
@@ -57,7 +80,7 @@ impl Store {
                 "SELECT project_id, repo_url, branch, subdir, token, last_commit, last_synced_at, created_at
                  FROM project_git WHERE project_id = ?1",
                 [project_id],
-                record,
+                |r| record(self.vault(), r),
             )
             .optional()?)
         })
@@ -76,6 +99,11 @@ impl Store {
         last_synced_at: Option<i64>,
     ) -> StoreResult<ProjectGitRecord> {
         let now = now_secs();
+        let place = Place::Git {
+            project: project_id,
+            repo_url,
+        };
+        let token = token.map(|t| self.vault().seal(place, t)).transpose()?;
         self.write(|c| {
             c.execute(
                 "INSERT INTO project_git
@@ -103,9 +131,31 @@ impl Store {
                 "SELECT project_id, repo_url, branch, subdir, token, last_commit, last_synced_at, created_at
                  FROM project_git WHERE project_id = ?1",
                 [project_id],
-                record,
+                |r| record(self.vault(), r),
             )?;
             Ok(row)
+        })
+    }
+
+    /// Replaces the token of `project_id`, if it is still connected to
+    /// `repo_url`. Returns whether it was.
+    pub fn set_git_token(
+        &self,
+        project_id: &str,
+        repo_url: &str,
+        token: &str,
+    ) -> StoreResult<bool> {
+        let place = Place::Git {
+            project: project_id,
+            repo_url,
+        };
+        let sealed = self.vault().seal(place, token)?;
+        self.write(|c| {
+            let changed = c.execute(
+                "UPDATE project_git SET token = ?3 WHERE project_id = ?1 AND repo_url = ?2",
+                params![project_id, repo_url, sealed],
+            )?;
+            Ok(changed > 0)
         })
     }
 
@@ -179,7 +229,7 @@ mod tests {
         assert_eq!(rec.repo_url, "https://github.com/org/repo");
         assert_eq!(rec.branch, "main");
         assert_eq!(rec.subdir.as_deref(), Some("paper"));
-        assert_eq!(rec.token.as_deref(), Some("ghp_super_secret_token"));
+        assert!(rec.token == SavedToken::Ready("ghp_super_secret_token".into()));
         assert_eq!(rec.last_commit.as_deref(), Some("abc1234"));
         assert_eq!(rec.last_synced_at, None);
 

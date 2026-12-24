@@ -32,18 +32,33 @@ pub fn init_logs(format: LogFormat) {
     };
 }
 
+/// Opens the data directory, and says so when its key does not fit it.
+fn open_store(settings: &Settings) -> Result<Store, String> {
+    let store = Store::open_with(&settings.data, true, settings.secret_key_file.as_deref())
+        .map_err(|e| {
+            format!(
+                "cannot open the data directory {}: {e}",
+                settings.data.display()
+            )
+        })?;
+    let locked = store.locked_secrets().map_err(|e| e.to_string())?;
+    if locked > 0 {
+        tracing::warn!(
+            locked,
+            key_file = %settings.key_file().display(),
+            "saved tokens were encrypted with another key; put that key back, or enter the tokens again"
+        );
+    }
+    Ok(store)
+}
+
 /// Runs the server until it is told to stop.
 pub async fn serve(settings: Settings) -> Result<(), String> {
     let started = Instant::now();
     init_logs(settings.log_format);
     #[cfg(unix)]
     let _file_size = ignore_file_size_signal()?;
-    let store = Store::open(&settings.data).map_err(|e| {
-        format!(
-            "cannot open the data directory {}: {e}",
-            settings.data.display()
-        )
-    })?;
+    let store = open_store(&settings)?;
     let swept = store.sweep_assets().map_err(|e| e.to_string())?;
     if swept > 0 {
         tracing::info!(files = swept, "removed asset files no project holds");

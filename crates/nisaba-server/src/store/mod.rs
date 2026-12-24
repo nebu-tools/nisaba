@@ -7,6 +7,8 @@
 //! holds accounts, `tower_sessions`, share links, guest sessions, invitations,
 //! password resets, projects, memberships, checkpoints, assets, the first-run
 //! setup code, and each project's Loro update log and latest snapshot.
+//! `secret.key` is the key of the secrets in the database ([`vault`]), unless
+//! a setting names another file.
 //!
 //! The update log is written first: an update is committed with
 //! `synchronous = FULL` before the server acknowledges it, so an acknowledged
@@ -32,6 +34,7 @@ mod log;
 mod projects;
 mod sessions;
 mod share_links;
+mod vault;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,11 +47,13 @@ use crate::access::Grants;
 pub use accounts::{SessionInfo, Setup, new_id};
 pub use assets::is_hash;
 pub use checkpoints::{CheckpointInsert, StoredCheckpoint};
-pub use git::ProjectGitRecord;
+pub use git::{ProjectGitRecord, SavedToken};
 pub use invitations::{InvitationRefusal, ResetRefusal};
 pub use projects::Refusal;
 pub use sessions::{CREATED_AT_SESSION_KEY, GUEST_SESSION_KEY, USER_ID_SESSION_KEY};
 pub use share_links::ShareRefusal;
+pub use vault::default_key_file;
+use vault::{Place, Vault};
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS users (
@@ -92,7 +97,8 @@ CREATE TABLE IF NOT EXISTS share_links (
   label TEXT,
   created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  revoked_at INTEGER,
+  token_hash BLOB
 );
 CREATE INDEX IF NOT EXISTS share_links_project ON share_links(project_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS share_guests (
@@ -250,6 +256,7 @@ struct Inner {
     reader: Mutex<Connection>,
     dir: PathBuf,
     grants: Arc<Grants>,
+    vault: Vault,
     _lock: Option<std::fs::File>,
 }
 
@@ -281,31 +288,44 @@ pub fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// SHA-256 hash of a one-time invitation/reset token.
+/// SHA-256 hash of a random invitation, reset or share link token.
 fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
+}
+
+/// What the database holds in place of a session ID, the secret in the cookie:
+/// its hash, so that a copy of the database signs nobody in. IDs are random
+/// enough that a plain hash cannot be reversed. Open sockets keep the ID
+/// itself, in memory only.
+fn session_key(id: &str) -> String {
+    hex(&Sha256::digest(id.as_bytes()))
 }
 
 impl Store {
     /// Opens (creating if needed) the data directory at `dir` and locks it
     /// for this process.
     pub fn open(dir: &Path) -> StoreResult<Self> {
-        Self::open_with(dir, true)
+        Self::open_with(dir, true, None)
     }
 
     /// Opens the data directory without taking its lock, for a tool that
     /// works beside a running server (`nisaba setup`) and for tests.
     pub fn open_shared(dir: &Path) -> StoreResult<Self> {
-        Self::open_with(dir, false)
+        Self::open_with(dir, false, None)
     }
 
-    fn open_with(dir: &Path, exclusive: bool) -> StoreResult<Self> {
+    /// Opens the data directory, locked for this process when `exclusive`,
+    /// with the key in `key_file`, or else the one in the data directory.
+    pub fn open_with(dir: &Path, exclusive: bool, key_file: Option<&Path>) -> StoreResult<Self> {
         for sub in ["assets", "fonts", "git", "packages", "projects"] {
             std::fs::create_dir_all(dir.join(sub))?;
         }
         let lock = if exclusive { Some(lock(dir)?) } else { None };
+        let vault = Vault::load(dir, key_file)?;
         let path = dir.join("nisaba.db");
         let writer = Connection::open(&path)?;
+        let new: bool =
+            writer.query_row("SELECT count(*) = 0 FROM sqlite_schema", [], |r| r.get(0))?;
         writer.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; \
              PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
@@ -313,6 +333,13 @@ impl Store {
         writer.execute_batch(SCHEMA)?;
         migrate_projects_columns(&writer)?;
         migrate_checkpoints_snapshot_id(&writer)?;
+        migrate_share_links_token_hash(&writer)?;
+        if new {
+            writer.pragma_update(None, "user_version", SECRETS_SCRUBBED)?;
+        } else if exclusive {
+            // Not beside a running server: an older one still reads plain tokens.
+            seal_secrets(&writer, &vault)?;
+        }
         let reader = Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -324,6 +351,7 @@ impl Store {
                 reader: Mutex::new(reader),
                 dir: dir.to_owned(),
                 grants: Arc::default(),
+                vault,
                 _lock: lock,
             }),
         })
@@ -363,6 +391,39 @@ impl Store {
         self.read(|c| {
             c.query_row("SELECT count(*) FROM settings", [], |_| Ok(()))
                 .map_err(Into::into)
+        })
+    }
+
+    fn vault(&self) -> &Vault {
+        &self.inner.vault
+    }
+
+    /// How many saved secrets the present key does not open: Git tokens, and
+    /// share links in use.
+    pub fn locked_secrets(&self) -> StoreResult<usize> {
+        self.read(|c| {
+            let mut git = c.prepare(
+                "SELECT project_id, repo_url, token FROM project_git WHERE token IS NOT NULL",
+            )?;
+            let mut links =
+                c.prepare("SELECT id, token FROM share_links WHERE revoked_at IS NULL")?;
+            let mut locked = 0;
+            let mut rows = git.query([])?;
+            while let Some(r) = rows.next()? {
+                let (project, repo_url): (String, String) = (r.get(0)?, r.get(1)?);
+                let place = Place::Git {
+                    project: &project,
+                    repo_url: &repo_url,
+                };
+                locked += usize::from(self.vault().open(place, &r.get::<_, String>(2)?).is_none());
+            }
+            let mut rows = links.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let place = Place::ShareLink { id: &id };
+                locked += usize::from(self.vault().open(place, &r.get::<_, String>(1)?).is_none());
+            }
+            Ok(locked)
         })
     }
 
@@ -439,6 +500,76 @@ fn migrate_checkpoints_snapshot_id(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+fn migrate_share_links_token_hash(conn: &Connection) -> StoreResult<()> {
+    if !table_has_column(conn, "share_links", "token_hash")? {
+        conn.execute_batch("ALTER TABLE share_links ADD COLUMN token_hash BLOB;")?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS share_links_token_hash ON share_links(token_hash);",
+    )?;
+    Ok(())
+}
+
+/// `user_version` once every secret in the database is sealed.
+const SECRETS_SEALED: i64 = 1;
+/// `user_version` once the file holds no remains of the plain secrets either.
+const SECRETS_SCRUBBED: i64 = 2;
+
+/// Seals the tokens a server before this one stored as plain text and ends
+/// the sessions it stored under their plain IDs, then
+/// rewrites the database so that no free page keeps them. A rewrite that
+/// fails, on a full disk for example, is tried again at the next start.
+fn seal_secrets(conn: &Connection, vault: &Vault) -> StoreResult<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version >= SECRETS_SCRUBBED {
+        return Ok(());
+    }
+    if version < SECRETS_SEALED {
+        let tx = conn.unchecked_transaction()?;
+        let git: Vec<(String, String, String)> = tx
+            .prepare("SELECT project_id, repo_url, token FROM project_git WHERE token IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (project, repo_url, token) in &git {
+            let sealed = vault.seal(Place::Git { project, repo_url }, token)?;
+            tx.execute(
+                "UPDATE project_git SET token = ?2 WHERE project_id = ?1",
+                rusqlite::params![project, sealed],
+            )?;
+        }
+        let links: Vec<(String, String)> = tx
+            .prepare("SELECT id, token FROM share_links")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, token) in &links {
+            let sealed = vault.seal(Place::ShareLink { id }, token)?;
+            tx.execute(
+                "UPDATE share_links SET token = ?2, token_hash = ?3 WHERE id = ?1",
+                rusqlite::params![id, sealed, token_hash(token)],
+            )?;
+        }
+        // Sessions were stored under their plain IDs. People sign in again.
+        tx.execute_batch("DELETE FROM share_guests; DELETE FROM tower_sessions;")?;
+        tx.pragma_update(None, "user_version", SECRETS_SEALED)?;
+        tx.commit()?;
+    }
+    let scrubbed = (|| -> rusqlite::Result<bool> {
+        conn.execute_batch("VACUUM;")?;
+        let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(!busy)
+    })();
+    match scrubbed {
+        Ok(true) => conn.pragma_update(None, "user_version", SECRETS_SCRUBBED)?,
+        Ok(false) => tracing::warn!(
+            "the database is in use; the next start clears the remains of unencrypted tokens"
+        ),
+        Err(e) => tracing::warn!(
+            "cannot rewrite the database to clear the remains of unencrypted tokens, the next start tries again: {e}"
+        ),
+    }
+    Ok(())
+}
+
 #[must_use]
 pub fn new_epoch() -> String {
     format!("{:032x}", rand::random::<u128>())
@@ -473,6 +604,128 @@ fn lock(dir: &Path) -> StoreResult<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GIT_TOKEN: &str = "ghp_plain_in_the_old_database";
+    const SESSION: &str = "plain-session-id-in-the-old-database";
+    const LINK_TOKEN: &str = "sharelinkplainintheolddatabase";
+
+    /// Every byte the database's files hold.
+    fn bytes_of(dir: &Path) -> Vec<u8> {
+        ["nisaba.db", "nisaba.db-wal"]
+            .iter()
+            .flat_map(|f| std::fs::read(dir.join(f)).unwrap_or_default())
+            .collect()
+    }
+
+    fn holds(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+
+    /// A data directory as the server before sealed secrets left it.
+    fn old_database(dir: &Path) {
+        let conn = Connection::open(dir.join("nisaba.db")).unwrap();
+        conn.execute_batch(&SCHEMA.replace(
+            "revoked_at INTEGER,\n  token_hash BLOB",
+            "revoked_at INTEGER",
+        ))
+        .unwrap();
+        assert!(!table_has_column(&conn, "share_links", "token_hash").unwrap());
+        conn.execute_batch(&format!(
+            "INSERT INTO users VALUES ('u','u@example.org','U','x',1,0);
+             INSERT INTO projects VALUES ('p','Paper',0,0,'e','main.typ',NULL);
+             INSERT INTO project_git VALUES
+               ('p','https://github.com/o/r','main',NULL,'{GIT_TOKEN}',NULL,NULL,0);
+             INSERT INTO share_links VALUES ('l','p','{LINK_TOKEN}','viewer',NULL,'u',0,NULL);
+             INSERT INTO tower_sessions VALUES ('{SESSION}', x'7b7d', 99999999999, 'u', NULL);
+             INSERT INTO settings VALUES ('gone', '{GIT_TOKEN}-in-a-free-page');
+             DELETE FROM settings;"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn plain_tokens_of_an_old_database_are_sealed_and_leave_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        old_database(dir.path());
+        assert!(holds(&bytes_of(dir.path()), GIT_TOKEN));
+
+        // A tool beside a running old server changes nothing it reads.
+        drop(Store::open_shared(dir.path()).unwrap());
+        assert!(holds(&bytes_of(dir.path()), LINK_TOKEN));
+
+        for _ in 0..2 {
+            let store = Store::open(dir.path()).unwrap();
+            let bytes = bytes_of(dir.path());
+            for plain in [GIT_TOKEN, LINK_TOKEN, SESSION] {
+                assert!(!holds(&bytes, plain), "{plain}");
+            }
+            assert!(store.session(SESSION).unwrap().is_none());
+            let git = store.get_project_git("p").unwrap().unwrap();
+            assert!(git.token == SavedToken::Ready(GIT_TOKEN.into()));
+            assert!(store.share_link_info(LINK_TOKEN).unwrap().is_some());
+            let links = store.list_share_links("p").unwrap();
+            assert_eq!(links[0].token.as_deref(), Some(LINK_TOKEN));
+            assert_eq!(store.locked_secrets().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_session_id_is_never_written_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let user = crate::api::User {
+            id: "u".into(),
+            email: "u@example.org".into(),
+            name: "U".into(),
+            is_admin: true,
+            has_password: true,
+        };
+        store.create_account(&user, "x").unwrap().unwrap();
+        store.create_project("p", "P", "u").unwrap();
+        store
+            .create_share_link("p", crate::api::ShareRole::Viewer, None, "u", LINK_TOKEN)
+            .unwrap();
+        store.create_session(SESSION, "u").unwrap();
+        store
+            .join_share_link(LINK_TOKEN, "g", "Guest", SESSION)
+            .unwrap()
+            .unwrap();
+        assert!(!holds(&bytes_of(dir.path()), SESSION));
+        assert!(store.session(SESSION).unwrap().is_some());
+        // What a copy of the database shows does not work as a session ID.
+        assert!(store.session(&session_key(SESSION)).unwrap().is_none());
+        assert!(store.grant(SESSION, "p").unwrap().is_ok());
+        assert!(store.grant_guest(SESSION, "g", "p", None).unwrap().is_ok());
+        store.delete_session(SESSION).unwrap();
+        assert!(store.session(SESSION).unwrap().is_none());
+    }
+
+    #[test]
+    fn without_the_old_key_links_still_work_and_a_token_can_be_entered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        old_database(dir.path());
+        drop(Store::open(dir.path()).unwrap());
+        std::fs::remove_file(default_key_file(dir.path())).unwrap();
+
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.locked_secrets().unwrap(), 2);
+        let git = store.get_project_git("p").unwrap().unwrap();
+        assert!(git.token == SavedToken::Unreadable);
+        assert!(store.share_link_info(LINK_TOKEN).unwrap().is_some());
+        assert_eq!(store.list_share_links("p").unwrap()[0].token, None);
+
+        assert!(
+            !store
+                .set_git_token("p", "https://github.com/o/other", "new")
+                .unwrap()
+        );
+        assert!(store.set_git_token("p", &git.repo_url, "new").unwrap());
+        let git = store.get_project_git("p").unwrap().unwrap();
+        assert!(git.token == SavedToken::Ready("new".into()));
+        assert_eq!(store.locked_secrets().unwrap(), 1);
+    }
 
     #[test]
     fn a_data_directory_has_one_server() {

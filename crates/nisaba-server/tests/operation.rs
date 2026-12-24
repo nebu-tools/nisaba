@@ -313,6 +313,15 @@ async fn stopping_finishes_the_writes_it_has() {
             .unwrap();
         peer.acked = peer.doc.oplog_vv();
     }
+    // Stop in the middle: some updates are acknowledged, others wait.
+    let mut acked = loop {
+        let next = tokio::time::timeout(Duration::from_secs(10), peer.ws.next());
+        if let Message::Binary(bytes) = next.await.unwrap().unwrap().unwrap()
+            && let Ok(Frame::Ack(vv)) = Frame::decode(&bytes, PART)
+        {
+            break VersionVector::decode(&vv).unwrap();
+        }
+    };
     let pid = server.child.id().to_string();
     assert!(
         Command::new("kill")
@@ -321,7 +330,6 @@ async fn stopping_finishes_the_writes_it_has() {
             .unwrap()
             .success()
     );
-    let mut acked = VersionVector::default();
     let code = loop {
         match tokio::time::timeout(Duration::from_secs(10), peer.ws.next())
             .await

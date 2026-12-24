@@ -377,6 +377,18 @@ export type GitStatus = {
   last_synced_at?: number | null
   repo_url?: string | null
   subdir?: string | null
+  /**
+   * The saved token was encrypted with a key this server does not have,
+   * so an owner has to enter one again.
+   */
+  token_unreadable?: boolean
+}
+
+/**
+ * `PUT /api/projects/{project}/git/token`: replaces the saved access token.
+ */
+export type GitTokenRequest = {
+  token: string
 }
 
 /**
@@ -739,7 +751,11 @@ export type ShareLink = {
   id: string
   label?: string | null
   role: ShareRole
-  token: string
+  /**
+   * The end of the link's address. Missing when it was saved with a key
+   * this server no longer has; the link itself still works.
+   */
+  token?: string | null
 }
 
 /**
@@ -1586,6 +1602,18 @@ export interface Routes {
     errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "project_replaced" | "payload_too_large" | "project_full" | "internal" | "try_again" | "storage_full"
   }
   /**
+   * Checks a new access token with the connected repository and saves it in place of the old one.
+   */
+  git_token_update: {
+    method: "PUT"
+    path: "/api/projects/{project}/git/token"
+    auth: "owner"
+    query: never
+    body: GitTokenRequest
+    reply: { 200: GitStatus }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "payload_too_large" | "internal" | "git_failed" | "storage_full"
+  }
+  /**
    * Replaces an existing project's document from a `.zip` archive after saving a pre-import checkpoint.
    */
   project_replace_import: {
@@ -1859,6 +1887,7 @@ export const ROUTES = {
   git_pull: { method: "POST", path: "/api/projects/{project}/git/pull" },
   git_push: { method: "POST", path: "/api/projects/{project}/git/push" },
   git_reconcile: { method: "POST", path: "/api/projects/{project}/git/reconcile" },
+  git_token_update: { method: "PUT", path: "/api/projects/{project}/git/token" },
   project_replace_import: { method: "POST", path: "/api/projects/{project}/import" },
   invitations_list: { method: "GET", path: "/api/projects/{project}/invitations" },
   invitation_create: { method: "POST", path: "/api/projects/{project}/invitations" },

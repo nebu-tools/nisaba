@@ -926,11 +926,28 @@
               "string",
               "null"
             ]
+          },
+          "token_unreadable": {
+            "description": "The saved token was encrypted with a key this server does not have,\nso an owner has to enter one again.",
+            "type": "boolean"
           }
         },
         "required": [
           "connected",
           "has_token"
+        ],
+        "type": "object"
+      },
+      "GitTokenRequest": {
+        "additionalProperties": false,
+        "description": "`PUT /api/projects/{project}/git/token`: replaces the saved access token.",
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
         ],
         "type": "object"
       },
@@ -1670,12 +1687,15 @@
             "$ref": "#/components/schemas/ShareRole"
           },
           "token": {
-            "type": "string"
+            "description": "The end of the link's address. Missing when it was saved with a key\nthis server no longer has; the link itself still works.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "id",
-          "token",
           "role",
           "created_at",
           "guest_count"
@@ -6426,6 +6446,160 @@
         ],
         "summary": "Creates a safety checkpoint and applies per-file Git conflict resolutions.",
         "x-nisaba-auth": "editor"
+      }
+    },
+    "/api/projects/{project}/git/token": {
+      "put": {
+        "operationId": "git_token_update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "token": "github_pat_example"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/GitTokenRequest"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin",
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Gateway",
+            "x-nisaba-error-codes": [
+              "git_failed"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient Storage",
+            "x-nisaba-error-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Checks a new access token with the connected repository and saves it in place of the old one.",
+        "x-nisaba-auth": "owner"
       }
     },
     "/api/projects/{project}/import": {

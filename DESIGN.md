@@ -36,6 +36,7 @@ The data directory (`--data`, default `nisaba-data`) holds:
 ```text
 DATA/
   nisaba.db                 SQLite (WAL, synchronous=FULL, foreign_keys=ON)
+  secret.key                Key of the encrypted Git and share link tokens (never in a backup)
   nisaba.lock               exclusive single-process lock
   assets/<ab>/<hash>        content-addressed immutable project assets (SHA-256)
   fonts/                    administrator-installed fonts
@@ -58,6 +59,7 @@ Every project mirrors its live files (in `View::Written` plus binary assets) to 
 - Projects linked to a host folder (`disk_path`, validated strictly inside `--projects-root` / `NISABA_PROJECTS_ROOT`, e.g., `/papers/my-paper` in Docker) materialize directly into that folder.
 - Manifests in `DATA/projects/.manifests/{project_id}.json` live outside linked git repositories and record the last-materialized SHA-256 per file. Deletions in Nisaba prune only Nisaba-managed files, leaving untracked host files untouched.
 - External edits on disk are detected and classified as `added_on_disk`, `modified_on_disk`, `modified_in_both`, or `deleted_on_disk`, and resolved explicitly through the reconcile API.
+- GitHub sync never overwrites work silently. The first pull reports each file that differs as a conflict, except where Nisaba still holds the untouched starter. A push is refused until the newest remote commit has been merged into the project.
 
 ## Collaboration, auth, and access control
 

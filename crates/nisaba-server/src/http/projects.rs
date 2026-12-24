@@ -69,8 +69,6 @@ pub async fn list(
     Ok(axum::Json(enriched).into_response())
 }
 
-const STARTER: &str = "= Untitled\n\nStart writing here.\n";
-
 #[expect(
     clippy::too_many_lines,
     reason = "validates files, entrypoint, disk_path, and materializes"
@@ -165,7 +163,7 @@ pub async fn create(
     if files.is_empty() {
         files.push(NewFile::Text {
             path: entrypoint.clone(),
-            text: STARTER.into(),
+            text: project::STARTER.into(),
         });
     }
     let update = project::add_files(None, files).map_err(Fail::internal)?;
@@ -316,6 +314,12 @@ pub async fn delete(
     app.store_ref().delete_project(&project)?;
     app.git_locks().remove(&project);
     app.rooms().evict(&project).await;
+    let data = app.store_ref().dir().to_owned();
+    let id = project.clone();
+    // After the room is gone, or it could write the files once more.
+    tokio::task::spawn_blocking(move || workspace_disk::remove_project_files(&data, &id))
+        .await
+        .map_err(Fail::internal)?;
     tracing::info!(project, user = %caller.user.id, "project deleted");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -359,7 +363,7 @@ fn member_refusal(refusal: Refusal) -> Fail {
     match refusal {
         Refusal::LastOwner => Fail::new(
             ErrorCode::LastOwner,
-            "the project needs an owner; make another member an owner first",
+            "The project needs an owner. Make another member an owner first, or delete the project.",
         ),
         _ => Fail::not_found("member"),
     }

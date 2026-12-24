@@ -116,6 +116,127 @@ fn push_external_commit(bare: &Path, message: &str, writes: &[(&str, &str)], del
     git(&["push", "origin", "HEAD:main"], Some(work.path()));
 }
 
+/// Resolves every conflict of `pull` with the version from the repository.
+async fn take_github_side(
+    client: &reqwest::Client,
+    base: &str,
+    project: &str,
+    pull: &Value,
+) -> Value {
+    let resolutions: Vec<Value> = pull["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| json!({"path": c["path"], "action": "use_disk"}))
+        .collect();
+    let res = client
+        .post(format!("{base}/api/projects/{project}/git/reconcile"))
+        .json(&json!({"resolutions": resolutions}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    res.json().await.unwrap()
+}
+
+async fn post(client: &reqwest::Client, url: String, body: Value) -> (u16, Value) {
+    let res = client.post(url).json(&body).send().await.unwrap();
+    (res.status().as_u16(), res.json().await.unwrap())
+}
+
+fn show(bare: &Path, spec: &str) -> String {
+    git(&["--git-dir", bare.to_str().unwrap(), "show", spec], None)
+}
+
+#[tokio::test]
+async fn push_never_overwrites_commits_the_project_has_not_merged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_tmp, remote, repo_url) = init_bare_with_files(&[("main.typ", "= From GitHub\n")]);
+    let srv = InProcess::start_with_local_git(dir.path()).await;
+    let base = &srv.base;
+    let (owner, cookie) = sign_up(base).await;
+    let project = new_project(&owner, base).await;
+    let git_url = format!("{base}/api/projects/{project}/git");
+    let message = json!({"message": "Push"});
+
+    // Right after connecting nothing has been merged.
+    let (status, _) = post(&owner, git_url.clone(), json!({"repo_url": repo_url})).await;
+    assert_eq!(status, 200);
+    let (status, body) = post(&owner, format!("{git_url}/push"), message.clone()).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("git_behind")),
+        "{body}"
+    );
+    assert_eq!(show(&remote, "main:main.typ"), "= From GitHub\n");
+
+    // A pull that stops at a conflict moves the clone, but merges nothing.
+    let (_, pull) = post(&owner, format!("{git_url}/pull"), json!({})).await;
+    take_github_side(&owner, base, &project, &pull).await;
+    push_external_commit(&remote, "External", &[("main.typ", "= External\n")], &[]);
+    let mut peer = Peer::connect(base, &cookie, &project, 7).await;
+    peer.type_text("\nLocal.\n").await;
+    peer.saved().await;
+    let (_, pull) = post(&owner, format!("{git_url}/pull"), json!({})).await;
+    assert_eq!(pull["conflicts"].as_array().unwrap().len(), 1);
+    let (status, body) = post(&owner, format!("{git_url}/push"), message.clone()).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (409, &json!("git_behind")),
+        "{body}"
+    );
+    assert_eq!(show(&remote, "main:main.typ"), "= External\n");
+
+    // Deciding the conflict opens the way again.
+    let keep = json!({"resolutions": [{"path": "main.typ", "action": "keep_nisaba"}]});
+    assert_eq!(
+        post(&owner, format!("{git_url}/reconcile"), keep).await.0,
+        200
+    );
+    let (status, body) = post(&owner, format!("{git_url}/push"), message).await;
+    assert_eq!((status, &body["pushed"]), (200, &json!(true)), "{body}");
+    assert!(show(&remote, "main:main.typ").contains("Local."));
+}
+
+/// `.git/config` can name programs that git runs, so a project file must never land there.
+#[tokio::test]
+async fn project_files_never_reach_git_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("owned");
+    let (_tmp, remote, repo_url) = init_bare_with_files(&[("main.typ", "= Paper\n")]);
+    let srv = InProcess::start_with_local_git(dir.path()).await;
+    let base = &srv.base;
+    let (owner, _) = sign_up(base).await;
+    let evil = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = \"touch {}; false\"\n[remote \"origin\"]\n\turl = {repo_url}\n",
+        marker.display()
+    );
+    let project = project_with(
+        &owner,
+        base,
+        json!([
+            {"path": "main.typ", "text": "= Paper\n"},
+            {"path": ".git/config", "text": evil},
+            {"path": "sub/.GIT/config", "text": "x"},
+            {"path": "target/notes.typ", "text": "x"},
+        ]),
+    )
+    .await;
+    let git_url = format!("{base}/api/projects/{project}/git");
+    let (_, status) = post(&owner, git_url.clone(), json!({"repo_url": repo_url})).await;
+    assert_eq!(status["in_sync"], true, "{status}");
+    post(&owner, format!("{git_url}/pull"), json!({})).await;
+    push_external_commit(&remote, "More", &[("b.typ", "b")], &[]);
+    post(&owner, format!("{git_url}/pull"), json!({})).await;
+    let (code, push) = post(&owner, format!("{git_url}/push"), json!({"message": "x"})).await;
+    assert_eq!(code, 200, "{push}");
+    assert!(!marker.exists(), "git ran a program from a project file");
+    let clone = dir.path().join("git").join(&project);
+    let config = std::fs::read_to_string(clone.join(".git/config")).unwrap();
+    assert!(!config.contains("fsmonitor"), "{config}");
+    assert!(!clone.join("sub").exists());
+}
+
 #[tokio::test]
 async fn production_binary_rejects_local_file_and_unsafe_git_inputs() {
     let dir = tempfile::tempdir().unwrap();
@@ -252,9 +373,17 @@ async fn two_way_sync_roundtrip_clean_merge_conflict_and_reconcile() {
         .json()
         .await
         .unwrap();
-    assert_eq!(pull1["conflicts"].as_array().unwrap().len(), 0);
-    assert_eq!(pull1["applied"], 2);
-    assert!(pull1["checkpoint_id"].as_str().is_some());
+    // The project already has its own main.typ, so the first pull asks instead of replacing it.
+    assert_eq!(pull1["applied"], 0);
+    assert_eq!(pull1["conflicts"].as_array().unwrap().len(), 2, "{pull1}");
+    assert!(
+        main_text(&owner, base, &project)
+            .await
+            .contains("Tide pools")
+    );
+    let first = take_github_side(&owner, base, &project, &pull1).await;
+    assert_eq!(first["applied"], 2);
+    assert!(first["checkpoint_id"].as_str().is_some());
     assert_eq!(
         main_text(&owner, base, &project).await,
         "= Paper V1\n\nIntro paragraph.\n"
@@ -626,7 +755,8 @@ async fn subdir_sync_scopes_to_subdirectory_without_touching_root_files() {
         .json()
         .await
         .unwrap();
-    assert_eq!(pull["conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(pull["conflicts"].as_array().unwrap().len(), 1, "{pull}");
+    take_github_side(&owner, base, &project, &pull).await;
     let files: Vec<Value> = owner
         .get(format!("{base}/api/projects/{project}/files"))
         .send()
@@ -832,15 +962,22 @@ async fn authorization_checks_for_guests_viewers_commenters_and_editors() {
             .status(),
         403
     );
+    let git_url = format!("{base}/api/projects/{project}/git");
+    let (code, pull) = post(&editor, format!("{git_url}/pull"), json!({})).await;
+    assert_eq!(code, 200, "{pull}");
+    // Leaving a file out would count it as merged without anybody deciding.
+    let (code, body) = post(
+        &editor,
+        format!("{git_url}/reconcile"),
+        json!({"resolutions": []}),
+    )
+    .await;
     assert_eq!(
-        editor
-            .post(format!("{base}/api/projects/{project}/git/pull"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
+        (code, &body["code"]),
+        (400, &json!("invalid_field")),
+        "{body}"
     );
+    take_github_side(&editor, base, &project, &pull).await;
     assert_eq!(
         editor
             .post(format!("{base}/api/projects/{project}/git/push"))
@@ -861,4 +998,72 @@ async fn authorization_checks_for_guests_viewers_commenters_and_editors() {
             .status(),
         200
     );
+}
+
+/// An owner replaces the saved token without disconnecting; after the server
+/// lost its key, sync says so until a token is entered again.
+#[tokio::test]
+async fn a_saved_token_can_be_replaced_and_a_lost_key_is_explained() {
+    let (_tmp, _bare, url) = init_bare_with_files(&[("main.typ", "Hello")]);
+    let dir = tempfile::tempdir().unwrap();
+    let project;
+    {
+        let server = InProcess::start_with_local_git(dir.path()).await;
+        let (client, _) = sign_up(&server.base).await;
+        project = project_of(&client, &server.base, "Hello").await;
+        let git = format!("{}/api/projects/{project}/git", server.base);
+        let put = |token: &str| {
+            client
+                .put(format!("{git}/token"))
+                .json(&json!({ "token": token }))
+                .send()
+        };
+        assert_eq!(put("first").await.unwrap().status(), 404);
+        let res = client
+            .post(&git)
+            .json(&json!({"repo_url": url, "token": "first"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        for bad in ["", "two words"] {
+            assert_eq!(put(bad).await.unwrap().status(), 400, "{bad}");
+        }
+        let text = put("second").await.unwrap().text().await.unwrap();
+        assert!(!text.contains("second"), "{text}");
+        let status: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(status["has_token"], true);
+        assert_eq!(status["token_unreadable"], false);
+    }
+    {
+        use nisaba_server::store::{SavedToken, Store, default_key_file};
+        let store = Store::open_shared(dir.path()).unwrap();
+        let saved = store.get_project_git(&project).unwrap().unwrap();
+        assert!(saved.token == SavedToken::Ready("second".into()));
+        std::fs::remove_file(default_key_file(dir.path())).unwrap();
+    }
+    let copy = tempfile::tempdir().unwrap();
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("nisaba.db")).unwrap();
+        conn.execute("VACUUM INTO ?1", [copy.path().join("nisaba.db").to_str()])
+            .unwrap();
+    }
+    let server = InProcess::start_with_local_git(copy.path()).await;
+    let (client, _) = log_in(&server.base).await;
+    let git = format!("{}/api/projects/{project}/git", server.base);
+    let status: Value = client.get(&git).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["token_unreadable"], true);
+    let res = client.post(format!("{git}/pull")).send().await.unwrap();
+    assert!(!res.status().is_success());
+    let text = res.text().await.unwrap();
+    assert!(text.contains("enter a token again"), "{text}");
+    let res = client
+        .put(format!("{git}/token"))
+        .json(&json!({"token": "third"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = client.post(format!("{git}/pull")).send().await.unwrap();
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
 }

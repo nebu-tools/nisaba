@@ -373,6 +373,7 @@ describe("people and disk", () => {
           repo_url: "https://github.com/owner/repo",
           branch: "main",
           has_token: true,
+          token_unreadable: false,
           last_commit: "1234567890abcdef",
           last_synced_at: 1700000000,
           in_sync: true,
@@ -399,6 +400,29 @@ describe("people and disk", () => {
       expect(s.model.choices).toEqual({ "refs.bib": "use_disk" })
       s.send({ _tag: "Chose", path: "main.typ", action: "keep_nisaba" })
       expect(s.model.choices).toEqual({ "refs.bib": "use_disk", "main.typ": "keep_nisaba" })
+    }).pipe(Effect.scoped, Effect.runPromise))
+  it("asks an owner for the token again when the server's key changed", () =>
+    Effect.gen(function* () {
+      const connected = { connected: true, repo_url: "https://github.com/o/r", branch: "main", has_token: true, changes: [] }
+      for (const role of ["owner", "editor"] as const) {
+        const s = yield* HtmlScene.make(GitSyncModal, { project: { id: "p1", name: "Paper", role, entrypoint: "main.typ" } as never })
+        s.resolve(s.pending[0]!.command as never, { _tag: "Loaded", status: { ...connected, token_unreadable: true } } as never)
+        s.expect(HtmlLocator.role("button", { name: "Pull from GitHub" })).toBeDisabled()
+        const save = HtmlLocator.role("button", { name: "Save token" })
+        if (role === "editor") {
+          s.expect(save).toBeAbsent()
+          continue
+        }
+        s.expect(save).toExist()
+        const field = HtmlLocator.label("GitHub personal access token")
+        s.type(field, " ghp_new ").click(save)
+        expect(s.pending[0]!.command).toMatchObject({ args: { project: "p1", token: "ghp_new" } })
+        s.resolve(s.pending[0]!.command as never, { _tag: "SavedToken", status: { ...connected, token_unreadable: false } } as never)
+        s.expect(field).toBeAbsent()
+        s.expect(save).toBeAbsent()
+        s.expect(HtmlLocator.role("button", { name: "Replace token" })).toExist()
+        s.resolve(s.pending[0]!.command as never, Component.noop as never)
+      }
     }).pipe(Effect.scoped, Effect.runPromise))
   it("offers Appearance to everyone", () => {
     for (const role of ["owner", "editor", "commenter", "viewer"] as const)

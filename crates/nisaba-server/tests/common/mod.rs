@@ -174,6 +174,13 @@ pub fn cookie_of(res: &reqwest::Response) -> String {
         .to_owned()
 }
 
+/// What the database holds for the session of `cookie`.
+pub fn session_row(cookie: &str) -> String {
+    use sha2::Digest as _;
+    let id = cookie.split_once('=').unwrap().1;
+    nisaba_server::store::hex(&sha2::Sha256::digest(id.as_bytes()))
+}
+
 pub const PASSWORD: &str = "correct horse";
 
 /// Makes an account in a data directory, as `nisaba setup` or an

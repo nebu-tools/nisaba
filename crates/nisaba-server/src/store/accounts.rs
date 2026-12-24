@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
-use super::{Store, StoreError, StoreResult, hex, now_secs};
+use super::{Store, StoreError, StoreResult, hex, now_secs, session_key};
 use crate::access::Grant;
 use crate::api::User;
 use crate::limits::{SESSION_MAX_AGE, SESSION_RENEW_EVERY, SESSION_TTL};
@@ -186,7 +186,7 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM tower_sessions WHERE user_id = ?1 AND id != ?2",
-                params![user_id, keep_session_id],
+                params![user_id, session_key(keep_session_id)],
             )?;
             tx.commit()?;
             self.grants()
@@ -300,7 +300,7 @@ impl Store {
             c.execute(
                 "INSERT INTO tower_sessions (id, data, expiry_date, user_id, guest_id)
                  VALUES (?1, ?2, ?3, ?4, NULL)",
-                params![session_id, raw, info.expires_at, user_id],
+                params![session_key(session_id), raw, info.expires_at, user_id],
             )?;
             Ok(info)
         })
@@ -314,7 +314,7 @@ impl Store {
                         s.data, s.expiry_date
                  FROM tower_sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.id = ?1 AND s.expiry_date > ?2",
-                params![session_id, now_secs()],
+                params![session_key(session_id), now_secs()],
                 |r| {
                     let data: Vec<u8> = r.get(5)?;
                     let expires_at: i64 = r.get(6)?;
@@ -346,7 +346,7 @@ impl Store {
         self.write(|c| {
             let changed = c.execute(
                 "UPDATE tower_sessions SET expiry_date = ?2 WHERE id = ?1 AND expiry_date > ?3",
-                params![session_id, end, now],
+                params![session_key(session_id), end, now],
             )?;
             if changed == 0 {
                 return Ok(None);
@@ -377,7 +377,7 @@ impl Store {
                      LEFT JOIN members m ON m.user_id = u.id AND m.project_id = ?3
                      LEFT JOIN projects p ON p.id = m.project_id
                      WHERE s.id = ?1 AND s.expiry_date > ?2",
-                    params![session_id, now_secs(), project],
+                    params![session_key(session_id), now_secs(), project],
                     |r| {
                         Ok((
                             user(r)?,
@@ -428,7 +428,7 @@ impl Store {
                      JOIN projects p ON p.id = g.project_id
                      JOIN tower_sessions ts ON ts.id = ?1 AND ts.expiry_date > ?4
                      WHERE g.id = ?2 AND g.project_id = ?3 AND s.revoked_at IS NULL",
-                    params![session_id, guest_id, project, now_secs()],
+                    params![session_key(session_id), guest_id, project, now_secs()],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -608,7 +608,7 @@ mod tests {
             .unwrap()
             .unwrap();
         store.create_project("p", "P", "a").unwrap();
-        let link = store
+        store
             .create_share_link("p", crate::api::ShareRole::Viewer, None, "a", "tok123")
             .unwrap();
 
@@ -617,7 +617,7 @@ mod tests {
             .upsert_tower_session("active-sess", b"{}", now_secs() + 3600, None, Some("g-ok"))
             .unwrap();
         store
-            .join_share_link(&link.token, "g-ok", "Active Guest", "active-sess")
+            .join_share_link("tok123", "g-ok", "Active Guest", "active-sess")
             .unwrap()
             .unwrap();
 
@@ -626,7 +626,7 @@ mod tests {
             .upsert_tower_session("expired-sess", b"{}", now_secs() - 10, None, Some("g-old"))
             .unwrap();
         store
-            .join_share_link(&link.token, "g-old", "Expired Guest", "expired-sess")
+            .join_share_link("tok123", "g-old", "Expired Guest", "expired-sess")
             .unwrap()
             .unwrap();
 

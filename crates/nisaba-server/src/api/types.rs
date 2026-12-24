@@ -422,7 +422,10 @@ pub struct NewShareLink {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ShareLink {
     pub id: String,
-    pub token: String,
+    /// The end of the link's address. Missing when it was saved with a key
+    /// this server no longer has; the link itself still works.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub token: Option<String>,
     pub role: ShareRole,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub label: Option<String>,
@@ -506,6 +509,10 @@ pub struct GitStatus {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub subdir: Option<String>,
     pub has_token: bool,
+    /// The saved token was encrypted with a key this server does not have,
+    /// so an owner has to enter one again.
+    #[serde(default)]
+    pub token_unreadable: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -514,6 +521,13 @@ pub struct GitStatus {
     pub in_sync: Option<bool>,
     #[serde(default)]
     pub changes: Vec<DiskFileChange>,
+}
+
+/// `PUT /api/projects/{project}/git/token`: replaces the saved access token.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitTokenRequest {
+    pub token: String,
 }
 
 /// `POST /api/projects/{project}/git`: connects a project to a GitHub repository.

@@ -3,7 +3,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::sessions::GUEST_SESSION_KEY;
-use super::{Store, StoreResult, new_id, now_secs};
+use super::{Place, Store, StoreResult, new_id, now_secs, session_key, token_hash};
 use crate::api::{GuestSession, Member, Role, ShareLink, ShareLinkPublicInfo, ShareRole};
 
 /// Why a share-link operation was refused.
@@ -40,11 +40,22 @@ impl Store {
     ) -> StoreResult<ShareLink> {
         let id = new_id();
         let now = now_secs();
+        let sealed = self.vault().seal(Place::ShareLink { id: &id }, token)?;
         self.write(|c| {
             c.execute(
-                "INSERT INTO share_links (id, project_id, token, role, label, created_by, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, project_id, token, role.as_str(), label, created_by, now],
+                "INSERT INTO share_links
+                    (id, project_id, token, token_hash, role, label, created_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    project_id,
+                    sealed,
+                    token_hash(token),
+                    role.as_str(),
+                    label,
+                    created_by,
+                    now
+                ],
             )?;
             let created_by_name: Option<String> = c
                 .query_row("SELECT name FROM users WHERE id = ?1", [created_by], |r| {
@@ -53,7 +64,7 @@ impl Store {
                 .optional()?;
             Ok(ShareLink {
                 id,
-                token: token.to_owned(),
+                token: Some(token.to_owned()),
                 role,
                 label: label.map(str::to_owned),
                 created_by_name,
@@ -77,9 +88,11 @@ impl Store {
             let rows = stmt
                 .query_map([project_id], |r| {
                     let role_str: String = r.get(2)?;
+                    let id: String = r.get(0)?;
+                    let sealed: String = r.get(1)?;
                     Ok(ShareLink {
-                        id: r.get(0)?,
-                        token: r.get(1)?,
+                        token: self.vault().open(Place::ShareLink { id: &id }, &sealed),
+                        id,
                         role: share_role_enum(&role_str),
                         label: r.get(3)?,
                         created_by_name: r.get(4)?,
@@ -100,8 +113,8 @@ impl Store {
                  FROM share_links s
                  JOIN projects p ON p.id = s.project_id
                  LEFT JOIN users u ON u.id = s.created_by
-                 WHERE s.token = ?1 AND s.revoked_at IS NULL",
-                [token],
+                 WHERE s.token_hash = ?1 AND s.revoked_at IS NULL",
+                [token_hash(token)],
                 |r| {
                     let role_str: String = r.get(2)?;
                     Ok(ShareLinkPublicInfo {
@@ -131,8 +144,8 @@ impl Store {
             let found: Option<(String, String, String)> = tx
                 .query_row(
                     "SELECT id, project_id, role FROM share_links
-                     WHERE token = ?1 AND revoked_at IS NULL",
-                    [token],
+                     WHERE token_hash = ?1 AND revoked_at IS NULL",
+                    [token_hash(token)],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -142,7 +155,14 @@ impl Store {
             tx.execute(
                 "INSERT INTO share_guests (id, share_link_id, project_id, name, session_id, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![guest_id, share_link_id, project_id, name, session_id, now],
+                params![
+                    guest_id,
+                    share_link_id,
+                    project_id,
+                    name,
+                    session_key(session_id),
+                    now
+                ],
             )?;
             tx.commit()?;
             Ok(Ok(GuestSession {
@@ -233,7 +253,7 @@ impl Store {
             if updated == 0 {
                 return Ok(Err(ShareRefusal::NotFound));
             }
-            let session_ids: Vec<(String, String)> = {
+            let sessions: Vec<(String, String)> = {
                 let mut stmt = tx.prepare(
                     "SELECT id, session_id FROM share_guests WHERE share_link_id = ?1",
                 )?;
@@ -244,13 +264,13 @@ impl Store {
                 "DELETE FROM share_guests WHERE share_link_id = ?1",
                 [link_id],
             )?;
-            for (guest_id, session_id) in session_ids {
+            for (guest_id, session_key) in sessions {
                 // If this session also holds a signed-in account, strip only the guest
                 // entry; otherwise delete the anonymous session row outright.
                 let row: Option<(Vec<u8>, Option<String>)> = tx
                     .query_row(
                         "SELECT data, user_id FROM tower_sessions WHERE id = ?1 AND guest_id = ?2",
-                        params![session_id, guest_id],
+                        params![session_key, guest_id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
@@ -261,12 +281,12 @@ impl Store {
                             if let Ok(encoded) = serde_json::to_vec(&map) {
                                 tx.execute(
                                     "UPDATE tower_sessions SET data = ?2, guest_id = NULL WHERE id = ?1",
-                                    params![session_id, encoded],
+                                    params![session_key, encoded],
                                 )?;
                             }
                         }
                     } else {
-                        tx.execute("DELETE FROM tower_sessions WHERE id = ?1", [&session_id])?;
+                        tx.execute("DELETE FROM tower_sessions WHERE id = ?1", [&session_key])?;
                     }
                 }
             }

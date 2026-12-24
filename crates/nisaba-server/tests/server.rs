@@ -688,7 +688,7 @@ async fn an_expiring_session_closes_its_socket() {
     let (owner, _) = sign_up(base).await;
     let project = new_project(&owner, base).await;
     let (_, short_cookie) = log_in(base).await;
-    let short_id = short_cookie.split_once('=').unwrap().1;
+    let short_id = session_row(&short_cookie);
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

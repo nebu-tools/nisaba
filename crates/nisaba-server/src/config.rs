@@ -24,6 +24,9 @@ pub struct Settings {
     pub listen: String,
     /// Optional root directory on disk that projects may link to directly.
     pub projects_root: Option<PathBuf>,
+    /// The file with the key that encrypts saved tokens. Without it the key
+    /// is `secret.key` in the data directory.
+    pub secret_key_file: Option<PathBuf>,
     /// The address people type into the browser, such as
     /// `https://nisaba.example.org`. Defaults to `http://` and the listen
     /// address when that is a loopback address.
@@ -63,6 +66,7 @@ impl Default for Settings {
             data: PathBuf::from("nisaba-data"),
             listen: "127.0.0.1:8080".into(),
             projects_root: None,
+            secret_key_file: None,
             public_url: None,
             allow_insecure_http: false,
             log_format: LogFormat::Text,
@@ -178,6 +182,17 @@ const SPECS: &[Spec] = &[
             } else {
                 s.projects_root = Some(PathBuf::from(trimmed));
             }
+            Ok(())
+        },
+    },
+    Spec {
+        key: "secret_key_file",
+        flag: "--secret-key-file",
+        form: Form::Value,
+        help: "the key that encrypts saved tokens (default secret.key in the data directory)",
+        set: |s, v| {
+            let v = v.trim();
+            s.secret_key_file = (!v.is_empty()).then(|| PathBuf::from(v));
             Ok(())
         },
     },
@@ -398,6 +413,14 @@ impl Settings {
         Ok((s, rest))
     }
 
+    /// Where the key that encrypts saved tokens is.
+    #[must_use]
+    pub fn key_file(&self) -> PathBuf {
+        self.secret_key_file
+            .clone()
+            .unwrap_or_else(|| crate::store::default_key_file(&self.data))
+    }
+
     /// Every setting as `key = value`, for `nisaba check`.
     #[must_use]
     pub fn describe(&self) -> Vec<(String, String)> {
@@ -409,6 +432,10 @@ impl Settings {
                 self.projects_root
                     .as_ref()
                     .map_or_else(|| "(disabled)".into(), |p| p.display().to_string()),
+            ),
+            (
+                "secret_key_file".into(),
+                self.key_file().display().to_string(),
             ),
             (
                 "public_url".into(),
