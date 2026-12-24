@@ -363,6 +363,92 @@ pub struct Member {
     pub is_guest: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub share_link_label: Option<String>,
+    /// Set for an agent, which works in the project for one of its members.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub agent: Option<AgentState>,
+}
+
+/// Whether an agent that has been in a project can still open it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Active,
+    /// Revoked, or its person left. Its comments and suggestions stay.
+    Gone,
+}
+
+/// What an agent may do where its person may do it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAccess {
+    /// Read, comment and suggest changes.
+    Suggest,
+    /// Also edit directly, manage files, decide on suggestions and restore
+    /// versions.
+    Full,
+}
+
+impl AgentAccess {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Suggest => "suggest",
+            Self::Full => "full",
+        }
+    }
+
+    /// The role of an agent with this access whose person has `role`. An
+    /// agent is never an owner.
+    #[must_use]
+    pub fn lower(self, role: Role) -> Role {
+        let most = match self {
+            Self::Suggest => Role::Commenter,
+            Self::Full => Role::Editor,
+        };
+        if role.rank() > most.rank() {
+            most
+        } else {
+            role
+        }
+    }
+}
+
+/// `POST /api/agents`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewAgent {
+    /// Shown next to its comments and suggestions, with the person's name.
+    pub name: String,
+    pub access: AgentAccess,
+    /// The projects it may open; without this, all of the person's.
+    #[serde(default)]
+    pub projects: Option<Vec<String>>,
+}
+
+/// An agent that works for the signed-in person over MCP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub access: AgentAccess,
+    /// Absent when it may open all of the person's projects.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub projects: Option<Vec<String>>,
+    /// Seconds since 1970.
+    pub created_at: i64,
+    /// Seconds since 1970, to the minute.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub last_used_at: Option<i64>,
+}
+
+/// Answer of `POST /api/agents`. The key is shown this once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentKey {
+    pub agent: Agent,
+    /// The bearer token for `url`.
+    pub token: String,
+    /// The address of this server's MCP endpoint.
+    pub url: String,
 }
 
 /// `POST /api/projects/{project}/members`.

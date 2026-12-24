@@ -8,8 +8,9 @@ use tower_sessions::Session as TowerSession;
 
 use super::files::refused_update;
 use super::{Answer, App, Fail, Json, Need, Path, member, valid};
+use crate::access::Grant;
 use crate::api::{
-    CheckpointDetail, CheckpointKind, CheckpointRestoreResult, ErrorCode, NewCheckpoint,
+    Checkpoint, CheckpointDetail, CheckpointKind, CheckpointRestoreResult, ErrorCode, NewCheckpoint,
 };
 use crate::auth::AuthSession;
 use crate::project;
@@ -35,16 +36,27 @@ pub async fn create(
     Json(body): Json<NewCheckpoint>,
 ) -> Answer {
     let (caller, _) = member(&app, &auth_session, &session, &project, Need::Editor).await?;
-    let name = valid::checkpoint_name(&body.name)?;
-    let room = app.rooms().get(&project).await.map_err(refused_update)?;
+    let checkpoint = save(&app, &project, &body.name, &caller.user.id).await?;
+    Ok((StatusCode::CREATED, axum::Json(checkpoint)).into_response())
+}
+
+/// Saves the project as it is now under `name`, for account `user`.
+pub(super) async fn save(
+    app: &App,
+    project: &str,
+    name: &str,
+    user: &str,
+) -> Result<Checkpoint, Fail> {
+    let name = valid::checkpoint_name(name)?;
+    let room = app.rooms().get(project).await.map_err(refused_update)?;
     let epoch = room.epoch();
     let (frontiers, edits) = room.frontiers_and_edits();
     let checkpoint = match app.store_ref().create_checkpoint(
-        &project,
+        project,
         epoch,
         Some(&name),
         &frontiers,
-        Some(&caller.user.id),
+        Some(user),
         CheckpointKind::Manual,
     )? {
         CheckpointInsert::Created(cp) => cp,
@@ -58,9 +70,9 @@ pub async fn create(
             return Err(Fail::not_found("project"));
         }
     };
-    app.rooms().note_checkpointed(&project, &room, edits);
-    tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint saved");
-    Ok((StatusCode::CREATED, axum::Json(checkpoint)).into_response())
+    app.rooms().note_checkpointed(project, &room, edits);
+    tracing::info!(project, user, checkpoint = %checkpoint.id, "checkpoint saved");
+    Ok(checkpoint)
 }
 
 pub async fn get(
@@ -86,7 +98,7 @@ pub async fn get(
     .into_response())
 }
 
-struct AtomicFail(Fail);
+pub(super) struct AtomicFail(pub Fail);
 
 impl From<nisaba_sync::SyncError> for AtomicFail {
     fn from(e: nisaba_sync::SyncError) -> Self {
@@ -100,7 +112,6 @@ impl From<Fail> for AtomicFail {
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "atomic checkpoint restore handler")]
 pub async fn restore(
     State(app): State<App>,
     auth_session: AuthSession,
@@ -108,12 +119,27 @@ pub async fn restore(
     Path((project, checkpoint_id)): Path<(String, String)>,
 ) -> Answer {
     let (caller, _) = member(&app, &auth_session, &session, &project, Need::Editor).await?;
-    let store = app.store_ref();
-    let grant = store
+    let grant = app
+        .store_ref()
         .grant(&caller.session_id, &project)?
         .map_err(|_| Fail::not_found("project"))?;
+    let restored = restore_to(&app, &grant, &checkpoint_id, &caller.user.id).await?;
+    Ok(axum::Json(restored).into_response())
+}
+
+/// Puts the project of `grant` back to a checkpoint, for account `user`. What
+/// was there is kept as a checkpoint of its own.
+#[expect(clippy::too_many_lines, reason = "one atomic restore")]
+pub(super) async fn restore_to(
+    app: &App,
+    grant: &Grant,
+    checkpoint_id: &str,
+    user: &str,
+) -> Result<CheckpointRestoreResult, Fail> {
+    let project = grant.project.clone();
+    let store = app.store_ref();
     let stored = store
-        .get_checkpoint(&project, &checkpoint_id)?
+        .get_checkpoint(&project, checkpoint_id)?
         .ok_or_else(|| Fail::not_found("checkpoint"))?;
     let checkpoint = stored.checkpoint;
     let target_frontiers = stored.frontiers;
@@ -122,7 +148,7 @@ pub async fn restore(
     let room_epoch = room.epoch().to_owned();
     let store_clone = store.clone();
     let project_id = project.clone();
-    let caller_id = caller.user.id.clone();
+    let caller_id = user.to_owned();
     let checkpoint_id_for_task = checkpoint.id.clone();
     let ((safety_checkpoint, safety_checkpoint_id), edits_after) = room
         .apply_atomic(&grant.access(), move |snapshot, current_frontiers, _| {
@@ -209,11 +235,10 @@ pub async fn restore(
         })
         .await;
     }
-    tracing::info!(project, user = %caller.user.id, checkpoint = %checkpoint.id, "checkpoint restored");
-    Ok(axum::Json(CheckpointRestoreResult {
+    tracing::info!(project, user, checkpoint = %checkpoint.id, "checkpoint restored");
+    Ok(CheckpointRestoreResult {
         restored: checkpoint,
         safety_checkpoint,
         safety_checkpoint_id,
     })
-    .into_response())
 }

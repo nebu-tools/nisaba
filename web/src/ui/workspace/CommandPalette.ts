@@ -24,7 +24,7 @@ const Message = UiSchema.TaggedEnum({
 export function commandEntries(o: { editable: boolean; commentable: boolean; owner: boolean; guest: boolean }): Entry[] {
   return availableCommands(o)
     .filter((c) => !c.hidden)
-    .filter((c) => !(o.guest && (c.id === "share" || c.id === "leave" || c.id === "github")))
+    .filter((c) => !(o.guest && (c.id === "share" || c.id === "leave" || c.id === "github" || c.id === "agent")))
     .map((c) => ({ value: "command:" + c.id, label: c.label, group: c.group, ...(c.keys ? { hint: keyLabel(c.keys) } : {}) }))
 }
 /** The prefix narrows the list; without one, files and commands answer together. */

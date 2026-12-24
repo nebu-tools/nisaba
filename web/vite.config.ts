@@ -41,6 +41,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": "http://127.0.0.1:8080",
+      "/mcp": "http://127.0.0.1:8080",
       "/fonts": "http://127.0.0.1:8080",
       "/packages": "http://127.0.0.1:8080",
       "/sync": { target: "http://127.0.0.1:8080", ws: true },

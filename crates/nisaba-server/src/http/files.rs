@@ -17,12 +17,12 @@ use super::{
 };
 use crate::api::{
     AdminPackages, AssetAdded, AssetQuery, CachedPackage, ErrorCode, ExportQuery,
-    PackageAddRequest, Standard,
+    PackageAddRequest, Standard, View,
 };
 use crate::auth::AuthSession;
 use crate::export::{ExportError, ExportRequest};
 use crate::packages::PackageError;
-use crate::project::{self, NewFile};
+use crate::project::{self, NewFile, ProjectedText};
 use crate::store::StoreError;
 
 pub fn refused_update(e: SyncError) -> Fail {
@@ -212,62 +212,20 @@ pub async fn export(
     let caller = member_or_guest(&app, &auth_session, &session, &project, Need::Member).await?;
     let allow_package_download =
         matches!(caller, ProjectCaller::User { .. }) && app.inner.packages.settings().download;
-    let (entrypoint, _) = app
-        .store_ref()
-        .project_location(&project)?
-        .ok_or_else(|| Fail::not_found("project"))?;
-    let room = app.rooms().get(&project).await.map_err(refused_update)?;
-    let view = q.view.unwrap_or_default();
     let annotated = q.annotated.unwrap_or(false);
     let review = q.review.unwrap_or(false);
-    let names: HashMap<String, String> = if annotated || review {
-        app.store_ref()
-            .members_with_guests(&project)?
-            .into_iter()
-            .map(|m| (m.user_id, m.name))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let (files, projections, comments, suggestions) = room.read(|doc| {
-        let (files, projections) = project::files_in_view_projected(doc, view);
-        let (comments, suggestions) = if annotated || review {
-            project::pdf_review_data(doc, &names, &projections)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        (files, projections, comments, suggestions)
-    });
-    let store = app.store_ref();
-    let mut contents = Vec::new();
-    for file in files {
-        match (file.text, file.hash) {
-            (Some(text), _) => contents.push((file.path, FileContents::Text(text))),
-            (None, Some(hash)) => {
-                if let Some(bytes) = store.project_asset(&project, &hash)? {
-                    contents.push((file.path, FileContents::Bytes(bytes)));
-                }
-            }
-            (None, None) => {}
-        }
-    }
-    let packages = app
-        .inner
-        .packages
-        .for_files(&contents, allow_package_download)
-        .await;
-    let request = ExportRequest {
-        entrypoint,
-        today: crate::dates::export_date(q.today.as_deref(), crate::dates::utc_days()),
-        files: contents,
-        packages,
-        fonts: app.fonts().extra(),
-        archival: q.standard.unwrap_or_default() == Standard::PdfA2b,
-        annotated,
-        review,
-        comments,
-        suggestions,
-    };
+    let (mut request, projections) = typeset(
+        &app,
+        &project,
+        q.view.unwrap_or_default(),
+        annotated || review,
+        allow_package_download,
+    )
+    .await?;
+    request.today = crate::dates::export_date(q.today.as_deref(), crate::dates::utc_days());
+    request.archival = q.standard.unwrap_or_default() == Standard::PdfA2b;
+    request.annotated = annotated;
+    request.review = review;
     let started = Instant::now();
     let pdf = app.exporter().pdf(request).await.map_err(|mut e| {
         if let ExportError::Compile(ref mut problems) = e {
@@ -294,7 +252,73 @@ pub async fn export(
     Ok(([(header::CONTENT_TYPE, "application/pdf")], pdf).into_response())
 }
 
-fn export_fail(project: &str, e: ExportError) -> Fail {
+/// Collects what a compile of `project` in `view` needs, dated today, with
+/// its comments and suggestions when `reviewed`, and the maps from offsets in
+/// that view back to the document.
+pub(super) async fn typeset(
+    app: &App,
+    project: &str,
+    view: View,
+    reviewed: bool,
+    allow_package_download: bool,
+) -> Result<(ExportRequest, HashMap<String, ProjectedText>), Fail> {
+    let store = app.store_ref();
+    let (entrypoint, _) = store
+        .project_location(project)?
+        .ok_or_else(|| Fail::not_found("project"))?;
+    let room = app.rooms().get(project).await.map_err(refused_update)?;
+    let names: HashMap<String, String> = if reviewed {
+        store
+            .members_with_guests(project)?
+            .into_iter()
+            .map(|m| (m.user_id, m.name))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let (files, projections, comments, suggestions) = room.read(|doc| {
+        let (files, projections) = project::files_in_view_projected(doc, view);
+        let (comments, suggestions) = if reviewed {
+            project::pdf_review_data(doc, &names, &projections)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        (files, projections, comments, suggestions)
+    });
+    let mut contents = Vec::new();
+    for file in files {
+        match (file.text, file.hash) {
+            (Some(text), _) => contents.push((file.path, FileContents::Text(text))),
+            (None, Some(hash)) => {
+                if let Some(bytes) = store.project_asset(project, &hash)? {
+                    contents.push((file.path, FileContents::Bytes(bytes)));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    let packages = app
+        .inner
+        .packages
+        .for_files(&contents, allow_package_download)
+        .await;
+    let request = ExportRequest {
+        entrypoint,
+        today: crate::dates::export_date(None, crate::dates::utc_days()),
+        files: contents,
+        packages,
+        fonts: app.fonts().extra(),
+        archival: false,
+        annotated: false,
+        review: false,
+        comments,
+        suggestions,
+        look: None,
+    };
+    Ok((request, projections))
+}
+
+pub(super) fn export_fail(project: &str, e: ExportError) -> Fail {
     let message = e.to_string();
     match e {
         ExportError::Busy => {

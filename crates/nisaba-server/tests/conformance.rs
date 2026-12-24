@@ -230,6 +230,7 @@ struct Fixture {
     invitation_token: String,
     share_link_id: String,
     share_token: String,
+    agent: String,
     reset_token: String,
     git_url: Option<String>,
     hash: String,
@@ -281,6 +282,7 @@ async fn fixture(op: &str) -> Fixture {
             invitation_token: String::new(),
             share_link_id: String::new(),
             share_token: String::new(),
+            agent: String::new(),
             reset_token: String::new(),
             git_url,
             hash: String::new(),
@@ -356,6 +358,16 @@ async fn fixture(op: &str) -> Fixture {
         .unwrap();
     let share_link_id = share["id"].as_str().unwrap().to_owned();
     let share_token = share["token"].as_str().unwrap().to_owned();
+    let made: Value = admin
+        .post(format!("{base}/api/agents"))
+        .json(&json!({"name": "Hermit", "access": "suggest", "projects": [project]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent = made["agent"]["id"].as_str().unwrap().to_owned();
     let rst: Value = admin
         .post(format!(
             "{base}/api/admin/users/{}/reset-link",
@@ -450,6 +462,7 @@ async fn fixture(op: &str) -> Fixture {
         invitation_token,
         share_link_id,
         share_token,
+        agent,
         reset_token,
         git_url,
         hash,
@@ -506,6 +519,7 @@ fn fill(path: &str, f: &Fixture, missing: bool) -> String {
             &f.invitation_token
         },
     )
+    .replace("{agent}", if missing { nobody } else { &f.agent })
     .replace("{user}", if missing { nobody } else { &f.keeper_id })
     .replace("{hash}", if missing { &no_hash } else { &f.hash })
     .replace("{namespace}", "preview")
@@ -669,8 +683,9 @@ async fn check(doc: &Value, op: &Op) {
         }
     };
 
-    if op.name == "sync" {
-        let mut ws = socket(&base, &f.admin_cookie, &f.project)
+    if op.name == "sync" || op.name == "agent_panel" {
+        let place = path.trim_start_matches("/sync/");
+        let mut ws = socket(&base, &f.admin_cookie, place)
             .await
             .expect("an upgrade");
         drop(ws.close(None).await);
@@ -701,7 +716,10 @@ async fn check(doc: &Value, op: &Op) {
         let res = call(&f, op, &f.admin, own, &path, Some(vec![b' '; max + 1])).await;
         error_is_described(doc, op, res, "payload_too_large", "too large").await;
     }
-    if op.path.contains("{project}") || op.path.contains("{user}") || op.path.contains("{hash}") {
+    if ["{project}", "{user}", "{hash}", "{agent}"]
+        .iter()
+        .any(|name| op.path.contains(name))
+    {
         let missing = fill(&op.path, &f, true);
         let res = call(&f, op, &f.admin, own, &missing, valid_body()).await;
         error_is_described(

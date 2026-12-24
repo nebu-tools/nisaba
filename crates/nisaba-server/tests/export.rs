@@ -441,6 +441,7 @@ async fn an_export_typesets_each_view_of_tracked_changes() {
             review: false,
             comments: Vec::new(),
             suggestions: Vec::new(),
+            look: None,
         })
         .unwrap();
         assert!(got == want, "{view}: the PDF is not that of {expected:?}");

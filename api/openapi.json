@@ -155,6 +155,88 @@
         ],
         "type": "object"
       },
+      "Agent": {
+        "description": "An agent that works for the signed-in person over MCP.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/AgentAccess"
+          },
+          "created_at": {
+            "description": "Seconds since 1970.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "description": "Seconds since 1970, to the minute.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "projects": {
+            "description": "Absent when it may open all of the person's projects.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "access",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AgentAccess": {
+        "description": "What an agent may do where its person may do it too.",
+        "enum": [
+          "suggest",
+          "full"
+        ],
+        "type": "string"
+      },
+      "AgentKey": {
+        "description": "Answer of `POST /api/agents`. The key is shown this once.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/Agent"
+          },
+          "token": {
+            "description": "The bearer token for `url`.",
+            "type": "string"
+          },
+          "url": {
+            "description": "The address of this server's MCP endpoint.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "token",
+          "url"
+        ],
+        "type": "object"
+      },
+      "AgentState": {
+        "description": "Whether an agent that has been in a project can still open it.",
+        "enum": [
+          "active",
+          "gone"
+        ],
+        "type": "string"
+      },
       "ApiError": {
         "description": "Every error the API answers has this shape.",
         "properties": {
@@ -1192,6 +1274,17 @@
       "Member": {
         "description": "One member (or active share-link guest) of a project.",
         "properties": {
+          "agent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentState",
+                "description": "Set for an agent, which works in the project for one of its members."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "email": {
             "type": "string"
           },
@@ -1244,6 +1337,34 @@
         "required": [
           "email",
           "password"
+        ],
+        "type": "object"
+      },
+      "NewAgent": {
+        "additionalProperties": false,
+        "description": "`POST /api/agents`.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/AgentAccess"
+          },
+          "name": {
+            "description": "Shown next to its comments and suggestions, with the person's name.",
+            "type": "string"
+          },
+          "projects": {
+            "description": "The projects it may open; without this, all of the person's.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "access"
         ],
         "type": "object"
       },
@@ -2920,6 +3041,254 @@
         ],
         "summary": "Creates a single-use password-reset link for an account, valid for seven days.",
         "x-nisaba-auth": "admin"
+      }
+    },
+    "/api/agents": {
+      "get": {
+        "operationId": "agents_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Agent"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The signed-in person's agents, newest first.",
+        "x-nisaba-auth": "session"
+      },
+      "post": {
+        "operationId": "agent_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "access": "suggest",
+                "name": "Claude"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/NewAgent"
+              }
+            }
+          },
+          "required": true,
+          "x-nisaba-max-bytes": 65536
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentKey"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request",
+              "invalid_field"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Content Too Large",
+            "x-nisaba-error-codes": [
+              "payload_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Makes an agent and its key for the MCP endpoint `/mcp`. The key is shown this once.",
+        "x-nisaba-auth": "session"
+      }
+    },
+    "/api/agents/{agent}": {
+      "delete": {
+        "operationId": "agent_revoke",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "x-nisaba-error-codes": [
+              "not_signed_in"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-nisaba-error-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Revokes an agent's key at once. Its comments and suggestions stay.",
+        "x-nisaba-auth": "session"
       }
     },
     "/api/health": {
@@ -7162,7 +7531,7 @@
             "session": []
           }
         ],
-        "summary": "Members and active share-link guests of a project, sorted by name.",
+        "summary": "Members, active share-link guests, and the agents that have been in a project.",
         "x-nisaba-auth": "member"
       },
       "post": {
@@ -8504,6 +8873,67 @@
         "x-nisaba-query": {
           "$ref": "#/components/schemas/SyncQuery"
         }
+      }
+    },
+    "/sync/{project}/pi": {
+      "get": {
+        "operationId": "agent_panel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-nisaba-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-nisaba-error-codes": [
+              "cross_origin"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "x-nisaba-error-codes": [
+              "internal"
+            ]
+          }
+        },
+        "summary": "The socket of the agent panel, which talks to the Pi that the person runs and connects at `/mcp/pi`. Its messages are JSON text, described in `http/panel.rs`.",
+        "x-nisaba-auth": "anyone"
       }
     }
   },

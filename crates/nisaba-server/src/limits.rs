@@ -11,6 +11,17 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_ASSET: usize = 32 << 20;
 /// The largest project import (`POST /api/projects` with files, or archive ZIP).
 pub const MAX_IMPORT: usize = 64 << 20;
+/// The largest request to the MCP endpoint, which bounds the files an agent
+/// can add (base64 takes a third more than the bytes).
+pub const MAX_MCP_BODY: usize = 12 << 20;
+/// The largest picture an agent is shown.
+pub const MAX_MCP_PICTURE: usize = 4 << 20;
+/// The largest message from the agent panel in a browser.
+pub const MAX_PANEL_FRAME: usize = 256 * 1024;
+/// The largest message from a person's Pi, which may be a whole conversation.
+pub const MAX_PANEL_STATE: usize = 1 << 20;
+/// The longest message, and the longest selection sent with it, in characters.
+pub const PANEL_TEXT_MAX: usize = 20_000;
 /// The most uncompressed bytes a project archive may unpack to.
 pub const ARCHIVE_UNCOMPRESSED_MAX: u64 = 500 << 20;
 /// The most entries a project archive may hold.

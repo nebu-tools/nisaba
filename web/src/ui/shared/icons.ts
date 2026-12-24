@@ -21,6 +21,7 @@ const paths = {
   upload: ["M8 10V3", "M5 5.5 8 2.5l3 3", "M3 10v3h10v-3"],
   download: ["M8 2.5v7", "M5 7l3 3 3-3", "M3 10.5V13h10v-2.5"],
   comment: ["M2.5 3h11v8H7l-3 2.5V11H2.5z"],
+  agent: ["M3 5.5h10v7H3z", "M8 5.5V3", "M6 8.3v1.4", "M10 8.3v1.4"],
   edit: ["M3 13l.7-3L10.5 3.2l2.3 2.3L6 12.3z"],
   minus: ["M3.5 8h9"],
   plus: ["M8 3.5v9", "M3.5 8h9"],

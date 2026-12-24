@@ -346,7 +346,7 @@ export const ShareModal = Html.component({
           m.members === null
             ? !m.loadProblem && waiting(h, "Loading the members…")
             : h.ul(
-                m.members.map((p) => {
+                m.members.filter((p) => p.agent !== "gone").map((p) => {
                   const self = p.user_id === me
                   const last = p.role === "owner" && owners === 1
                   return h.li
@@ -357,9 +357,9 @@ export const ShareModal = Html.component({
                         h.p.class("font-bold break-words").children(p.name + (self ? " (you)" : "")),
                         h.p
                           .class("text-note text-ink-2 break-words")
-                          .children(p.is_guest ? (p.share_link_label ? `Guest, "${p.share_link_label}"` : "Guest") : p.email),
+                          .children(p.agent ? "Agent" : p.is_guest ? (p.share_link_label ? `Guest, "${p.share_link_label}"` : "Guest") : p.email),
                       ),
-                      owner && !p.is_guest
+                      owner && !p.is_guest && !p.agent
                         ? SelectField(h, {
                             key: "role",
                             props: {
@@ -374,6 +374,7 @@ export const ShareModal = Html.component({
                           })
                         : h.span.class("text-ink-2").children(roleName[p.role]),
                       !p.is_guest &&
+                        !p.agent &&
                         !last &&
                         (owner || self) &&
                         button(h, {

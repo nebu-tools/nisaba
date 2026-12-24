@@ -18,6 +18,7 @@ pub mod limits;
 pub mod packages;
 pub mod passwords;
 pub mod project;
+pub mod review;
 pub mod server;
 pub mod store;
 pub mod sync;

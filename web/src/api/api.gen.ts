@@ -76,6 +76,52 @@ export type AdminPackages = {
 }
 
 /**
+ * An agent that works for the signed-in person over MCP.
+ */
+export type Agent = {
+  access: AgentAccess
+  /**
+   * Seconds since 1970.
+   */
+  created_at: number
+  id: string
+  /**
+   * Seconds since 1970, to the minute.
+   */
+  last_used_at?: number | null
+  name: string
+  /**
+   * Absent when it may open all of the person's projects.
+   */
+  projects?: Array<string> | null
+}
+
+/**
+ * What an agent may do where its person may do it too.
+ */
+export type AgentAccess = "suggest" | "full"
+
+/**
+ * Answer of `POST /api/agents`. The key is shown this once.
+ */
+export type AgentKey = {
+  agent: Agent
+  /**
+   * The bearer token for `url`.
+   */
+  token: string
+  /**
+   * The address of this server's MCP endpoint.
+   */
+  url: string
+}
+
+/**
+ * Whether an agent that has been in a project can still open it.
+ */
+export type AgentState = "active" | "gone"
+
+/**
  * Every error the API answers has this shape.
  */
 export type ApiError = {
@@ -501,6 +547,7 @@ export type JoinedShare = {
  * One member (or active share-link guest) of a project.
  */
 export type Member = {
+  agent?: AgentState | null
   email: string
   is_guest?: boolean
   name: string
@@ -523,6 +570,21 @@ export type NewAccount = {
    * At least 8 characters. The person changes it after signing in.
    */
   password: string
+}
+
+/**
+ * `POST /api/agents`.
+ */
+export type NewAgent = {
+  access: AgentAccess
+  /**
+   * Shown next to its comments and suggestions, with the person's name.
+   */
+  name: string
+  /**
+   * The projects it may open; without this, all of the person's.
+   */
+  projects?: Array<string> | null
 }
 
 /**
@@ -1230,6 +1292,42 @@ export interface Routes {
     errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "internal"
   }
   /**
+   * The signed-in person's agents, newest first.
+   */
+  agents_list: {
+    method: "GET"
+    path: "/api/agents"
+    auth: "session"
+    query: never
+    body: never
+    reply: { 200: Array<Agent> }
+    errors: "not_signed_in" | "internal"
+  }
+  /**
+   * Makes an agent and its key for the MCP endpoint `/mcp`. The key is shown this once.
+   */
+  agent_create: {
+    method: "POST"
+    path: "/api/agents"
+    auth: "session"
+    query: never
+    body: NewAgent
+    reply: { 201: AgentKey }
+    errors: "invalid_request" | "invalid_field" | "not_signed_in" | "cross_origin" | "payload_too_large" | "internal"
+  }
+  /**
+   * Revokes an agent's key at once. Its comments and suggestions stay.
+   */
+  agent_revoke: {
+    method: "DELETE"
+    path: "/api/agents/{agent}"
+    auth: "session"
+    query: never
+    body: never
+    reply: { 204: void }
+    errors: "invalid_request" | "not_signed_in" | "cross_origin" | "not_found" | "internal"
+  }
+  /**
    * Whether the server can read its database. Answers 503 with the same body while it cannot, and while it stops.
    */
   health: {
@@ -1662,7 +1760,7 @@ export interface Routes {
     errors: "invalid_request" | "not_signed_in" | "cross_origin" | "forbidden" | "not_found" | "invitation_used" | "internal"
   }
   /**
-   * Members and active share-link guests of a project, sorted by name.
+   * Members, active share-link guests, and the agents that have been in a project.
    */
   members_list: {
     method: "GET"
@@ -1841,6 +1939,18 @@ export interface Routes {
     reply: { 101: void }
     errors: "invalid_request" | "cross_origin" | "internal"
   }
+  /**
+   * The socket of the agent panel, which talks to the Pi that the person runs and connects at `/mcp/pi`. Its messages are JSON text, described in `http/panel.rs`.
+   */
+  agent_panel: {
+    method: "GET"
+    path: "/sync/{project}/pi"
+    auth: "anyone"
+    query: never
+    body: never
+    reply: { 101: void }
+    errors: "invalid_request" | "cross_origin" | "internal"
+  }
 }
 
 /** Method and path of every route. */
@@ -1856,6 +1966,9 @@ export const ROUTES = {
   user_create: { method: "POST", path: "/api/admin/users" },
   user_delete: { method: "DELETE", path: "/api/admin/users/{user}" },
   user_reset_link: { method: "POST", path: "/api/admin/users/{user}/reset-link" },
+  agents_list: { method: "GET", path: "/api/agents" },
+  agent_create: { method: "POST", path: "/api/agents" },
+  agent_revoke: { method: "DELETE", path: "/api/agents/{agent}" },
   health: { method: "GET", path: "/api/health" },
   invitation_get: { method: "GET", path: "/api/invitations/{token}" },
   invitation_accept: { method: "POST", path: "/api/invitations/{token}/accept" },
@@ -1907,4 +2020,5 @@ export const ROUTES = {
   font_file: { method: "GET", path: "/fonts/{file}" },
   package: { method: "GET", path: "/packages/{namespace}/{name}/{archive}" },
   sync: { method: "GET", path: "/sync/{project}" },
+  agent_panel: { method: "GET", path: "/sync/{project}/pi" },
 } as const satisfies { [K in keyof Routes]: { method: Routes[K]["method"]; path: Routes[K]["path"] } }

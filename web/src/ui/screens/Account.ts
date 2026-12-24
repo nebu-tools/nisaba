@@ -4,6 +4,7 @@ import { Command, Head, UiSchema, type View } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { LIMITS, type User } from "../../api/api.gen"
 import { editPrefs, loadPrefs, savePrefs, type Prefs, type PrefsEdit } from "../../workspace/prefs"
+import { Agents } from "./Agents"
 import { applyAppearance } from "../shared/appearance"
 import { button, confirm, errorLine, segmented, textField } from "../shared/controls"
 import { focusOn, rememberFocus, returnFocus } from "../shared/dom"
@@ -163,6 +164,7 @@ export const Account = Html.component({
                 button(h, { label: "Change password", submit: true, busy: h.isRunning(SavePassword) }),
               ),
           ]),
+          section(h, "agents", "Agents", [Agents(h, { key: "agents", props: {} })]),
           section(h, "appearance", "Appearance", [...themePrefs(h, m.prefs, change), ...editorPrefs(h, m.prefs, change)]),
           section(h, "reading", "Reading", [
             h.div.class("flex flex-wrap items-center justify-between gap-2").children(

@@ -17,6 +17,8 @@ export interface TopBarOptions<M> {
   readonly snap: Snapshot
   readonly project: Project
   readonly guest: boolean
+  /** Whether the agent panel is open. */
+  readonly agent: boolean
   readonly preset: Preset
   readonly size: Size
   /** The file in the editor, when the source is open. */
@@ -35,7 +37,7 @@ export const projectMenu = (o: { role: Project["role"]; disk: boolean; guest: bo
     { value: "typeset", label: "Choose the manuscript to typeset" },
     ...(owner ? [{ value: "make-default", label: "Make project default", disabled: o.atDefault }] : []),
     { value: "history", label: "History", line: true },
-    ...(o.guest ? [] : [{ value: "github", label: "GitHub sync" }]),
+    ...(o.guest ? [] : [{ value: "github", label: "GitHub sync" }, { value: "agent", label: "Agent" }]),
     ...(writer && o.disk ? [{ value: "disk", label: "Reconcile from disk" }] : []),
     { value: "appearance", label: "Appearance" },
     { value: "shortcuts", label: "All shortcuts", hint: "F1" },
@@ -150,6 +152,7 @@ export const topBar = <M>(h: Html.H<M>, o: TopBarOptions<M>): View.Content<M, an
         (size === "wide"
           ? button(h, { label: "Export", id: "export", onPress: o.send("export"), shortcut: "Ctrl+Shift+D" })
           : !phone && iconButton(h, { label: "Export", icon: "download", id: "export", onPress: o.send("export"), shortcut: "Ctrl+Shift+D" })),
+      !focus && !phone && !o.guest && iconButton(h, { label: "Agent", icon: "agent", id: "agent", expanded: o.agent, onPress: o.send("agent"), shortcut: "Alt+Shift+A" }),
       !focus && !o.guest && button(h, { label: "Share", id: "share", variant: "primary", onPress: o.send("share") }),
       !focus && iconButton(h, { icon: "command", label: "Command palette", shortcut: "Ctrl+K", id: "palette", onPress: o.send("palette") }),
     )

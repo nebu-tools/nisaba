@@ -20,6 +20,26 @@ Open WebSocket sync connections are tracked by `Grants` under the store write lo
 - Revoking a share link closes every guest socket opened with that link immediately with close code `4004`.
 - Removing a project member or deleting a project closes affected sockets with `4004`; revoking write permission closes them with `4003`.
 
+### Agent keys
+
+A person can create keys for agents that they run themselves. An agent acts through `/mcp` only.
+
+- **Storage**: a key holds 256 random bits, is shown once, and is stored as a SHA-256 hash. It is not logged.
+- **Limits**: an agent never has more rights than its person has in that project at that moment, and never more than an editor. A `suggest` key is limited to comments and suggestions by the same server-side check as a human commenter. A key can be limited to chosen projects. Share-link guests cannot create keys.
+- **Revocation**: revoking a key, removing the person from a project, or deleting the account ends its access at once. Changing the password or signing out everywhere does **not** revoke agent keys; revoke them on the account page.
+- **Browsers**: `/mcp` ignores cookies and refuses requests whose `Origin` is another site.
+- **Prompt injection**: papers and comments can hold text that tries to direct an agent. The server tells agents to treat them as material, but cannot make a model obey. Prefer `suggest` keys, limited to the projects needed, above all when others can write in the project.
+- **Privacy**: what an agent reads goes to the model provider its person has chosen. The members list shows an agent once it has opened the project.
+
+### Agent panel
+
+The panel lets a browser session give work to a program on that person's computer, so both ends are narrow:
+
+- **Pi has only Nisaba's tools.** The command shown starts it without its shell and file tools, other extensions, MCP servers, skills and context files, and `nisaba-pi.js` also refuses every tool that is not Nisaba's. A stolen session, or a compromised server that keeps to the relay's messages, therefore gets no shell there. The extension itself is code from this server that runs on that computer: only load it from a server you trust.
+- **One account.** The relay connects a panel and a Pi of the same account only. Share-link guests have no panel.
+- **Endings.** Sign-out, removal from the project and expiry close the panel; revoking the key closes Pi's connection.
+- **Nothing kept.** The server neither stores nor logs what is said. It passes through the server's memory, so an administrator could read it, like the papers themselves.
+
 ### PDF export isolation
 
 A Typst document is a program that can consume unbounded memory or CPU. Server PDF exports never compile inside the main server process: the server spawns its own binary with the hidden `__export` subcommand, sends the project snapshot over stdin, and reads the PDF from stdout.
@@ -30,7 +50,7 @@ A Typst document is a program that can consume unbounded memory or CPU. Server P
 
 ### HTTP and browser defenses
 
-- **Origin checks**: every non-`GET`/`HEAD` request and WebSocket upgrade must carry an `Origin` header matching the configured public URL.
+- **Origin checks**: every non-`GET`/`HEAD` request and WebSocket upgrade must carry an `Origin` header matching the configured public URL. `/mcp` is the exception: it takes no cookies, and agents send no `Origin`.
 - **Cookies**: session cookies are `HttpOnly` and `SameSite=Lax`, and add `Secure` plus the `__Host-` prefix when served over HTTPS. Non-loopback plain HTTP is refused unless `--allow-insecure-http` is explicitly set.
 - **Headers**: responses include a strict Content Security Policy (`default-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy`, `Cache-Control: no-store` on `/api/`, and `Strict-Transport-Security` over HTTPS.
 - **Assets**: uploaded project assets are scoped to `project_assets` membership and served as `application/octet-stream` with `Content-Security-Policy: sandbox`.

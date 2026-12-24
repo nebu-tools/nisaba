@@ -227,6 +227,7 @@ impl Store {
                         name,
                         role: parse_share_role(&role_str),
                         is_guest: true,
+                        agent: None,
                         share_link_label: label,
                     })
                 })?

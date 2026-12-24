@@ -4,6 +4,7 @@ const regions = [
   { root: "#source-pane", target: ".cm-content" },
   { root: "[data-desk]", target: "" },
   { root: "#notes, #notes-list", target: "[data-note-id][tabindex='0']", empty: "#notes-heading" },
+  { root: "#agent-panel", target: "#agent-text", empty: "#agent-heading" },
   { root: "#status", target: "" },
 ] as const
 const visible = (e: Element | null | undefined): e is HTMLElement => !!e?.getClientRects().length
