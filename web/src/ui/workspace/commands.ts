@@ -36,6 +36,7 @@ const table = [
   { id: "source", label: "Show or hide the source", group: "View", keys: "Alt+Shift+E" },
   { id: "files", label: "Show or hide the files", group: "View", keys: "Mod+B" },
   { id: "notes", label: "Show or hide the notes", group: "View" },
+  { id: "agent", label: "Show or hide the agent", group: "View", keys: "Alt+Shift+A" },
   { id: "text-view", label: "Switch between Pages and Text", group: "View", keys: "Alt+Shift+V" },
   { id: "appearance", label: "Appearance, theme and text size", group: "View" },
   { id: "theme-light", label: "Light theme", group: "View" },

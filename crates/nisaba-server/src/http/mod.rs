@@ -1,14 +1,18 @@
 //! HTTP: the routes of [`crate::api::routes::ROUTES`], the sync upgrade and
 //! the embedded web client, behind `tower-sessions`, `axum-login`, origin
-//! checks, security headers, and compression.
+//! checks, security headers, and compression; and beside them the MCP
+//! endpoint for agents ([`mcp`]), which takes keys instead of cookies.
 
 mod account;
+mod agents;
 mod archive;
 mod checkpoints;
 mod disk;
 mod files;
 mod git;
 mod invitations;
+mod mcp;
+mod panel;
 mod projects;
 mod share_links;
 mod socket;
@@ -80,6 +84,7 @@ struct Inner {
     git_locks: GitLocks,
     sockets: Mutex<HashMap<String, usize>>,
     open_sockets: tokio::sync::watch::Sender<usize>,
+    panels: Arc<panel::Panels>,
     stopping: tokio::sync::watch::Sender<bool>,
 }
 
@@ -109,6 +114,7 @@ impl App {
                 git_locks: GitLocks::default(),
                 sockets: Mutex::default(),
                 open_sockets: tokio::sync::watch::channel(0).0,
+                panels: Arc::default(),
                 stopping,
             }),
         })
@@ -474,6 +480,9 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("logout_everywhere", post(account::logout_everywhere)),
         ("account_update", patch(account::rename)),
         ("password_change", post(account::change_password)),
+        ("agents_list", get(agents::list)),
+        ("agent_create", post(agents::create)),
+        ("agent_revoke", delete(agents::revoke)),
         ("users_list", get(account::users)),
         ("user_create", post(account::create_user)),
         ("user_delete", delete(account::delete_user)),
@@ -527,6 +536,7 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("fonts", get(files::font_catalogue)),
         ("font_file", get(files::font_file)),
         ("sync", get(socket::upgrade)),
+        ("agent_panel", get(panel::browser)),
     ]
 }
 
@@ -584,6 +594,8 @@ pub fn router(app: App) -> Router {
         .layer(auth_layer)
         .layer(CompressionLayer::new().compress_when(compress))
         .layer(middleware::from_fn_with_state(app.clone(), same_origin))
+        // Beside the cookie sessions and their origin check, not behind them.
+        .merge(mcp::router(&app))
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(panicked))
         .layer(middleware::from_fn_with_state(
             app.clone(),

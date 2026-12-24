@@ -85,6 +85,7 @@ fn mark_author_fx<S: std::hash::BuildHasher>(
 /// A run of characters in a text before the update, with its `ins` and `del` authors.
 struct BeforeRun {
     len: usize,
+    ins: Option<LoroValue>,
     ins_author: Option<String>,
     del_author: Option<String>,
 }
@@ -101,6 +102,7 @@ fn before_runs(text: &LoroText) -> Vec<BeforeRun> {
             let del_author = mark_author_fx(attributes.as_ref(), DELETED);
             runs.push(BeforeRun {
                 len,
+                ins: attributes.as_ref().and_then(|a| a.get(INSERTED)).cloned(),
                 ins_author,
                 del_author,
             });
@@ -211,6 +213,12 @@ fn check_text_deltas(before_text: &LoroText, deltas: &[TextDelta], user_id: &str
                                     }
                                 }
                             }
+                            // A mark on text that has an `ins` mark is reported with that `ins`
+                            // beside it, unchanged.
+                            INSERTED
+                                if all_in_range(&runs, pos, *retain, |r| {
+                                    r.ins.as_ref() == Some(val)
+                                }) => {}
                             // Commenters may never strip, forge, or alter `ins` marks on existing text.
                             _ => return false,
                         }
@@ -884,6 +892,34 @@ mod tests {
         t2.unmark(6..11, DELETED).unwrap();
         let u2 = export_diff(&c2, &doc);
         assert!(check_commenter_update(&doc, &u2, "u_comm").is_ok());
+    }
+
+    #[test]
+    fn commenter_may_strike_others_ins_but_not_change_it() {
+        let (doc, fid) = base_doc();
+        let t = file_text(&doc, &fid);
+        t.insert(0, "New ").unwrap();
+        t.mark(0..4, INSERTED, mark_val("s_other", "u_other", 100))
+            .unwrap();
+        doc.commit();
+
+        let strike = |peer, ins: Option<String>| {
+            let c = fork_for_peer(&doc, peer);
+            let t = file_text(&c, &fid);
+            t.mark(0..4, DELETED, mark_val("d1", "u_comm", 100))
+                .unwrap();
+            if let Some(ins) = ins {
+                t.mark(0..4, INSERTED, ins).unwrap();
+            }
+            check_commenter_update(&doc, &export_diff(&c, &doc), "u_comm")
+        };
+        assert!(strike(2, None).is_ok());
+        for forged in [
+            mark_val("s_other", "u_other", 101),
+            mark_val("s_other", "u_comm", 100),
+        ] {
+            assert!(matches!(strike(3, Some(forged)), Err(SyncError::Forbidden)));
+        }
     }
 
     #[test]

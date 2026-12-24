@@ -24,6 +24,18 @@ cd web && bun install --frozen-lockfile && bun run build
 cd .. && cargo run --release -p nisaba-server -- serve --data ./data --listen 127.0.0.1:8080
 ```
 
+## Connect your own agent
+
+Claude Code, Codex, Pi and other MCP clients can work in a project: read the source, comments and highlighted text, comment, suggest changes, and check that the paper compiles. Under **Account → Agents**, create a key and run the command shown, for example:
+
+```sh
+claude mcp add --scope user --transport http nisaba https://nisaba.example.org/mcp --header "Authorization: Bearer nisaba_…"
+```
+
+To chat with an agent inside Nisaba, open a project and press the **Agent** button. It connects to [Pi](https://pi.dev) on your own computer: press **Set up Pi**, run the commands it shows, and write in the panel. What you highlight in the source goes along with your message. In that chat Pi can use Nisaba, but not your shell or your files.
+
+Every person connects their own agent with their own plan or API key; do not share either. See [SECURITY.md](SECURITY.md#agent-keys) for what a key can do.
+
 See [DESIGN.md](DESIGN.md) for the architecture, [CONTRIBUTING.md](CONTRIBUTING.md) for development checks, and [SECURITY.md](SECURITY.md) for the security model.
 
 ## License

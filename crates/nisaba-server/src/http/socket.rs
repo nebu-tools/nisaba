@@ -13,13 +13,13 @@ use crate::api::{ErrorCode, SyncQuery};
 use crate::auth::AuthSession;
 use crate::limits::SOCKETS_PER_ACCOUNT;
 
-struct SocketSlot {
+pub(super) struct SocketSlot {
     app: App,
     user: String,
 }
 
 impl SocketSlot {
-    fn take(app: &App, user: &str) -> Option<Self> {
+    pub(super) fn take(app: &App, user: &str) -> Option<Self> {
         let mut sockets = app
             .inner
             .sockets
@@ -138,7 +138,7 @@ pub async fn upgrade(
     }))
 }
 
-fn refuse(ws: WebSocketUpgrade, code: u16, reason: &'static str) -> Response {
+pub(super) fn refuse(ws: WebSocketUpgrade, code: u16, reason: &'static str) -> Response {
     ws.on_upgrade(move |mut socket| async move {
         crate::sync::close_with(&mut socket, code, reason).await;
     })

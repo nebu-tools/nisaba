@@ -413,6 +413,27 @@ impl LiveCompiler {
         Some((pixmap.width(), pixmap.height(), pixmap.take()))
     }
 
+    /// Renders one page of the last good layout as a PNG whose longer side has
+    /// at most `max_px` pixels.
+    #[must_use]
+    pub fn page_png(&self, index: usize, max_px: f32) -> Option<Vec<u8>> {
+        const PIXEL_PER_PT: f32 = 1.75;
+        let page = self.document.as_ref()?.pages().get(index)?;
+        let size = page.frame.size();
+        #[expect(clippy::cast_possible_truncation, reason = "a page length in points")]
+        let longest = size.x.to_pt().max(size.y.to_pt()).max(1.0) as f32;
+        let scale = PIXEL_PER_PT.min(max_px / longest);
+        typst_render::render(
+            page,
+            &typst_render::RenderOptions {
+                pixel_per_pt: typst::utils::Scalar::new(f64::from(scale)),
+                ..Default::default()
+            },
+        )
+        .encode_png()
+        .ok()
+    }
+
     /// Exports the last good layout as PDF of the given kind. A PDF/A file
     /// is dated with the date set by [`LiveCompiler::set_today`], at
     /// midnight UTC, so the same files on the same day give the same bytes.

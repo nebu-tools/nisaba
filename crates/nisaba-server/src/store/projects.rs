@@ -51,6 +51,7 @@ fn member(r: &Row<'_>) -> rusqlite::Result<Member> {
         name: r.get(2)?,
         role: Role::parse(&role).unwrap_or(Role::Viewer),
         is_guest: false,
+        agent: None,
         share_link_label: None,
     })
 }
@@ -380,6 +381,7 @@ impl Store {
     pub fn members_with_guests(&self, project_id: &str) -> StoreResult<Vec<Member>> {
         let mut all = self.members(project_id)?;
         all.extend(self.active_guests_as_members(project_id)?);
+        all.extend(self.agents_as_members(project_id)?);
         Ok(all)
     }
 

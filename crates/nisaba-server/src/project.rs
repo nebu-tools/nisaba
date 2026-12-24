@@ -16,6 +16,7 @@ use loro::{
 
 use crate::api::{CheckpointFileDiff, CheckpointFileStatus, FileEntry, View};
 use crate::limits::PATH_MAX;
+use crate::review::Refused;
 
 pub const FILES: &str = "files";
 pub const REFERENCES: &str = "references";
@@ -302,6 +303,29 @@ pub fn files_in_view(doc: &LoroDoc, view: View) -> Vec<FileEntry> {
     });
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// Runs `change` on a copy of the document in `snapshot` and gives the Loro
+/// update it amounts to, empty when it changed nothing. The update is what the
+/// server feeds through the room, exactly like an update from a browser.
+pub fn change<T>(
+    snapshot: &[u8],
+    change: impl FnOnce(&LoroDoc) -> Result<T, Refused>,
+) -> Result<(Vec<u8>, T), Refused> {
+    let doc = LoroDoc::new();
+    nisaba_sync::configure_text_styles(&doc);
+    doc.import(snapshot)?;
+    doc.set_peer_id(rand::random::<u64>() | 1)?;
+    let before: VersionVector = doc.oplog_vv();
+    let made = change(&doc)?;
+    doc.commit();
+    if doc.oplog_vv() == before {
+        return Ok((Vec::new(), made));
+    }
+    let update = doc
+        .export(ExportMode::updates(&before))
+        .map_err(|e| Refused(e.to_string()))?;
+    Ok((update, made))
 }
 
 /// Builds a Loro update that adds `new` files on top of the document state in

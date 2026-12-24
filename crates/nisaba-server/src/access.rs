@@ -16,6 +16,9 @@
 //! | role changed so the member may no longer write | that member's in the project | 4003 |
 //! | role changed otherwise | the role, at once, for the next update | none |
 //! | session renewed | the end moves | none |
+//! | agent revoked | that agent's | 4401 |
+//!
+//! An agent's grant follows its person's membership and lasts one request.
 //!
 //! So no grant outlives the access it was made from, and no route has to
 //! remember to close sockets. The room asks a grant's [`Grant::access`]
@@ -30,7 +33,7 @@ use std::time::Duration;
 use nisaba_sync::close;
 use tokio::sync::watch;
 
-use crate::api::{Role, User};
+use crate::api::{AgentAccess, Role, User};
 use crate::store::now_secs;
 
 /// Why a grant ended: the close code and a reason for the close frame.
@@ -65,7 +68,7 @@ impl State {
 #[derive(Default)]
 pub struct Grants {
     next: AtomicU64,
-    open: Mutex<HashMap<u64, Holder>>,
+    held: Mutex<HashMap<u64, Holder>>,
 }
 
 struct Holder {
@@ -73,6 +76,9 @@ struct Holder {
     user: String,
     project: String,
     share_link_id: Option<String>,
+    /// Set for an agent: `user` is then the person it acts for, and its role
+    /// is that person's, lowered to this.
+    agent: Option<AgentAccess>,
     state: watch::Sender<State>,
 }
 
@@ -86,22 +92,55 @@ impl Grants {
         expires_at: i64,
         share_link_id: Option<String>,
     ) -> Grant {
+        let holder = user.id.clone();
+        self.open(user, project, role, expires_at, |state| Holder {
+            session,
+            user: holder,
+            project: project.to_owned(),
+            share_link_id,
+            agent: None,
+            state,
+        })
+    }
+
+    /// The grant of an agent, for as long as its request runs. `person` is
+    /// the account it acts for and `role` that account's role.
+    pub(crate) fn add_agent(
+        self: &Arc<Self>,
+        agent: User,
+        person: &str,
+        project: &str,
+        access: AgentAccess,
+        role: Role,
+    ) -> Grant {
+        let session = agent.id.clone();
+        self.open(agent, project, access.lower(role), i64::MAX, |state| {
+            Holder {
+                session,
+                user: person.to_owned(),
+                project: project.to_owned(),
+                share_link_id: None,
+                agent: Some(access),
+                state,
+            }
+        })
+    }
+
+    fn open(
+        self: &Arc<Self>,
+        user: User,
+        project: &str,
+        role: Role,
+        expires_at: i64,
+        holder: impl FnOnce(watch::Sender<State>) -> Holder,
+    ) -> Grant {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (state, watch) = watch::channel(State {
             role,
             expires_at,
             ended: None,
         });
-        self.lock().insert(
-            id,
-            Holder {
-                session,
-                user: user.id.clone(),
-                project: project.to_owned(),
-                share_link_id,
-                state,
-            },
-        );
+        self.lock().insert(id, holder(state));
         Grant {
             user,
             project: project.to_owned(),
@@ -196,6 +235,7 @@ impl Grants {
             .values()
             .filter(|h| h.user == user && h.project == project)
         {
+            let role = holder.agent.map_or(role, |access| access.lower(role));
             holder.state.send_if_modified(|state| {
                 if state.ended.is_some() {
                     return false;
@@ -243,7 +283,7 @@ impl Grants {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Holder>> {
-        self.open
+        self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

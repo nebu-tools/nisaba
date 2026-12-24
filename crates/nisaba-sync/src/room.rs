@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use loro::{ExportMode, LoroDoc, VersionVector};
 use tokio::sync::mpsc;
@@ -99,9 +100,15 @@ impl Default for Limits {
     }
 }
 
+/// A client repeats its presence every 10 s; one silent for longer than this
+/// is away.
+const PRESENT: Duration = Duration::from_secs(30);
+
 struct Session {
     tx: mpsc::Sender<Arc<Frame>>,
     access: Access,
+    /// The last Presence frame, and when it came.
+    presence: Option<(Instant, Vec<u8>)>,
 }
 
 struct State {
@@ -251,7 +258,14 @@ impl<S: RoomStore> Room<S> {
         }))
         .expect("a new queue has room");
         let peer = Peer(self.next_peer.fetch_add(1, Ordering::Relaxed));
-        state.sessions.insert(peer, Session { tx, access });
+        state.sessions.insert(
+            peer,
+            Session {
+                tx,
+                access,
+                presence: None,
+            },
+        );
         Ok((peer, rx))
     }
 
@@ -289,8 +303,11 @@ impl<S: RoomStore> Room<S> {
                 if state.len() > self.limits.max_presence {
                     return Err(SyncError::PresenceTooLarge(state.len()));
                 }
-                let frame = Arc::new(Frame::Presence(state));
                 let mut st = self.lock();
+                if let Some(session) = st.sessions.get_mut(&peer) {
+                    session.presence = Some((Instant::now(), state.clone()));
+                }
+                let frame = Arc::new(Frame::Presence(state));
                 fan_out(&mut st, &frame, Some(peer));
                 Ok(())
             }
@@ -358,6 +375,19 @@ impl<S: RoomStore> Room<S> {
         drop(log);
         self.compact_if_due();
         Ok((output, edits_after))
+    }
+
+    /// The last presence state of every client that is present: opaque here,
+    /// written and read by the clients.
+    #[must_use]
+    pub fn presence(&self) -> Vec<Vec<u8>> {
+        self.lock()
+            .sessions
+            .values()
+            .filter_map(|s| s.presence.as_ref())
+            .filter(|(at, _)| at.elapsed() < PRESENT)
+            .map(|(_, state)| state.clone())
+            .collect()
     }
 
     /// The project epoch this room was opened against.

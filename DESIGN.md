@@ -47,7 +47,7 @@ DATA/
 
 ### SQLite + Loro CRDT
 
-- **SQLite** stores accounts, `tower-sessions` sessions, projects, members, revocable share links, invitations, checkpoints, asset references (`project_assets`), and each project's Loro update log (`doc_updates`) plus compacted snapshots (`doc_snapshots`).
+- **SQLite** stores accounts, `tower-sessions` sessions, projects, members, revocable share links, agents with their projects and the hashes of their keys, invitations, checkpoints, asset references (`project_assets`), and each project's Loro update log (`doc_updates`) plus compacted snapshots (`doc_snapshots`).
 - **Durability**: writes run on a serialized write connection with `synchronous=FULL`; a sync `Ack` is sent only after the SQLite commit returns. Rooms compact into a new snapshot after 500 log entries or 8 MiB.
 - **Limits**: fixed limits live in `crates/nisaba-server/src/limits.rs` (32 MiB max CRDT document + history, 32 MiB max asset upload, 64 MiB max archive import, 32 concurrent sockets per account).
 
@@ -67,6 +67,34 @@ Every project mirrors its live files (in `View::Written` plus binary assets) to 
 - **Auth (`axum-login` + `tower-sessions`)**: email/password accounts hashed with Argon2id (bounded 4-worker pool, 16-item queue, per-email backoff). Sessions last 30 days sliding / 90 days max.
 - **Roles & share links**: project members hold `owner`, `editor`, `commenter`, or `viewer` roles, with commenter restrictions enforced server-side. Owners can issue revocable share links for guest access.
 - **Immediate revocation (`Grants`)**: every open WebSocket holds a grant registered under the store write lock. Sign-out, password changes, session expiry, or account deletion close sockets with `4401`; revoking a share link or removing a member closes sockets with `4004`; revoking write rights closes with `4003`.
+
+## Agents (MCP)
+
+People connect an agent they run themselves (Claude Code, Codex, Pi or any other MCP client) to `/mcp`. Nisaba calls no model and never sees the login or API key of a model provider: each person makes their own agent key on the account page and uses their own plan.
+
+- **Transport**: `http/mcp.rs` serves stateless Streamable HTTP with `rmcp`. An agent key (`Authorization: Bearer nisaba_…`) is the only way in; session cookies do not work there, and agent keys do not work on `/api/`.
+- **Identity**: an agent is the author `agent:<id>` of its comments and suggestions, and the members list shows it as "Claude (Ada)". Its row stays after it is revoked, so its past work keeps a name.
+- **Rights**: every call computes the agent's role from its person's current role: at most commenter for `suggest`, at most editor for `full`, and only in the projects chosen for it. It has its own `Grants` entry, which ends or drops with that role.
+- **Document operations** (`review.rs`): an agent quotes the text it means, which is matched with suggestions applied. Edits become the same `ins`/`del` marks the web editor writes, and pass the same commenter check in the room. A direct edit needs `full` access and an explicit `direct`.
+- **Highlights**: a room keeps the last presence frame of each open editor, so `get_highlights` can tell what people have selected now. Presence is never stored.
+- **`check`** compiles the project in the export child process and returns the problems by file and line, with pictures of pages on request.
+
+### Agent panel
+
+The panel beside the paper is a chat with the person's own Pi. Pi runs on their computer and loads one file, `web/public/nisaba-pi.js`, which this server hands out.
+
+```text
+browser ── /sync/{project}/pi (session) ──► server ◄── /mcp/pi (agent key) ── Pi ──► model provider
+                                              ▲                                │
+                                              └───────── /mcp (tools) ─────────┘
+```
+
+- **Relay** (`http/panel.rs`): connects the panels of one account with its one Pi; a newer Pi replaces the older one. It parses every message into its own types and keeps no conversation. Pi holds that, and sends it when a panel opens.
+- **Extension**: registers the tools of `/mcp` with Pi, turns panel messages into Pi messages with the project, the open file and the selected passage, and streams the answer back. Pi connects out, so it needs no open port, and the panel works from any device of that person.
+- **Panel** (`AgentPanel.ts`, `sync/pi.ts`): shows model output as plain text.
+- **Why Pi and not Pi Roam**: Pi has a documented extension API. Pi Roam is a separate multi-user server in public alpha, with no documented way to embed it.
+
+Sharing, members, project settings, Git sync and administration have no tools; people do those in the app.
 
 ## Compile pipeline and PDF export
 

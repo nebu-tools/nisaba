@@ -19,6 +19,8 @@ use nisaba_compile_core::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use base64::Engine as _;
+
 use crate::api::{ExportMode, Problem};
 use crate::config::ExportLimits;
 use crate::dates::Date;
@@ -36,7 +38,24 @@ pub struct ExportRequest {
     pub review: bool,
     pub comments: Vec<PdfComment>,
     pub suggestions: Vec<PdfSuggestion>,
+    /// Set by [`Exporter::look`]: the pages to render, from 0.
+    pub look: Option<Vec<u32>>,
 }
+
+/// What a compile gives besides a PDF: its problems, and pages as pictures.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Look {
+    pub ok: bool,
+    /// Warnings too, and errors when it failed.
+    pub problems: Vec<Problem>,
+    pub page_count: usize,
+    /// The page number, from 0, and the page as PNG in base64.
+    pub pages: Vec<(u32, String)>,
+}
+
+/// The longer side of a rendered page, in pixels: about what a model reads
+/// without scaling it down.
+const LOOK_PX: f32 = 1568.0;
 
 /// The hidden subcommand that runs one export.
 pub const SUBCOMMAND: &str = "__export";
@@ -145,7 +164,23 @@ impl Exporter {
         }
     }
 
+    /// Compiles without a PDF: says what is wrong and renders `pages`. A
+    /// document that does not compile is an answer here, not an error.
+    pub async fn look(
+        &self,
+        mut request: ExportRequest,
+        pages: Vec<u32>,
+    ) -> Result<Look, ExportError> {
+        request.look = Some(pages);
+        let out = self.run(request).await?;
+        serde_json::from_slice(&out).map_err(|e| ExportError::Failed(e.to_string()))
+    }
+
     pub async fn pdf(&self, request: ExportRequest) -> Result<Vec<u8>, ExportError> {
+        self.run(request).await
+    }
+
+    async fn run(&self, request: ExportRequest) -> Result<Vec<u8>, ExportError> {
         let mut stopping = self.stopping.subscribe();
         if *stopping.borrow_and_update() {
             return Err(ExportError::Stopping);
@@ -382,18 +417,34 @@ pub fn compile(
         compiler.add_package(&spec, files).map_err(failed)?;
     }
     let result = compiler.compile();
+    let problems: Vec<Problem> = result
+        .problems
+        .into_iter()
+        .map(|p| Problem {
+            severity: p.severity.into(),
+            message: p.message,
+            path: p.path,
+            start: p.start.and_then(|n| u32::try_from(n).ok()),
+            end: p.end.and_then(|n| u32::try_from(n).ok()),
+        })
+        .collect();
+    if let Some(pages) = request.look {
+        let look = Look {
+            ok: result.ok,
+            problems,
+            page_count: result.pages.len(),
+            pages: pages
+                .into_iter()
+                .filter_map(|n| {
+                    let png = compiler.page_png(usize::try_from(n).ok()?, LOOK_PX)?;
+                    Some((n, base64::engine::general_purpose::STANDARD.encode(png)))
+                })
+                .collect(),
+        };
+        return serde_json::to_vec(&look).map_err(|e| failed(e.to_string()));
+    }
     if !result.ok {
-        return Err(result
-            .problems
-            .into_iter()
-            .map(|p| Problem {
-                severity: p.severity.into(),
-                message: p.message,
-                path: p.path,
-                start: p.start.and_then(|n| u32::try_from(n).ok()),
-                end: p.end.and_then(|n| u32::try_from(n).ok()),
-            })
-            .collect());
+        return Err(problems);
     }
     let kind = if request.archival {
         PdfKind::A2b
@@ -508,6 +559,13 @@ fn encode(request: &ExportRequest) -> Vec<u8> {
     {
         entry(&mut out, 6, &[&json]);
     }
+    if let Some(json) = request
+        .look
+        .as_ref()
+        .and_then(|pages| serde_json::to_vec(pages).ok())
+    {
+        entry(&mut out, 7, &[&json]);
+    }
     out
 }
 
@@ -541,6 +599,7 @@ fn decode(mut input: &[u8]) -> Option<ExportRequest> {
         review: (flags & 4) != 0,
         comments: Vec::new(),
         suggestions: Vec::new(),
+        look: None,
     };
     let mut packages: Vec<crate::packages::Unpacked> = Vec::new();
     while !input.is_empty() {
@@ -573,6 +632,9 @@ fn decode(mut input: &[u8]) -> Option<ExportRequest> {
             }
             6 => {
                 request.suggestions = serde_json::from_slice(part(&mut input)?).ok()?;
+            }
+            7 => {
+                request.look = Some(serde_json::from_slice(part(&mut input)?).ok()?);
             }
             _ => return None,
         }
@@ -607,6 +669,7 @@ mod tests {
             review: true,
             comments: Vec::new(),
             suggestions: Vec::new(),
+            look: None,
         };
         let bytes = encode(&request);
         let back = decode(&bytes).unwrap();
@@ -644,6 +707,7 @@ mod tests {
                 review: false,
                 comments: Vec::new(),
                 suggestions: Vec::new(),
+                look: None,
             })
         };
         let mut running = Box::pin(request());

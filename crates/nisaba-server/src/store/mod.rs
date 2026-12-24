@@ -26,6 +26,7 @@
 //! exclusive lock on `nisaba.lock` and fails while another process holds it.
 
 mod accounts;
+mod agents;
 mod assets;
 mod checkpoints;
 mod git;
@@ -45,6 +46,7 @@ use sha2::{Digest, Sha256};
 use crate::access::Grants;
 
 pub use accounts::{SessionInfo, Setup, new_id};
+pub use agents::AgentCaller;
 pub use assets::is_hash;
 pub use checkpoints::{CheckpointInsert, StoredCheckpoint};
 pub use git::{ProjectGitRecord, SavedToken};
@@ -179,6 +181,28 @@ CREATE TABLE IF NOT EXISTS project_git (
   last_commit TEXT,
   last_synced_at INTEGER,
   created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  token_hash BLOB NOT NULL UNIQUE,
+  access TEXT NOT NULL CHECK (access IN ('suggest','full')),
+  all_projects INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS agents_user ON agents(user_id);
+CREATE TABLE IF NOT EXISTS agent_projects (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  PRIMARY KEY (agent_id, project_id)
+);
+CREATE TABLE IF NOT EXISTS agent_visits (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  PRIMARY KEY (project_id, agent_id)
 );
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,

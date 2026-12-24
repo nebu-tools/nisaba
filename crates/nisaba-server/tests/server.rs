@@ -96,6 +96,7 @@ async fn export_reads_the_same_state_as_sync() {
         review: false,
         comments: Vec::new(),
         suggestions: Vec::new(),
+        look: None,
     })
     .unwrap();
     assert_eq!(local, bytes.to_vec());

@@ -10,6 +10,7 @@ import type { Location } from "../../workspace/locations"
 import { defaults, type PrefsEdit } from "../../workspace/prefs"
 import type { StudioSession } from "../../workspace/session"
 import { Go, Routes } from "../Router"
+import { AgentPanel } from "./AgentPanel"
 import { act, followUp } from "../shared/act"
 import { looks, restyle, type Look } from "../shared/appearance"
 import { button, iconButton, waiting } from "../shared/controls"
@@ -74,6 +75,7 @@ const Message = UiSchema.TaggedEnum({
   Problem: { index: Schema.Number },
   StepProblem: { by: Schema.Literals([1, -1]) },
   SayProblems: { errors: Schema.Number },
+  Agent: { open: Schema.NullOr(Schema.Boolean) },
   Late: { late: Schema.Boolean },
   Retry: {},
   Download: {},
@@ -161,6 +163,7 @@ const Model = Schema.Struct({
   awaiting: Schema.Boolean,
   pages: Schema.Number,
   problemsOpen: Schema.Boolean,
+  agent: Schema.Boolean,
   problem: Schema.Number,
   saidErrors: Schema.Number,
   late: Schema.Boolean,
@@ -196,6 +199,7 @@ export const Shell = Html.component({
       awaiting: false,
       pages: 0,
       problemsOpen: false,
+      agent: false,
       problem: -1,
       saidErrors: 0,
       late: false,
@@ -213,6 +217,7 @@ export const Shell = Html.component({
       source: Message.Toggle({ pane: "source", open: null }),
       files: Message.Toggle({ pane: "files", open: null }),
       notes: Message.Toggle({ pane: "notes", open: null }),
+      agent: Message.Agent({ open: null }),
       "reset-layout": Message.ResetLayout(),
       "next-region": Message.Region({ by: 1 }),
       "previous-region": Message.Region({ by: -1 }),
@@ -480,6 +485,12 @@ export const Shell = Html.component({
       if (errors === $.model.saidErrors) return $.model
       return $.evolve({ saidErrors: errors }).run(announce(errors ? `${plural(errors, "error")}. Press F8 to go to the first.` : "No errors."))
     },
+    // A guest has no account, so no agent. The panel takes the focus itself when it opens.
+    Agent: ($, { open }) => {
+      if ($.props.guest) return $.model
+      const next = $.evolve({ agent: open ?? !$.model.agent })
+      return $.model.agent && !(open ?? false) ? next.run(focusOn("#agent|#project-name")) : next
+    },
     Late: ($, { late }) => $.evolve({ late }),
     Retry: ($) => $.evolve({}).run(act("Retry", () => $.model.studio?.retry(), none, failed)),
     Download: ($) => $.evolve({}).run(act("Recovery", () => $.model.studio?.recovery(), none, failed)),
@@ -610,6 +621,7 @@ export const Shell = Html.component({
         snap,
         project,
         guest,
+        agent: m.agent,
         preset,
         size,
         path: now.source ? file?.path : undefined,
@@ -709,6 +721,12 @@ export const Shell = Html.component({
                 }),
               ),
           ),
+        m.agent &&
+          AgentPanel(h, {
+            key: "agent",
+            props: { project: project.id, studio, snap, cursor: m.cursor, phone },
+            onEmit: { Closed: () => Message.Agent({ open: false }) },
+          }),
       ),
       phone
         ? h.nav.class("flex shrink-0 border-t border-line bg-surface").attr("aria-label", "Panes").children(

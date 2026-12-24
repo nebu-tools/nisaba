@@ -32,7 +32,14 @@ pub fn built() -> bool {
 
 /// Paths that are never the client's pages: a miss there is a 404, not
 /// `index.html`.
-const NOT_PAGES: &[&str] = &["api/", "sync/", "packages/", "fonts/", "assets/"];
+const NOT_PAGES: &[&str] = &[
+    "api/",
+    "sync/",
+    "packages/",
+    "fonts/",
+    "assets/",
+    ".well-known/",
+];
 
 /// One file of the web client: its bytes and the SHA-256 of the plain file.
 pub struct File {
