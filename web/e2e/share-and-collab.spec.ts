@@ -65,3 +65,32 @@ test("concurrent edits converge in both browsers and on the server", async ({ wo
       .toBe("start body end")
   await expect.poll(() => world.serverText(a, project)).toBe("start body end")
 })
+
+test("clicking a collaborator avatar in the top bar jumps to their file and cursor", async ({ world }) => {
+  const a = await world.admin()
+  const b = await world.person(a, "Ben", "ben@example.org")
+  const notes = Array.from({ length: 40 }, (_, i) => `Line ${i + 1} of notes.`).join("\n")
+  const project = await world.project(a, "Collab", [
+    { path: "main.typ", text: "= Intro\n\nOpening text." },
+    { path: "notes.typ", text: notes },
+  ])
+  await world.addMember(a, project, b, "editor")
+  const [pA, pB] = await Promise.all([world.open(a, project), world.open(b, project)])
+
+  // Put Alice in Review mode (source hidden) while Ben opens notes.typ and moves to line 40.
+  await radio(pA, "Review").click()
+  await pB.getByRole("treeitem", { name: "notes.typ" }).click()
+  const sourceB = pB.locator(".cm-content")
+  await expect(sourceB).toContainText("Line 1 of notes.")
+  await sourceB.press("Control+End")
+  await expect(pB.locator("#status")).toContainText("Line 40,")
+
+  // Alice clicks Ben's avatar in the top bar and lands on notes.typ at line 40.
+  const avatarBtn = button(pA, "Go to Ben's cursor, notes.typ")
+  await expect(avatarBtn).toBeVisible()
+  await expect(async () => {
+    await avatarBtn.click()
+    await expect(pA.locator(".cm-content")).toContainText("Line 40 of notes.", { timeout: 1000 })
+    await expect(pA.locator("#status")).toContainText("Line 40,", { timeout: 1000 })
+  }).toPass()
+})

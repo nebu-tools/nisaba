@@ -143,6 +143,22 @@ export class Presence {
       .sort((a, b) => a.name.localeCompare(b.name) || a.peer.localeCompare(b.peer))
   }
 
+  /** Where `peer` is in the source now: their open file and caret offset, when known. */
+  place(peer: string, length: (file: string) => number | undefined): { file: string; offset?: number } | undefined {
+    const entry = this.others().find(([p]) => p === peer)?.[1]
+    if (!entry?.file) return undefined
+    const len = length(entry.file)
+    if (len === undefined) return undefined
+    const raw = entry.head ?? entry.anchor
+    if (!raw) return { file: entry.file }
+    try {
+      const offset = this.doc.getCursorPos(Cursor.decode(raw))?.offset
+      return offset === undefined ? { file: entry.file } : { file: entry.file, offset: Math.min(offset, len) }
+    } catch {
+      return { file: entry.file }
+    }
+  }
+
   /** The cursors of other clients in file `file`, as positions in its text now. */
   cursors(file: string, length: number): RemoteCursor[] {
     const out: RemoteCursor[] = []

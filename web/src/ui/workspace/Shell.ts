@@ -69,6 +69,7 @@ const Message = UiSchema.TaggedEnum({
   Place: { range: Place, title: Schema.String },
   Note: { id: Schema.String },
   OpenFile: { id: Schema.String, focus: Schema.Boolean },
+  Person: { peer: Schema.String },
   Entry: { path: Schema.String, asDefault: Schema.Boolean },
   PreviousEntry: {},
   Problems: { open: Schema.NullOr(Schema.Boolean) },
@@ -439,6 +440,29 @@ export const Shell = Html.component({
       const next = $.evolve({ layout: closed, editor: true }).run(act("OpenFile", () => studio.open(id), none, failed))
       return focus ? next.run(act("FocusEditor", () => painted().then(() => studio.focusEditor()), none, failed)) : next
     },
+    Person: ($, { peer }) => {
+      const { studio, snap, layout, width } = $.model
+      if (!studio || !snap) return $.model
+      const person = snap.people.find((p) => p.peer === peer)
+      const at = studio.personPlace(peer)
+      if (!at) return person ? $.evolve({}).run(announce(`${person.name} has no file open.`)) : $.model
+      const phone = sizeOf(width) === "phone"
+      const opened = toggle(layout, "source", width, true)
+      const closed = phone || arrange(opened, width).files === "over" ? (phone ? opened : change(opened, { files: false })) : opened
+      const path = snap.files.find((f) => f.id === at.fileId)?.path ?? ""
+      if (!at.range) {
+        return $.evolve({ layout: closed, editor: true }).run(
+          act("OpenFile", () => studio.open(at.fileId), none, failed),
+          act("FocusEditor", () => painted().then(() => studio.focusEditor()), none, failed),
+          ...(person ? [announce(`${person.name}, ${path}.`)] : []),
+        )
+      }
+      const line = lineOf(studio.read(at.fileId) ?? "", at.range.from)
+      return $.evolve({ layout: closed, editor: true }).run(
+        reveal(studio, at.range, null),
+        ...(person ? [announce(`${person.name}, ${path}, line ${line}.`)] : []),
+      )
+    },
     Entry: ($, { path, asDefault }) => {
       const { studio, snap, project } = $.model
       if (!studio || !snap) return $.model
@@ -626,10 +650,7 @@ export const Shell = Html.component({
         size,
         path: now.source ? file?.path : undefined,
         send: (id) => Message.Issue({ id }),
-        onPerson: (peer) => {
-          const at = snap.people.find((p) => p.peer === peer)?.file
-          return at ? Message.OpenFile({ id: at, focus: true }) : Message.Issue({ id: "goto-file" })
-        },
+        onPerson: (peer) => Message.Person({ peer }),
         onLate: (late) => Message.Late({ late }),
       }),
       strip && connectionStrip(h, strip, { unsent, retry: Message.Retry(), reload: Message.Reload(), download: Message.Download() }),
