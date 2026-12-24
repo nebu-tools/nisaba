@@ -17,8 +17,13 @@ services:
       NISABA_PUBLIC_URL: "http://localhost:8080"
       # Uncomment to enable direct host-directory linking for projects (admin-only):
       # NISABA_PROJECTS_ROOT: "/papers"
+      # Uncomment to keep the key that encrypts saved tokens out of the data
+      # volume (`openssl rand -hex 32 > secret.key`, readable by the container's
+      # user). For an existing server, use its /data/secret.key.
+      # NISABA_SECRET_KEY_FILE: "/run/nisaba/secret.key"
     volumes:
       - nisaba_data:/data
+      # - ./secret.key:/run/nisaba/secret.key:ro
       # Uncomment to mount a host repository of Typst papers (e.g. numenomics/papers):
       # - ./papers:/papers
 

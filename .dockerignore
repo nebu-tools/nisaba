@@ -12,3 +12,4 @@ nisaba-data/
 *.db-wal
 *.db-shm
 .DS_Store
+secret.key

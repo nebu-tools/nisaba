@@ -987,6 +987,9 @@ fn reconcile_flat_map(current: &LoroMap, target: &LoroMap) -> Result<(), String>
     Ok(())
 }
 
+/// The text of a new project nobody has written in.
+pub const STARTER: &str = "= Untitled\n\nStart writing here.\n";
+
 /// Checks a file path of a project: relative, with `/` between its parts,
 /// no empty part, no `.` or `..`, no backslash or control character, at
 /// most [`PATH_MAX`] bytes. Returns it unchanged, or why it is refused.

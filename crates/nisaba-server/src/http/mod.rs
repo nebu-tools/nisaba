@@ -27,7 +27,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, delete, get, patch, post};
+use axum::routing::{MethodRouter, delete, get, patch, post, put};
 use axum_login::AuthManagerLayerBuilder;
 use serde::de::DeserializeOwned;
 use tower_http::compression::CompressionLayer;
@@ -502,6 +502,7 @@ fn handlers() -> Vec<(&'static str, MethodRouter<App>)> {
         ("git_status", get(git::status)),
         ("git_connect", post(git::connect)),
         ("git_disconnect", delete(git::disconnect)),
+        ("git_token_update", put(git::update_token)),
         ("git_pull", post(git::pull)),
         ("git_push", post(git::push)),
         ("git_reconcile", post(git::reconcile)),

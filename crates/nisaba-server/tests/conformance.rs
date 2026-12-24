@@ -248,7 +248,12 @@ async fn fixture(op: &str) -> Fixture {
     let (url, registry) = registry().await;
     let is_git_mutation = matches!(
         op,
-        "git_connect" | "git_disconnect" | "git_pull" | "git_push" | "git_reconcile"
+        "git_connect"
+            | "git_disconnect"
+            | "git_token_update"
+            | "git_pull"
+            | "git_push"
+            | "git_reconcile"
     );
     let (server, git_dir, git_url) = if is_git_mutation {
         let (gdir, gurl) = init_bare_repo();
@@ -400,11 +405,31 @@ async fn fixture(op: &str) -> Fixture {
     }
     if matches!(
         op,
-        "git_disconnect" | "git_pull" | "git_push" | "git_reconcile"
+        "git_disconnect" | "git_token_update" | "git_pull" | "git_push" | "git_reconcile"
     ) {
         let res = admin
             .post(format!("{base}/api/projects/{project}/git"))
             .json(&json!({"repo_url": git_url.as_ref().unwrap(), "branch": "main"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+    }
+    // The repository has a commit, so nothing can be pushed before it is merged.
+    if matches!(op, "git_push" | "git_reconcile") {
+        let git = format!("{base}/api/projects/{project}/git");
+        let res = admin.post(format!("{git}/pull")).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let pull: Value = res.json().await.unwrap();
+        let resolutions: Vec<Value> = pull["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| json!({"path": c["path"], "action": "use_disk"}))
+            .collect();
+        let res = admin
+            .post(format!("{git}/reconcile"))
+            .json(&json!({ "resolutions": resolutions }))
             .send()
             .await
             .unwrap();

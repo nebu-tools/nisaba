@@ -10,6 +10,9 @@
 //! only what is new. Each file is written to a temporary name, synced and
 //! renamed, and each asset's bytes are checked against its hash.
 //!
+//! The key that encrypts saved tokens is never copied, so a backup alone does
+//! not give them away.
+//!
 //! `restore` copies a backup into a data directory that does not exist or is
 //! empty, never over data. It checks the database (`PRAGMA
 //! integrity_check`), every asset against its hash, and that every
@@ -31,6 +34,8 @@ pub struct Report {
     pub assets_kept: usize,
     pub files_copied: usize,
     pub bytes: u64,
+    /// Saved tokens in the restored data that its key does not open.
+    pub locked_secrets: usize,
 }
 
 impl std::fmt::Display for Report {
@@ -103,7 +108,10 @@ pub fn backup(data: &Path, dest: &Path) -> Result<Report, String> {
 
 /// Copies the backup `backup` into the data directory `data`, which must
 /// not exist or be empty.
-pub fn restore(backup: &Path, data: &Path) -> Result<Report, String> {
+///
+/// `key_file` is the key of the saved tokens, when it is not the data
+/// directory's own.
+pub fn restore(backup: &Path, data: &Path, key_file: Option<&Path>) -> Result<Report, String> {
     let source = backup.join("nisaba.db");
     if !source.is_file() {
         return Err(format!("{} holds no nisaba.db", backup.display()));
@@ -148,7 +156,7 @@ pub fn restore(backup: &Path, data: &Path) -> Result<Report, String> {
         for dir in ["fonts", "packages"] {
             copy_tree(&backup.join(dir), &staging.join(dir), &mut report)?;
         }
-        report.projects = check_projects(&staging)?;
+        (report.projects, report.locked_secrets) = check_projects(&staging, key_file)?;
         sync_dir(&staging)?;
         Ok(report)
     })();
@@ -194,6 +202,9 @@ fn move_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
             let _ = std::fs::remove_dir(&src);
         } else if kind.is_file() {
             copy_file(&src, &dst)?;
+            // `secret.key` stays readable by its owner only.
+            let mode = entry.metadata().map_err(io("read", &src))?.permissions();
+            std::fs::set_permissions(&dst, mode).map_err(io("protect", &dst))?;
             std::fs::remove_file(&src).map_err(io("remove", &src))?;
         }
     }
@@ -201,9 +212,10 @@ fn move_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Every project's document loads: its snapshot and log import into Loro.
-fn check_projects(dir: &Path) -> Result<usize, String> {
+/// Also returns how many saved tokens the key does not open.
+fn check_projects(dir: &Path, key_file: Option<&Path>) -> Result<(usize, usize), String> {
     use nisaba_sync::RoomStore as _;
-    let store = crate::store::Store::open(dir).map_err(|e| e.to_string())?;
+    let store = crate::store::Store::open_with(dir, true, key_file).map_err(|e| e.to_string())?;
     let ids = store.project_ids().map_err(|e| e.to_string())?;
     for id in &ids {
         let stored = store.load(id)?;
@@ -218,7 +230,8 @@ fn check_projects(dir: &Path) -> Result<usize, String> {
         }
     }
     store.checkpoint().map_err(|e| e.to_string())?;
-    Ok(ids.len())
+    let locked = store.locked_secrets().map_err(|e| e.to_string())?;
+    Ok((ids.len(), locked))
 }
 
 /// Copies every asset the database at `db` refers to from `from` to `to`,

@@ -75,14 +75,31 @@ pub fn main(args: &[String]) -> i32 {
             };
             let report = crate::backup::backup(&settings.data, &PathBuf::from(dest))?;
             println!("backed up {} to {dest}: {report}", settings.data.display());
+            println!(
+                "the backup does not hold the key of the saved tokens, {}; keep a copy of it \
+                 somewhere else",
+                settings.key_file().display()
+            );
             Ok(())
         }),
         "restore" => with_settings(rest, |settings, extra| {
             let [from] = extra.as_slice() else {
                 return Err("restore needs one backup: nisaba restore BACKUP".into());
             };
-            let report = crate::backup::restore(&PathBuf::from(from), &settings.data)?;
+            let report = crate::backup::restore(
+                &PathBuf::from(from),
+                &settings.data,
+                settings.secret_key_file.as_deref(),
+            )?;
             println!("restored {from} to {}: {report}", settings.data.display());
+            if report.locked_secrets > 0 {
+                println!(
+                    "note: {} saved GitHub tokens or share links need the key of the old server; \
+                     put it at {} before the first start, or enter the tokens again",
+                    report.locked_secrets,
+                    settings.key_file().display()
+                );
+            }
             Ok(())
         }),
         "packages" => with_settings(rest, |settings, extra| {
@@ -147,7 +164,7 @@ fn check(settings: &Settings) -> Result<(), String> {
     }
     let db = settings.data.join("nisaba.db");
     if db.is_file() {
-        match Store::open_shared(&settings.data) {
+        match Store::open_with(&settings.data, false, settings.secret_key_file.as_deref()) {
             Ok(store) => match (store.user_count(), store.project_ids()) {
                 (Ok(users), Ok(projects)) => println!(
                     "ok: the data directory holds {users} accounts and {} projects",
@@ -219,7 +236,8 @@ fn setup(args: &[String]) -> Result<(), String> {
             crate::limits::PASSWORD_MIN
         ));
     }
-    let store = Store::open_shared(&settings.data).map_err(|e| e.to_string())?;
+    let store = Store::open_with(&settings.data, false, settings.secret_key_file.as_deref())
+        .map_err(|e| e.to_string())?;
     if store.user_count().map_err(|e| e.to_string())? > 0 {
         return Err("this server already has an administrator".into());
     }

@@ -28,7 +28,7 @@ use base64::Engine as _;
 
 use crate::api::{FileEntry, GitPushResult, GitStatus};
 use crate::project;
-use crate::store::{ProjectGitRecord, Store, StoreError, now_secs};
+use crate::store::{ProjectGitRecord, SavedToken, Store, StoreError, now_secs};
 use crate::workspace_disk;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -226,7 +226,10 @@ pub fn validate_subdir(raw: Option<&str>) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let checked = project::check_path(s)?;
-    if checked.split('/').any(|seg| seg == ".git") {
+    if checked
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git"))
+    {
         return Err("subdirectory must not target .git".into());
     }
     Ok(Some(checked))
@@ -389,6 +392,52 @@ async fn exec_git(
     })
 }
 
+const BEHIND: &str = "GitHub has new commits. Pull first.";
+
+/// Whether git refused a push because the remote moved on in the meantime.
+fn is_behind(stderr: &str) -> bool {
+    let said = stderr.to_ascii_lowercase();
+    ["non-fast-forward", "fetch first", "[rejected]"]
+        .iter()
+        .any(|w| said.contains(w))
+}
+
+/// Says what a failed git command means for the person at the other end. Git's own
+/// words stay in the log: they name paths on the server.
+fn plain_words(stderr: &str) -> &'static str {
+    let said = stderr.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    if has(&["remote branch", "couldn't find remote ref"]) {
+        "This branch does not exist in the repository. An empty repository needs a first commit, such as a README."
+    } else if has(&[
+        "permission to",
+        "write access",
+        "error: 403",
+        "protected branch",
+    ]) {
+        "The repository refused the change. The token needs the permission Contents: Read and write, and the branch must accept pushes."
+    } else if has(&[
+        "authentication failed",
+        "could not read username",
+        "invalid username",
+        "repository not found",
+        "does not exist",
+        "error: 401",
+        "error: 404",
+    ]) {
+        "The repository was not found, or the token has no access to it. Check the address and the token."
+    } else if has(&[
+        "could not resolve host",
+        "failed to connect",
+        "connection refused",
+        "timed out",
+    ]) {
+        "The server could not reach the repository. Try again in a moment."
+    } else {
+        "Git could not finish. The server log has the details."
+    }
+}
+
 async fn run_git(
     cwd: Option<&Path>,
     args: &[&str],
@@ -409,7 +458,11 @@ async fn run_git(
             safe
         };
         tracing::warn!(error = %summary, "git command failed");
-        return Err(GitError::Failed(summary));
+        return Err(if is_behind(&summary) {
+            GitError::Behind(BEHIND.into())
+        } else {
+            GitError::Failed(plain_words(&summary).into())
+        });
     }
     Ok(out.stdout)
 }
@@ -475,6 +528,50 @@ fn install_clone(tmp: &Path, dest: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// The token to use with the connected repository.
+fn token_of(rec: &ProjectGitRecord) -> Result<Option<&str>, GitError> {
+    match &rec.token {
+        SavedToken::None => Ok(None),
+        SavedToken::Ready(token) => Ok(Some(token)),
+        SavedToken::Unreadable => Err(GitError::Failed(
+            "This server cannot read the saved access token, because its secret key has changed. \
+             An owner of the project has to enter a token again."
+                .into(),
+        )),
+    }
+}
+
+/// Replaces the saved access token, after the repository accepted the new one.
+pub async fn update_token(
+    store: &Store,
+    project_id: &str,
+    token: &str,
+    files: &[FileEntry],
+    allow_local: bool,
+) -> Result<GitStatus, GitError> {
+    let invalid = |message| GitError::Field {
+        field: "token",
+        message,
+    };
+    let token = validate_token(Some(token))
+        .map_err(invalid)?
+        .ok_or_else(|| invalid("Enter a token.".into()))?;
+    let rec = store
+        .get_project_git(project_id)?
+        .ok_or(GitError::NotConnected)?;
+    run_git(
+        None,
+        &["ls-remote", "--heads", "--", &rec.repo_url, &rec.branch],
+        Some(&token),
+        allow_local,
+    )
+    .await?;
+    if !store.set_git_token(project_id, &rec.repo_url, &token)? {
+        return Err(GitError::NotConnected);
+    }
+    status(store, project_id, files)
+}
+
 /// Ensures `DATA/git/{project_id}` is present, re-cloning if missing (e.g.
 /// after restoring a database backup).
 async fn ensure_clone(
@@ -491,7 +588,7 @@ async fn ensure_clone(
         &rec.project_id,
         &rec.repo_url,
         &rec.branch,
-        rec.token.as_deref(),
+        token_of(rec)?,
         allow_local,
     )
     .await?;
@@ -575,6 +672,7 @@ pub fn status(store: &Store, project_id: &str, files: &[FileEntry]) -> Result<Gi
             branch: None,
             subdir: None,
             has_token: false,
+            token_unreadable: false,
             last_commit: None,
             last_synced_at: None,
             in_sync: None,
@@ -610,7 +708,8 @@ fn status_for_record(
         repo_url: Some(rec.repo_url.clone()),
         branch: Some(rec.branch.clone()),
         subdir: rec.subdir.clone(),
-        has_token: rec.token.is_some(),
+        has_token: rec.token != SavedToken::None,
+        token_unreadable: rec.token == SavedToken::Unreadable,
         last_commit: rec.last_commit.clone(),
         last_synced_at: rec.last_synced_at,
         in_sync,
@@ -632,7 +731,7 @@ pub async fn fetch_and_reset(
     run_git(
         Some(&clone),
         &["fetch", "origin", &rec.branch],
-        rec.token.as_deref(),
+        token_of(&rec)?,
         allow_local,
     )
     .await?;
@@ -705,7 +804,7 @@ pub async fn push(
     run_git(
         Some(&clone),
         &["fetch", "origin", &rec.branch],
-        rec.token.as_deref(),
+        token_of(&rec)?,
         allow_local,
     )
     .await?;
@@ -718,13 +817,21 @@ pub async fn push(
     .await?;
     let behind: u64 = behind_str.trim().parse().unwrap_or(0);
     if behind > 0 {
-        return Err(GitError::Behind(
-            "Remote branch has new commits; pull first".into(),
-        ));
+        return Err(GitError::Behind(BEHIND.into()));
     }
 
     let prev_head = head_sha(&clone, allow_local).await?;
     let target = resolve_target_dir(&clone, rec.subdir.as_deref()).map_err(GitError::Failed)?;
+
+    // The clone may be ahead of what this project has merged: right after connecting,
+    // after a pull whose conflicts were left open, or after a fresh clone. Writing the
+    // project over it would silently undo the commits in between.
+    let merged = rec.last_synced_at.is_some() && rec.last_commit.as_deref() == Some(&*prev_head);
+    if !merged && !workspace_disk::is_empty_dir(&target) {
+        return Err(GitError::Behind(
+            "GitHub has files this project has not taken in yet. Pull first.".into(),
+        ));
+    }
 
     // 2. Materialize all current Nisaba files into the clone working tree.
     let store_mat = store.clone();
@@ -764,7 +871,7 @@ pub async fn push(
         });
     }
     if diff.status.code() != Some(1) {
-        let safe = redact_secrets(diff.stderr.trim(), rec.token.as_deref());
+        let safe = redact_secrets(diff.stderr.trim(), token_of(&rec)?);
         return Err(GitError::Failed(if safe.is_empty() {
             "git diff --cached failed".into()
         } else {
@@ -791,7 +898,7 @@ pub async fn push(
     let push_res = run_git(
         Some(&clone),
         &["push", "origin", &refspec],
-        rec.token.as_deref(),
+        token_of(&rec)?,
         allow_local,
     )
     .await;
@@ -806,17 +913,6 @@ pub async fn push(
         let _ = run_git(Some(&clone), &["clean", "-fd"], None, allow_local).await;
         let _ =
             workspace_disk::snapshot_dir_manifest(store.dir(), &manifest_key(project_id), &target);
-        if let GitError::Failed(ref msg) = err {
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("non-fast-forward")
-                || lower.contains("fetch first")
-                || lower.contains("[rejected]")
-            {
-                return Err(GitError::Behind(
-                    "Remote branch has new commits; pull first".into(),
-                ));
-            }
-        }
         return Err(err);
     }
 
@@ -940,6 +1036,36 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn failures_are_told_in_plain_words_without_server_paths() {
+        for (stderr, words) in [
+            (
+                "Cloning into '/data/git/.tmp-p-1'...\nfatal: Remote branch main not found in upstream origin",
+                "This branch does not exist",
+            ),
+            (
+                "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+                "not found, or the token",
+            ),
+            (
+                "remote: Permission to a/b.git denied to c.\nfatal: unable to access 'https://github.com/a/b/': The requested URL returned error: 403",
+                "refused the change",
+            ),
+            (
+                "fatal: unable to access: Could not resolve host: github.com",
+                "could not reach",
+            ),
+            ("fatal: /data/git/x: something else", "The server log"),
+        ] {
+            let said = plain_words(stderr);
+            assert!(said.contains(words), "{stderr} was told as {said}");
+        }
+        assert!(is_behind("! [rejected] HEAD -> main (fetch first)"));
+        assert!(!is_behind(
+            "! [remote rejected] main (protected branch hook declined)"
+        ));
     }
 
     #[test]

@@ -468,7 +468,7 @@ async fn an_expired_session_and_a_lost_membership_close_differently() {
     add(&owner, base, &project, "b@example.org", "editor").await;
     // The owner's session expires; Bea loses her membership.
     let (_, owner_cookie) = log_in(base).await;
-    let owner_sid = owner_cookie.split_once('=').unwrap().1;
+    let owner_sid = session_row(&owner_cookie);
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -526,6 +526,12 @@ async fn deleting_a_project_closes_its_sockets_and_removes_its_data() {
     let mut socket = Peer::connect(base, &cookie, &doomed, 41).await;
     socket.type_text(" Doomed").await;
     socket.saved().await;
+    let mirror = dir.path().join("projects").join(&doomed);
+    let waited = Instant::now();
+    while !mirror.join("main.typ").exists() && waited.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(mirror.join("main.typ").exists());
     // Only an owner may delete.
     let res = bob
         .delete(format!("{base}/api/projects/{doomed}"))
@@ -539,6 +545,7 @@ async fn deleting_a_project_closes_its_sockets_and_removes_its_data() {
         .await
         .unwrap();
     assert_eq!(res.status(), 204);
+    assert!(!mirror.exists(), "the copy on disk goes too");
     let (code, reason) = close_of(&mut socket.ws).await;
     assert_eq!(code, 4004);
     assert!(reason.contains("deleted"), "{reason}");

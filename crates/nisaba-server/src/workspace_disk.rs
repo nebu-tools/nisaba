@@ -37,6 +37,27 @@ fn is_ignored_file(name: &str) -> bool {
     IGNORED_FILES.contains(&name) || name.starts_with(".nisaba-tmp-")
 }
 
+/// Whether a project path has a counterpart on disk. Disk scans skip these names,
+/// so writing them would only make files Nisaba never sees again. `.git` is also
+/// refused for safety: its `config` names programs that `git` runs. The check
+/// ignores case because some file systems do.
+fn is_mirrored(path: &str) -> bool {
+    // Common filesystems hold names of at most 255 bytes.
+    if project::check_path(path).is_err() || path.split('/').any(|part| part.len() > 255) {
+        return false;
+    }
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
+    !is_git_dir(name)
+        && !is_ignored_file(name)
+        && !dirs
+            .split('/')
+            .any(|part| is_git_dir(part) || IGNORED_DIRS.contains(&part))
+}
+
+fn is_git_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
@@ -247,6 +268,9 @@ pub fn validate_disk_path(projects_root: Option<&Path>, raw: &str) -> Result<Str
 fn checked_no_symlink_path(dir_canon: &Path, rel: &str) -> Result<PathBuf, String> {
     let checked = project::check_path(rel)?;
     let parts: Vec<&str> = checked.split('/').collect();
+    if parts.iter().any(|part| is_git_dir(part)) {
+        return Err(format!("refusing to touch git metadata at {checked}"));
+    }
     let mut cur = dir_canon.to_path_buf();
     let mut deepest_existing = dir_canon.to_path_buf();
     let mut target_exists = false;
@@ -480,81 +504,29 @@ fn materialize_into_canonical_dir(
     let mut next: BTreeMap<String, ManifestEntry> = BTreeMap::new();
     let mut written_paths: BTreeSet<String> = BTreeSet::new();
 
-    for file in files {
-        if project::check_path(&file.path).is_err() {
-            continue;
-        }
-        let target = checked_no_symlink_path(dir_canon, &file.path)?;
-        let bytes = match (&file.text, &file.hash) {
-            (Some(text), _) => text.as_bytes().to_vec(),
-            (None, Some(hash)) => match store
-                .project_asset(project_id, hash)
-                .map_err(|e| e.to_string())?
-            {
-                Some(b) => b,
-                None => continue,
-            },
-            (None, None) => continue,
-        };
-        let digest = sha256_hex(&bytes);
-        written_paths.insert(file.path.clone());
-
-        let existing_hash = std::fs::symlink_metadata(&target)
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|_| std::fs::read(&target).ok())
-            .map(|existing| sha256_hex(&existing));
-
+    // One file that cannot be written must not keep the others off the disk.
+    let mut failed = None;
+    for file in files.iter().filter(|f| is_mirrored(&f.path)) {
         let force = force_paths.contains(&file.path);
-        if let Some(ref disk_hash) = existing_hash {
-            if disk_hash == &digest {
-                let stat = std::fs::symlink_metadata(&target)
-                    .ok()
-                    .and_then(|m| file_stat(&m));
-                next.insert(
-                    file.path.clone(),
-                    ManifestEntry {
-                        hash: digest,
-                        size: stat.map(|s| s.0),
-                        mtime_secs: stat.map(|s| s.1),
-                        mtime_nanos: stat.map(|s| s.2),
-                    },
-                );
-                continue;
+        let before = prev.get(&file.path);
+        match mirror_file(store, project_id, dir_canon, file, before, force) {
+            Ok(Mirrored::Unavailable) => {}
+            Ok(Mirrored::Kept(entry)) => {
+                written_paths.insert(file.path.clone());
+                next.extend(entry.map(|e| (file.path.clone(), e)));
             }
-            let prev_entry = prev.get(&file.path);
-            let matches_manifest = prev_entry.is_some_and(|e| e.hash == *disk_hash);
-            if !force && !matches_manifest {
-                // File exists on disk and differs from both manifest and Nisaba:
-                // preserve the external edit for explicit reconciliation.
-                if let Some(prev_e) = prev_entry {
-                    next.insert(file.path.clone(), prev_e.clone());
-                }
-                continue;
+            Err(e) => {
+                written_paths.insert(file.path.clone());
+                next.extend(before.map(|e| (file.path.clone(), e.clone())));
+                failed.get_or_insert(e);
             }
         }
-
-        create_parent_dirs_no_symlink(dir_canon, &file.path)?;
-        let target = checked_no_symlink_path(dir_canon, &file.path)?;
-        atomic_write(&target, &bytes)?;
-        let stat = std::fs::symlink_metadata(&target)
-            .ok()
-            .and_then(|m| file_stat(&m));
-        next.insert(
-            file.path.clone(),
-            ManifestEntry {
-                hash: digest,
-                size: stat.map(|s| s.0),
-                mtime_secs: stat.map(|s| s.1),
-                mtime_nanos: stat.map(|s| s.2),
-            },
-        );
     }
 
     // Remove files previously materialized by Nisaba that are no longer in the document,
     // unless they were externally modified on disk since the last manifest.
     for (old_rel, prev_entry) in &prev {
-        if !written_paths.contains(old_rel) && project::check_path(old_rel).is_ok() {
+        if !written_paths.contains(old_rel) && is_mirrored(old_rel) {
             let old_path = checked_no_symlink_path(dir_canon, old_rel)?;
             if std::fs::symlink_metadata(&old_path)
                 .ok()
@@ -574,7 +546,76 @@ fn materialize_into_canonical_dir(
     if update_manifest {
         write_manifest(store.dir(), manifest_key, &next)?;
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
+}
+
+enum Mirrored {
+    /// The content is not in the store, so there is nothing to mirror.
+    Unavailable,
+    /// The file is on disk, with its manifest entry. An external edit nobody
+    /// recorded before has none.
+    Kept(Option<ManifestEntry>),
+}
+
+/// Writes one file unless the disk already has it or holds an external edit.
+fn mirror_file(
+    store: &Store,
+    project_id: &str,
+    dir_canon: &Path,
+    file: &FileEntry,
+    before: Option<&ManifestEntry>,
+    force: bool,
+) -> Result<Mirrored, String> {
+    let target = checked_no_symlink_path(dir_canon, &file.path)?;
+    let bytes = match (&file.text, &file.hash) {
+        (Some(text), _) => text.as_bytes().to_vec(),
+        (None, Some(hash)) => match store
+            .project_asset(project_id, hash)
+            .map_err(|e| e.to_string())?
+        {
+            Some(b) => b,
+            None => return Ok(Mirrored::Unavailable),
+        },
+        (None, None) => return Ok(Mirrored::Unavailable),
+    };
+    let digest = sha256_hex(&bytes);
+    let on_disk = std::fs::symlink_metadata(&target)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|_| std::fs::read(&target).ok())
+        .map(|existing| sha256_hex(&existing));
+    if on_disk.as_ref() != Some(&digest) {
+        if let Some(disk) = &on_disk
+            && !force
+            && before.is_none_or(|e| e.hash != *disk)
+        {
+            // Differs from both the manifest and Nisaba: preserve the
+            // external edit for explicit reconciliation.
+            return Ok(Mirrored::Kept(before.cloned()));
+        }
+        create_parent_dirs_no_symlink(dir_canon, &file.path)?;
+        atomic_write(&checked_no_symlink_path(dir_canon, &file.path)?, &bytes)?;
+    }
+    let stat = std::fs::symlink_metadata(&target)
+        .ok()
+        .and_then(|m| file_stat(&m));
+    Ok(Mirrored::Kept(Some(ManifestEntry {
+        hash: digest,
+        size: stat.map(|s| s.0),
+        mtime_secs: stat.map(|s| s.1),
+        mtime_nanos: stat.map(|s| s.2),
+    })))
+}
+
+/// Removes the server's own copy of a deleted project. A linked host folder stays.
+pub fn remove_project_files(data_dir: &Path, project_id: &str) {
+    let dir = data_dir.join("projects").join(project_id);
+    if let Err(e) = std::fs::remove_dir_all(&dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(project_id, error = %e, "cannot remove the files of a deleted project");
+    }
+    remove_manifest(data_dir, project_id);
 }
 
 fn clean_empty_parents(file: &Path, stop_at: &Path) {
@@ -953,7 +994,7 @@ fn status_with_canonical_dir(
     let disk_files = dir_for_scan.map(scan_disk).unwrap_or_default();
 
     let mut nisaba_by_path: BTreeMap<String, &FileEntry> = BTreeMap::new();
-    for f in files {
+    for f in files.iter().filter(|f| is_mirrored(&f.path)) {
         nisaba_by_path.insert(f.path.clone(), f);
     }
 
@@ -1040,6 +1081,12 @@ fn status_with_canonical_dir(
     })
 }
 
+/// Whether `dir` holds no file that a sync would see.
+#[must_use]
+pub fn is_empty_dir(dir: &Path) -> bool {
+    scan_disk_stats(dir).is_empty()
+}
+
 /// Three-way merge plan for pulling a Git working tree into a Nisaba project.
 pub struct GitPullPlan {
     pub changes: Vec<DiskFileChange>,
@@ -1072,7 +1119,7 @@ pub fn plan_git_pull(
     let disk_files = dir_for_scan.as_deref().map(scan_disk).unwrap_or_default();
 
     let mut nisaba_by_path: BTreeMap<String, &FileEntry> = BTreeMap::new();
-    for f in files {
+    for f in files.iter().filter(|f| is_mirrored(&f.path)) {
         nisaba_by_path.insert(f.path.clone(), f);
     }
 
@@ -1165,7 +1212,17 @@ pub fn plan_git_pull(
                     continue;
                 }
                 let status = match (base_hash, nisaba_hash.as_deref()) {
-                    (None, _) if is_initial => DiskChangeKind::ModifiedOnDisk,
+                    // Before the first sync there is no common version, so only a file
+                    // nobody has written in may give way without asking.
+                    (None, _)
+                        if is_initial
+                            && entry
+                                .text
+                                .as_ref()
+                                .is_some_and(|t| t.trim().is_empty() || t == project::STARTER) =>
+                    {
+                        DiskChangeKind::ModifiedOnDisk
+                    }
                     (Some(base), Some(nh)) if base == nh => DiskChangeKind::ModifiedOnDisk,
                     _ => {
                         has_conflicts = true;
@@ -1231,7 +1288,7 @@ pub fn summary(
         .unwrap_or_default();
 
     let mut nisaba_by_path: BTreeMap<&str, &FileEntry> = BTreeMap::new();
-    for f in files {
+    for f in files.iter().filter(|f| is_mirrored(&f.path)) {
         nisaba_by_path.insert(&f.path, f);
     }
     let all_paths: BTreeSet<&str> = nisaba_by_path
@@ -1501,6 +1558,29 @@ fn build_reconcile_update_with_canonical_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_the_disk_refuses_does_not_keep_the_others_off_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let file = |path: &str| FileEntry {
+            id: path.into(),
+            path: path.into(),
+            text: Some("text".into()),
+            hash: None,
+        };
+        let long = "x".repeat(300);
+        let mirror = materialize(&store, None, "p", None, &[file(&long), file("z.typ")]).unwrap();
+        assert!(mirror.join("z.typ").exists());
+        assert!(summary(&store, None, "p", None, &[file(&long), file("z.typ")]).in_sync);
+
+        // A file stands where the project has a folder.
+        std::fs::write(mirror.join("a"), "in the way").unwrap();
+        let refused = materialize(&store, None, "p", None, &[file("a/b.typ"), file("zz.typ")]);
+        assert!(refused.is_err());
+        assert!(mirror.join("zz.typ").exists());
+        assert!(!mirror.join("z.typ").exists(), "removed files still go");
+    }
 
     #[test]
     fn manifest_reads_legacy_string_format_and_caches_stat_in_summary() {

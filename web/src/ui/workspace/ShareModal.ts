@@ -170,7 +170,7 @@ export const ShareModal = Html.component({
     PickedLinkRole: ($, { value }) => $.evolve({ linkRole: value }),
     CreateLink: ($) => $.evolve({ problem: null }).run(CreateLink.make({ project: $.props.project.id, role: $.model.linkRole, label: $.model.label.trim() })),
     CreatedLink: ($, { link }) =>
-      $.evolve({ links: [link, ...($.model.links ?? [])], label: "" }).run(Copy.make({ key: link.id, text: linkUrl(link.token) })),
+      $.evolve({ links: [link, ...($.model.links ?? [])], label: "" }).run(...(link.token ? [Copy.make({ key: link.id, text: linkUrl(link.token) })] : [])),
     Copy: ($, { key, text }) => $.evolve({}).run(Copy.make({ key, text })),
     Copied: ($, { key, done }) =>
       done
@@ -294,12 +294,14 @@ export const ShareModal = Html.component({
                                 h.span.class("font-bold").children(shareRoleName[l.role]),
                                 h.span.class("text-ink-2").children(", " + plural(l.guest_count, "guest")),
                               ),
-                              h.p.class("truncate font-source text-note text-ink-2 select-all").children(linkUrl(l.token)),
+                              l.token
+                                ? h.p.class("truncate font-source text-note text-ink-2 select-all").children(linkUrl(l.token))
+                                : h.p.class("text-note text-ink-2").children("This link still works, but its address can no longer be shown. Make a new one to share it again."),
                               h.p
                                 .class("text-note text-ink-2 break-words")
                                 .children([l.label, `${l.label ? "made" : "Made"} ${shortDate(l.created_at * 1000)}${l.created_by_name ? " by " + l.created_by_name : ""}`].filter(Boolean).join(", ")),
                             ),
-                            button(h, {
+                            l.token && button(h, {
                               label: copyLabel(l.id, "Copy"),
                               name: `${copyLabel(l.id, "Copy")}, link ${l.label ?? shareRoleName[l.role]}`,
                               icon: m.copied === l.id ? "check" : "link",

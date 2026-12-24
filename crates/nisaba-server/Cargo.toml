@@ -16,6 +16,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 axum-login = "0.19"
 base64 = "0.23"
+chacha20poly1305 = "0.11"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 loro = "1.21"

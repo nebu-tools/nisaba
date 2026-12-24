@@ -329,3 +329,56 @@ async fn an_interrupted_backup_is_completed_by_the_next() {
     let id = list[0]["id"].as_str().unwrap();
     assert_eq!(export(&client, &server.base, id).await.status(), 200);
 }
+
+/// A backup holds no key and no readable token. Restored alone, the server
+/// asks for the token again; with the old server's key everything opens.
+#[tokio::test]
+async fn a_backup_does_not_give_saved_tokens_away() {
+    use nisaba_server::store::{SavedToken, Store, default_key_file};
+    const TOKEN: &str = "ghp_never_in_a_backup";
+    let dir = tempfile::tempdir().unwrap();
+    let project = {
+        let server = Server::start(dir.path());
+        let (client, _) = sign_up(&server.base).await;
+        project_of(&client, &server.base, "Text").await
+    };
+    let url = "https://github.com/o/r";
+    Store::open(dir.path())
+        .unwrap()
+        .set_project_git(&project, url, "main", None, Some(TOKEN), None, None)
+        .unwrap();
+    let key = default_key_file(dir.path());
+
+    let dest = tempfile::tempdir().unwrap();
+    let said = ok(&backup(dir.path(), dest.path()));
+    assert!(said.contains(key.to_str().unwrap()), "{said}");
+    assert!(!default_key_file(dest.path()).exists());
+    let db = std::fs::read(dest.path().join("nisaba.db")).unwrap();
+    assert!(!db.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
+
+    let token = |data: &Path| {
+        let store = Store::open(data).unwrap();
+        store.get_project_git(&project).unwrap().unwrap().token
+    };
+    let target = tempfile::tempdir().unwrap();
+    let data = target.path().join("data");
+    let said = ok(&restore(dest.path(), &data));
+    assert!(said.contains("need the key of the old server"), "{said}");
+    assert!(token(&data) == SavedToken::Unreadable);
+    std::fs::copy(&key, default_key_file(&data)).unwrap();
+    assert!(token(&data) == SavedToken::Ready(TOKEN.into()));
+
+    // The key can be named instead; then the data directory gets none.
+    let named = target.path().join("named");
+    let out = nisaba(&[
+        "restore",
+        dest.path().to_str().unwrap(),
+        "--data",
+        named.to_str().unwrap(),
+        "--secret-key-file",
+        key.to_str().unwrap(),
+    ]);
+    let said = ok(&out);
+    assert!(!said.contains("need the key"), "{said}");
+    assert!(!default_key_file(&named).exists());
+}
