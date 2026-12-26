@@ -25,16 +25,12 @@ RUN WASM_BINDGEN_VER="$(awk '/name = "wasm-bindgen"/{getline; gsub(/.*= "|"/,"")
                                      crates/nisaba-compile-core/examples/measure.rs >/dev/null \
     && cargo build --locked --release --target wasm32-unknown-unknown -p nisaba-compile-wasm \
     && cargo build --locked --release -p nisaba-compile-core --example write-fonts \
-    && rm -rf crates/nisaba-*/src crates/nisaba-compile-core/examples \
-              target/wasm32-unknown-unknown/release/.fingerprint/nisaba-* \
-              target/wasm32-unknown-unknown/release/deps/libnisaba_* \
-              target/wasm32-unknown-unknown/release/deps/nisaba_* \
-              target/wasm32-unknown-unknown/release/nisaba_* \
-              target/release/.fingerprint/nisaba-* \
-              target/release/deps/libnisaba_* \
-              target/release/examples/write-fonts*
+    && cargo clean --release --target wasm32-unknown-unknown -p nisaba-compile-core -p nisaba-compile-wasm \
+    && cargo clean --release -p nisaba-compile-core \
+    && rm -rf crates/nisaba-*/src crates/nisaba-compile-core/examples
 COPY crates ./crates
-RUN cargo build --locked --release --target wasm32-unknown-unknown -p nisaba-compile-wasm \
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --target wasm32-unknown-unknown -p nisaba-compile-wasm \
     && mkdir -p web/src/wasm-generated web/public/fonts \
     && wasm-bindgen target/wasm32-unknown-unknown/release/nisaba_compile_wasm.wasm --target web --out-dir web/src/wasm-generated \
     && cargo run --locked --release -q -p nisaba-compile-core --example write-fonts -- web/public/fonts
@@ -63,14 +59,12 @@ RUN mkdir -p crates/nisaba-compile-core/src crates/nisaba-compile-wasm/src \
              crates/nisaba-server/src/lib.rs crates/nisaba-sync/src/lib.rs \
     && printf 'fn main() {}\n' > crates/nisaba-server/src/main.rs \
     && cargo build --locked --release -p nisaba-server \
-    && rm -rf crates/nisaba-*/src \
-              target/release/.fingerprint/nisaba-* \
-              target/release/deps/libnisaba_* \
-              target/release/deps/nisaba_* \
-              target/release/nisaba*
+    && cargo clean --release -p nisaba-compile-core -p nisaba-sync -p nisaba-server \
+    && rm -rf crates/nisaba-*/src
 COPY crates ./crates
 COPY --from=web-builder /app/web/dist-server ./web/dist-server
-RUN cargo build --locked --release -p nisaba-server
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release -p nisaba-server
 
 # Stage 4: minimal non-root runtime image.
 FROM debian:bookworm-slim AS runtime
