@@ -176,6 +176,11 @@ jobs:
 
       - uses: actions/download-artifact@v7
         with:
+          name: web-dist-server
+          path: web/dist-server
+
+      - uses: actions/download-artifact@v7
+        with:
           name: nisaba-bin
           path: target/debug
 
