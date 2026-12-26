@@ -5,9 +5,31 @@ FROM rust:1.100-bookworm AS wasm-builder
 WORKDIR /app
 RUN rustup target add wasm32-unknown-unknown
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY crates/nisaba-compile-core/Cargo.toml crates/nisaba-compile-core/Cargo.toml
+COPY crates/nisaba-compile-wasm/Cargo.toml crates/nisaba-compile-wasm/Cargo.toml
+COPY crates/nisaba-server/Cargo.toml crates/nisaba-server/Cargo.toml
+COPY crates/nisaba-sync/Cargo.toml crates/nisaba-sync/Cargo.toml
+# Install prebuilt wasm-bindgen-cli (with source fallback) and precompile all
+# third-party Rust dependencies into cached Docker layers keyed on Cargo.lock.
 RUN WASM_BINDGEN_VER="$(awk '/name = "wasm-bindgen"/{getline; gsub(/.*= "|"/,""); print; exit}' Cargo.lock)" \
-    && cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VER}" \
+    && ARCH="$(uname -m)" \
+    && URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VER}/wasm-bindgen-${WASM_BINDGEN_VER}-${ARCH}-unknown-linux-musl.tar.gz" \
+    && (curl -fsSL "$URL" | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-bindgen' \
+        || cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VER}") \
+    && mkdir -p crates/nisaba-compile-core/src crates/nisaba-compile-core/examples \
+                crates/nisaba-compile-wasm/src crates/nisaba-server/src crates/nisaba-sync/src \
+    && touch crates/nisaba-compile-core/src/lib.rs crates/nisaba-compile-wasm/src/lib.rs \
+             crates/nisaba-server/src/lib.rs crates/nisaba-sync/src/lib.rs \
+    && printf 'fn main() {}\n' | tee crates/nisaba-server/src/main.rs \
+                                     crates/nisaba-compile-core/examples/write-fonts.rs \
+                                     crates/nisaba-compile-core/examples/measure.rs >/dev/null \
+    && cargo build --locked --release --target wasm32-unknown-unknown -p nisaba-compile-wasm \
+    && cargo build --locked --release -p nisaba-compile-core --example write-fonts \
+    && cargo clean --release --target wasm32-unknown-unknown -p nisaba-compile-core -p nisaba-compile-wasm \
+    && cargo clean --release -p nisaba-compile-core \
+    && rm -rf crates/nisaba-*/src crates/nisaba-compile-core/examples
+COPY crates ./crates
+RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --target wasm32-unknown-unknown -p nisaba-compile-wasm \
     && mkdir -p web/src/wasm-generated web/public/fonts \
     && wasm-bindgen target/wasm32-unknown-unknown/release/nisaba_compile_wasm.wasm --target web --out-dir web/src/wasm-generated \
@@ -27,9 +49,22 @@ RUN bun run build
 FROM rust:1.100-bookworm AS server-builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+COPY crates/nisaba-compile-core/Cargo.toml crates/nisaba-compile-core/Cargo.toml
+COPY crates/nisaba-compile-wasm/Cargo.toml crates/nisaba-compile-wasm/Cargo.toml
+COPY crates/nisaba-server/Cargo.toml crates/nisaba-server/Cargo.toml
+COPY crates/nisaba-sync/Cargo.toml crates/nisaba-sync/Cargo.toml
+RUN mkdir -p crates/nisaba-compile-core/src crates/nisaba-compile-wasm/src \
+             crates/nisaba-server/src crates/nisaba-sync/src \
+    && touch crates/nisaba-compile-core/src/lib.rs crates/nisaba-compile-wasm/src/lib.rs \
+             crates/nisaba-server/src/lib.rs crates/nisaba-sync/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/nisaba-server/src/main.rs \
+    && cargo build --locked --release -p nisaba-server \
+    && cargo clean --release -p nisaba-compile-core -p nisaba-sync -p nisaba-server \
+    && rm -rf crates/nisaba-*/src
 COPY crates ./crates
 COPY --from=web-builder /app/web/dist-server ./web/dist-server
-RUN cargo build --locked --release -p nisaba-server
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release -p nisaba-server
 
 # Stage 4: minimal non-root runtime image.
 FROM debian:bookworm-slim AS runtime
