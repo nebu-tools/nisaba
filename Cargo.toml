@@ -31,3 +31,12 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Argon2id (19 MiB, 2 passes) runs on every test server startup, signup, and login.
+# Compiling argon2 and blake2 with optimizations keeps production hash parameters
+# in dev/test builds without multi-second debug-mode stalls.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
