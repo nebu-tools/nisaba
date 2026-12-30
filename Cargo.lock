@@ -2511,9 +2511,9 @@ dependencies = [
 
 [[package]]
 name = "loro"
-version = "1.21.2"
+version = "1.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5c575819b23933d2a5ad9adcedfe13a661c81e93ebd5c90343eff2d85888df9"
+checksum = "832899fe9b2c9b6940e1c5f20a4ab80d79a017101460c224eb269e6933eb0e5e"
 dependencies = [
  "bytes",
  "enum-as-inner 0.6.1",
@@ -2558,9 +2558,9 @@ dependencies = [
 
 [[package]]
 name = "loro-internal"
-version = "1.21.2"
+version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28b5bc13395b556a78e485b4449b7950cbe553d852eea5d8e2f69670c9f66441"
+checksum = "4c2e9a728e68d3492d5813314ebaa6439046171882f88641d2e44426e9ad5b39"
 dependencies = [
  "append-only-bytes",
  "arref",
