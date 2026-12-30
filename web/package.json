@@ -22,7 +22,7 @@
     "@codemirror/view": "6.44.4",
     "@lezer/highlight": "1.2.5",
     "loro-crdt": "1.21.2",
-    "effect": "4.2.1",
+    "effect": "4.2.2",
     "@codemirror/lint": "6.9.8"
   },
   "devDependencies": {
