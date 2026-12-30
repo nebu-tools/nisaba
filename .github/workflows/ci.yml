@@ -204,7 +204,7 @@ jobs:
 
       - name: Restore Playwright browser
         id: browser_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw.outputs.version }}
@@ -221,7 +221,7 @@ jobs:
 
       - name: Save Playwright browser
         if: github.event_name == 'push' && matrix.shard == 1 && steps.browser_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.browser_cache.outputs.cache-primary-key }}
