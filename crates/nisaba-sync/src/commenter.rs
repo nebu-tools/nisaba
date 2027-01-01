@@ -87,7 +87,18 @@ struct BeforeRun {
     len: usize,
     ins: Option<LoroValue>,
     ins_author: Option<String>,
+    del: Option<LoroValue>,
     del_author: Option<String>,
+}
+
+fn non_null_attr<S: std::hash::BuildHasher>(
+    attrs: Option<&HashMap<String, LoroValue, S>>,
+    key: &str,
+) -> Option<LoroValue> {
+    attrs
+        .and_then(|a| a.get(key))
+        .filter(|v| !matches!(v, LoroValue::Null))
+        .cloned()
 }
 
 fn before_runs(text: &LoroText) -> Vec<BeforeRun> {
@@ -102,8 +113,9 @@ fn before_runs(text: &LoroText) -> Vec<BeforeRun> {
             let del_author = mark_author_fx(attributes.as_ref(), DELETED);
             runs.push(BeforeRun {
                 len,
-                ins: attributes.as_ref().and_then(|a| a.get(INSERTED)).cloned(),
+                ins: non_null_attr(attributes.as_ref(), INSERTED),
                 ins_author,
+                del: non_null_attr(attributes.as_ref(), DELETED),
                 del_author,
             });
         }
@@ -166,7 +178,17 @@ fn check_text_deltas(before_text: &LoroText, deltas: &[TextDelta], user_id: &str
                         }
                         DELETED => {
                             if !matches!(val, LoroValue::Null) {
-                                return false;
+                                // A concurrent insertion landing strictly inside another user's
+                                // existing `del` mark inherits that mark in Loro even though `del`
+                                // uses `ExpandType::None`. Allow it only when both adjacent
+                                // characters in `before` already carry this exact `del` value.
+                                let inherited = pos > 0
+                                    && all_in_range(&runs, pos - 1, 2, |r| {
+                                        r.del.as_ref() == Some(val)
+                                    });
+                                if !inherited {
+                                    return false;
+                                }
                             }
                         }
                         _ => return false,
@@ -197,6 +219,11 @@ fn check_text_deltas(before_text: &LoroText, deltas: &[TextDelta], user_id: &str
                                     }) {
                                         return false;
                                     }
+                                } else if all_in_range(&runs, pos, *retain, |r| {
+                                    r.del.as_ref() == Some(val)
+                                }) {
+                                    // A pre-existing `del` mark may be re-emitted unchanged (for
+                                    // example when a concurrent `del` mark loses LWW tie-breaking).
                                 } else {
                                     // Adding a `del` mark authored by `user_id`, without overwriting another author's `del`.
                                     let Some(m) = parse_mark(val) else {
@@ -1396,6 +1423,204 @@ mod tests {
             .unwrap();
         let u = export_diff(&c, &doc);
         assert!(check_commenter_update(&doc, &u, "u_comm").is_ok());
+    }
+
+    #[test]
+    fn concurrent_same_offset_suggestions_and_editor_inserts_do_not_interleave_or_bleed_marks() {
+        for (peer_a, peer_b) in [(2u64, 10u64), (10u64, 2u64)] {
+            // 1. Two commenters concurrently suggest insertions at the exact same offset.
+            let (base, fid) = base_doc();
+            let a = fork_for_peer(&base, peer_a);
+            let ta = file_text(&a, &fid);
+            ta.insert(5, " alpha").unwrap();
+            ta.mark(5..11, INSERTED, mark_val("sA", "u_alice", 100))
+                .unwrap();
+            let ua = export_diff(&a, &base);
+
+            let b = fork_for_peer(&base, peer_b);
+            let tb = file_text(&b, &fid);
+            tb.insert(5, " beta").unwrap();
+            tb.mark(5..10, INSERTED, mark_val("sB", "u_bob", 100))
+                .unwrap();
+            let ub = export_diff(&b, &base);
+
+            let room = base.fork();
+            configure_text_styles(&room);
+            assert!(check_commenter_update(&room, &ua, "u_alice").is_ok());
+            room.import(&ua).unwrap();
+            assert!(check_commenter_update(&room, &ub, "u_bob").is_ok());
+            room.import(&ub).unwrap();
+
+            let merged = file_text(&room, &fid).to_string();
+            assert!(
+                merged == "Hello alpha beta world!" || merged == "Hello beta alpha world!",
+                "expected non-interleaved suggestions, got {merged:?}"
+            );
+            // Each author's inserted run keeps its own `ins` mark without bleeding into the other.
+            let deltas = file_text(&room, &fid).to_delta();
+            for (piece, expected_author) in [(" alpha", "u_alice"), (" beta", "u_bob")] {
+                let d = deltas
+                    .iter()
+                    .find(|d| matches!(d, TextDelta::Insert { insert, .. } if insert == piece))
+                    .expect("contiguous run for suggestion");
+                let TextDelta::Insert { attributes, .. } = d else {
+                    unreachable!();
+                };
+                assert_eq!(
+                    mark_author_fx(attributes.as_ref(), INSERTED).as_deref(),
+                    Some(expected_author)
+                );
+            }
+
+            // 2. Editor direct insert and commenter suggestion concurrently at the exact same offset.
+            let (base2, fid2) = base_doc();
+            let ed = fork_for_peer(&base2, peer_a);
+            file_text(&ed, &fid2).insert(5, " direct").unwrap();
+            let u_ed = export_diff(&ed, &base2);
+
+            let comm = fork_for_peer(&base2, peer_b);
+            let tc = file_text(&comm, &fid2);
+            tc.insert(5, " suggested").unwrap();
+            tc.mark(5..15, INSERTED, mark_val("sC", "u_comm", 100))
+                .unwrap();
+            let u_comm = export_diff(&comm, &base2);
+
+            let room2 = base2.fork();
+            configure_text_styles(&room2);
+            room2.import(&u_ed).unwrap();
+            assert!(check_commenter_update(&room2, &u_comm, "u_comm").is_ok());
+            room2.import(&u_comm).unwrap();
+
+            let merged2 = file_text(&room2, &fid2).to_string();
+            assert!(
+                merged2 == "Hello direct suggested world!"
+                    || merged2 == "Hello suggested direct world!",
+                "expected non-interleaved edit+suggestion, got {merged2:?}"
+            );
+            // The editor's direct text must stay plain (never inherit the concurrent `ins` mark).
+            let direct_has_ins = file_text(&room2, &fid2).to_delta().iter().any(|d| {
+                matches!(
+                    d,
+                    TextDelta::Insert { insert, attributes }
+                        if insert.contains("direct")
+                            && mark_author_fx(attributes.as_ref(), INSERTED).is_some()
+                )
+            });
+            assert!(
+                !direct_has_ins,
+                "editor insert inherited concurrent ins mark"
+            );
+        }
+    }
+
+    #[test]
+    fn commenter_concurrent_insert_inside_others_del_mark_accepted_but_forging_del_rejected() {
+        for (peer_a, peer_b) in [(2u64, 10u64), (10u64, 2u64)] {
+            let (base, fid) = base_doc();
+
+            // User A marks "world" (6..11) as `del`.
+            let a = fork_for_peer(&base, peer_a);
+            file_text(&a, &fid)
+                .mark(6..11, DELETED, mark_val("dA", "u_alice", 100))
+                .unwrap();
+            let ua = export_diff(&a, &base);
+
+            // Concurrently (before seeing A's `del`), commenter B suggests inserting "NEW" at 8 ("wo|rld").
+            let b = fork_for_peer(&base, peer_b);
+            let tb = file_text(&b, &fid);
+            tb.insert(8, "NEW").unwrap();
+            tb.mark(8..11, INSERTED, mark_val("sB", "u_bob", 100))
+                .unwrap();
+            let ub = export_diff(&b, &base);
+
+            let room = base.fork();
+            configure_text_styles(&room);
+            room.import(&ua).unwrap();
+            assert!(
+                check_commenter_update(&room, &ub, "u_bob").is_ok(),
+                "legitimate concurrent insert inside del must not be rejected (peers {peer_a}/{peer_b})"
+            );
+            room.import(&ub).unwrap();
+            assert_eq!(file_text(&room, &fid).to_string(), "Hello woNEWrld!");
+        }
+
+        // Security check: forging a `del` mark on newly inserted text at the boundary of `del`,
+        // outside `del`, or with a mismatched `del` payload inside `del` must still be rejected.
+        let (doc, fid) = base_doc();
+        file_text(&doc, &fid)
+            .mark(6..11, DELETED, mark_val("dA", "u_alice", 100))
+            .unwrap();
+        doc.commit();
+
+        // At start boundary of `del` (offset 6): forging dA is forbidden.
+        let c1 = fork_for_peer(&doc, 3);
+        let t1 = file_text(&c1, &fid);
+        t1.insert(6, "X").unwrap();
+        t1.mark(6..7, INSERTED, mark_val("s1", "u_bob", 200))
+            .unwrap();
+        t1.mark(6..7, DELETED, mark_val("dA", "u_alice", 100))
+            .unwrap();
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c1, &doc), "u_bob"),
+            Err(SyncError::Forbidden)
+        ));
+
+        // Inside `del` (offset 8): forging a different `del` payload is forbidden.
+        let c2 = fork_for_peer(&doc, 4);
+        let t2 = file_text(&c2, &fid);
+        t2.insert(8, "X").unwrap();
+        t2.mark(8..9, INSERTED, mark_val("s2", "u_bob", 200))
+            .unwrap();
+        t2.mark(8..9, DELETED, mark_val("dFake", "u_alice", 999))
+            .unwrap();
+        assert!(matches!(
+            check_commenter_update(&doc, &export_diff(&c2, &doc), "u_bob"),
+            Err(SyncError::Forbidden)
+        ));
+    }
+
+    #[test]
+    fn commenter_concurrent_del_losing_lww_accepted_while_overwriting_others_del_rejected() {
+        let (base, fid) = base_doc();
+
+        // Alice (higher peer 10) marks "world" (6..11) as `del`.
+        let a = fork_for_peer(&base, 10);
+        file_text(&a, &fid)
+            .mark(6..11, DELETED, mark_val("dA", "u_alice", 100))
+            .unwrap();
+        let ua = export_diff(&a, &base);
+
+        // Concurrently, Bob (lower peer 2) marks "Hello world" (0..11) as `del`.
+        // On "world", Alice's `del` wins LWW and Loro re-emits Alice's unchanged `del` mark.
+        let b = fork_for_peer(&base, 2);
+        file_text(&b, &fid)
+            .mark(0..11, DELETED, mark_val("dB", "u_bob", 100))
+            .unwrap();
+        let ub = export_diff(&b, &base);
+
+        let room = base.fork();
+        configure_text_styles(&room);
+        room.import(&ua).unwrap();
+        assert!(
+            check_commenter_update(&room, &ub, "u_bob").is_ok(),
+            "concurrent del that loses LWW must not be falsely rejected"
+        );
+        room.import(&ub).unwrap();
+
+        // Alice's `del` on "world" stayed intact, while Bob's `del` applied to "Hello ".
+        let runs = before_runs(&file_text(&room, &fid));
+        assert_eq!(runs[0].del_author.as_deref(), Some("u_bob"));
+        assert_eq!(runs[1].del_author.as_deref(), Some("u_alice"));
+
+        // Overwriting Alice's existing `del` directly (non-concurrent or winning LWW) remains forbidden.
+        let c = fork_for_peer(&room, 20);
+        file_text(&c, &fid)
+            .mark(6..11, DELETED, mark_val("dC", "u_bob", 200))
+            .unwrap();
+        assert!(matches!(
+            check_commenter_update(&room, &export_diff(&c, &room), "u_bob"),
+            Err(SyncError::Forbidden)
+        ));
     }
 
     #[test]

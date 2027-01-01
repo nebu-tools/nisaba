@@ -63,18 +63,86 @@ export function minimalDiff(before: string, after: string): { from: number; to: 
   }
 }
 
-/** Applies a CodeMirror ChangeSet to `text`, preserving CRLF offsets and line endings. */
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff
+
+/** Returns the `ins`/`del` mark ids on the single codepoint immediately before or after `at`. */
+function neighborMarks(
+  text: LoroText,
+  cur: string,
+  at: number,
+  side: "before" | "after",
+): { ins: string | undefined; del: string | undefined } | undefined {
+  let start: number
+  let end: number
+  if (side === "before") {
+    if (at <= 0) return undefined
+    const step = at >= 2 && isLowSurrogate(cur.charCodeAt(at - 1)) && isHighSurrogate(cur.charCodeAt(at - 2)) ? 2 : 1
+    start = at - step
+    end = at
+  } else {
+    if (at >= cur.length) return undefined
+    const step = at + 2 <= cur.length && isHighSurrogate(cur.charCodeAt(at)) && isLowSurrogate(cur.charCodeAt(at + 1)) ? 2 : 1
+    start = at
+    end = at + step
+  }
+  const delta = text.sliceDelta(start, end)[0]
+  const attrs = delta?.attributes
+  if (!attrs) return undefined
+  const ins = parseMark(attrs[INSERTED])?.id
+  const del = parseMark(attrs[DELETED])?.id
+  return ins || del ? { ins, del } : undefined
+}
+
+/**
+ * Applies a CodeMirror ChangeSet to `text`, preserving CRLF offsets and line endings.
+ *
+ * Mirrors `crates/nisaba-server/src/review.rs::settle`: direct typing that merely
+ * touches the right edge of a suggestion (`ins` uses `expand: "after"`) does not
+ * get absorbed into that suggestion, while editing strictly inside a suggestion keeps
+ * the surrounding mark.
+ */
 export function applyChangesToLoro(text: LoroText, changes: ChangeSet, loroBefore = text.toString()): void {
   const useCrlf = loroBefore.includes("\r\n")
+  let cur = loroBefore
   let shift = 0
+  let mutated = false
   changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    if (mutated) cur = text.toString()
     const loroFrom = cmToLoroOffset(loroBefore, fromA) + shift
     const loroTo = cmToLoroOffset(loroBefore, toA) + shift
     let insert = inserted.toString()
     if (useCrlf) insert = insert.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n")
+
+    // Only a non-empty insert with a marked left neighbor can inherit `ins` (expand: "after")
+    // or `del` (strictly inside a `del` span).
+    const before = insert.length > 0 ? neighborMarks(text, cur, loroFrom, "before") : undefined
+    let throughIns: string | undefined
+    let throughDel: string | undefined
+    if (before) {
+      const after = neighborMarks(text, cur, loroTo, "after")
+      throughIns = before.ins && before.ins === after?.ins ? before.ins : undefined
+      throughDel = before.del && before.del === after?.del ? before.del : undefined
+    }
+
     if (loroTo > loroFrom) text.delete(loroFrom, loroTo - loroFrom)
-    if (insert.length > 0) text.insert(loroFrom, insert)
+    if (insert.length > 0) {
+      text.insert(loroFrom, insert)
+      if (before) {
+        let strayIns = false
+        let strayDel = false
+        for (const delta of text.sliceDelta(loroFrom, loroFrom + insert.length)) {
+          const ins = parseMark(delta.attributes?.[INSERTED])?.id
+          const del = parseMark(delta.attributes?.[DELETED])?.id
+          if (ins && ins !== throughIns) strayIns = true
+          if (del && del !== throughDel) strayDel = true
+        }
+        if (strayIns) text.unmark({ start: loroFrom, end: loroFrom + insert.length }, INSERTED)
+        if (strayDel) text.unmark({ start: loroFrom, end: loroFrom + insert.length }, DELETED)
+      }
+    }
     shift += insert.length - (loroTo - loroFrom)
+    mutated = true
   })
 }
 

@@ -17,10 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use loro::{
-    ExportMode, LoroDoc, LoroMap, LoroText, LoroValue, UpdateOptions, ValueOrContainer,
-    VersionVector,
-};
+use loro::{ExportMode, LoroDoc, LoroMap, LoroText, LoroValue, ValueOrContainer, VersionVector};
 use sha2::{Digest, Sha256};
 
 use crate::api::{
@@ -1333,8 +1330,9 @@ pub fn summary(
 
 /// Builds a Loro update applying disk reconciliation resolutions.
 ///
-/// Text updates use `LoroText::update` (minimal diff) so existing comment
-/// cursors stay anchored to surviving text.
+/// Text updates use `project::update_text_by_words` so existing comment
+/// cursors stay anchored to surviving text without splitting rewritten words
+/// on coincidental shared letters.
 pub fn build_reconcile_update(
     store: &Store,
     projects_root: Option<&Path>,
@@ -1487,8 +1485,7 @@ fn build_reconcile_update_with_canonical_dir(
                             entry.get("text")
                         {
                             if t.to_string() != new_text {
-                                t.update(&new_text, UpdateOptions::default())
-                                    .map_err(|e| e.to_string())?;
+                                project::update_text_by_words(&t, &new_text)?;
                             }
                         } else {
                             let t = entry

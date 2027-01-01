@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use loro::cursor::{Cursor, Side};
 use loro::{
     ContainerTrait as _, ExportMode, Frontiers, LoroDoc, LoroMap, LoroText, LoroValue, TextDelta,
-    UpdateOptions, ValueOrContainer, VersionVector,
+    ValueOrContainer, VersionVector,
 };
 
 use crate::api::{CheckpointFileDiff, CheckpointFileStatus, FileEntry, View};
@@ -828,9 +828,7 @@ fn reconcile_files(
                 ),
             };
             if text_container.to_string() != target_text {
-                text_container
-                    .update(&target_text, UpdateOptions::default())
-                    .map_err(|e| e.to_string())?;
+                update_text_by_words(&text_container, &target_text)?;
             }
             sync_text_marks(&text_container, &tf.marks)?;
             if replaced {
@@ -982,6 +980,368 @@ fn reanchor_threads(
             .insert("end", encoded_end)
             .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// Maximum Myers edit distance before falling back to replacing a whole changed span.
+const MAX_LINE_DIFF_STEPS: usize = 512;
+const MAX_TOKEN_DIFF_STEPS: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeqOp {
+    Equal(usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+/// Shortest edit script between `old` and `new` using bounded Myers diff.
+/// Falls back to a single replace of the differing middle span if the edit
+/// distance exceeds `max_d`.
+fn myers_diff<T: Eq>(old: &[T], new: &[T], max_d: usize) -> Vec<SeqOp> {
+    let head = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let a = &old[head..old.len() - tail];
+    let b = &new[head..new.len() - tail];
+
+    let mut ops = Vec::new();
+    if head > 0 {
+        ops.push(SeqOp::Equal(head));
+    }
+    if a.is_empty() {
+        if !b.is_empty() {
+            ops.push(SeqOp::Insert(b.len()));
+        }
+    } else if b.is_empty() {
+        ops.push(SeqOp::Delete(a.len()));
+    } else {
+        ops.extend(myers_core(a, b, max_d));
+    }
+    if tail > 0 {
+        ops.push(SeqOp::Equal(tail));
+    }
+    ops
+}
+
+fn myers_core<T: Eq>(old: &[T], new: &[T], max_d: usize) -> Vec<SeqOp> {
+    let old_len = old.len();
+    let new_len = new.len();
+    let limit = (old_len + new_len).min(max_d);
+
+    let mut trace: Vec<Vec<Option<usize>>> = Vec::new();
+    // d = 0 snake from (0, 0).
+    let mut x0 = 0usize;
+    while x0 < old_len && x0 < new_len && old[x0] == new[x0] {
+        x0 += 1;
+    }
+    if x0 == old_len && x0 == new_len {
+        return vec![SeqOp::Equal(old_len)];
+    }
+    trace.push(vec![Some(x0)]);
+
+    let candidates = |prev: &[Option<usize>], step: usize, cur_idx: usize| {
+        let down = prev
+            .get(cur_idx)
+            .copied()
+            .flatten()
+            .filter(|&px| px + step >= cur_idx && px + step - cur_idx <= new_len);
+        let right = cur_idx
+            .checked_sub(2)
+            .and_then(|i| prev.get(i).copied().flatten())
+            .and_then(|px| (px < old_len).then_some(px + 1))
+            .filter(|&x| x + step >= cur_idx && x + step - cur_idx <= new_len);
+        (down, right)
+    };
+
+    let mut found = None;
+    'search: for step in 1..=limit {
+        let prev = &trace[step - 1];
+        let mut cur = vec![None; 2 * step + 1];
+        for cur_idx in (0..=2 * step).step_by(2) {
+            let (down, right) = candidates(prev, step, cur_idx);
+            let Some(mut x) = (match (down, right) {
+                (Some(dx), Some(rx)) => Some(dx.max(rx)),
+                (Some(dx), None) => Some(dx),
+                (None, Some(rx)) => Some(rx),
+                (None, None) => None,
+            }) else {
+                continue;
+            };
+            let mut y = x + step - cur_idx;
+            while x < old_len && y < new_len && old[x] == new[y] {
+                x += 1;
+                y += 1;
+            }
+            cur[cur_idx] = Some(x);
+            if x == old_len && y == new_len {
+                found = Some(step);
+                break 'search;
+            }
+        }
+        trace.push(cur);
+    }
+
+    let Some(found_d) = found else {
+        return vec![SeqOp::Delete(old_len), SeqOp::Insert(new_len)];
+    };
+
+    let mut rev_ops = Vec::new();
+    let (mut x, mut y) = (old_len, new_len);
+    for step in (1..=found_d).rev() {
+        let prev = &trace[step - 1];
+        let cur_idx = x + step - y;
+        let (down, right) = candidates(prev, step, cur_idx);
+        if down >= right {
+            let prev_x = down.expect("valid Myers down predecessor");
+            let prev_y = prev_x + (step - 1) - cur_idx;
+            if x > prev_x {
+                rev_ops.push(SeqOp::Equal(x - prev_x));
+            }
+            rev_ops.push(SeqOp::Insert(1));
+            x = prev_x;
+            y = prev_y;
+        } else {
+            let rx = right.expect("valid Myers right predecessor");
+            let prev_x = rx - 1;
+            let prev_y = rx + step - cur_idx;
+            if x > rx {
+                rev_ops.push(SeqOp::Equal(x - rx));
+            }
+            rev_ops.push(SeqOp::Delete(1));
+            x = prev_x;
+            y = prev_y;
+        }
+    }
+    if x > 0 {
+        rev_ops.push(SeqOp::Equal(x));
+    }
+    rev_ops.reverse();
+
+    // Merge consecutive ops of the same kind.
+    let mut merged: Vec<SeqOp> = Vec::with_capacity(rev_ops.len());
+    for op in rev_ops {
+        match (merged.last_mut(), op) {
+            (Some(SeqOp::Equal(left)), SeqOp::Equal(right))
+            | (Some(SeqOp::Delete(left)), SeqOp::Delete(right))
+            | (Some(SeqOp::Insert(left)), SeqOp::Insert(right)) => *left += right,
+            _ => merged.push(op),
+        }
+    }
+    merged
+}
+
+/// Splits `s` into indivisible word tokens, horizontal whitespace runs, line
+/// breaks, and individual punctuation characters so diffs never split a word
+/// on coincidental shared letters.
+fn tokenize_words(s: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &s[i..];
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        let end = if c.is_alphanumeric() || c == '_' {
+            let mut j = i + c.len_utf8();
+            while let Some(next) = s[j..].chars().next() {
+                if next.is_alphanumeric() || next == '_' {
+                    j += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            j
+        } else if c == ' ' || c == '\t' {
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            j
+        } else if c == '\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i + 2
+        } else {
+            i + c.len_utf8()
+        };
+        tokens.push(&s[i..end]);
+        i = end;
+    }
+    tokens
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpanEdit {
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+    equal: bool,
+}
+
+fn ops_to_spans(ops: &[SeqOp]) -> Vec<SpanEdit> {
+    let mut out: Vec<SpanEdit> = Vec::new();
+    let (mut oi, mut ni) = (0usize, 0usize);
+    for &op in ops {
+        match op {
+            SeqOp::Equal(n) => {
+                out.push(SpanEdit {
+                    old_start: oi,
+                    old_end: oi + n,
+                    new_start: ni,
+                    new_end: ni + n,
+                    equal: true,
+                });
+                oi += n;
+                ni += n;
+            }
+            SeqOp::Delete(n) => {
+                if let Some(last) = out.last_mut().filter(|s| !s.equal) {
+                    last.old_end += n;
+                } else {
+                    out.push(SpanEdit {
+                        old_start: oi,
+                        old_end: oi + n,
+                        new_start: ni,
+                        new_end: ni,
+                        equal: false,
+                    });
+                }
+                oi += n;
+            }
+            SeqOp::Insert(n) => {
+                if let Some(last) = out.last_mut().filter(|s| !s.equal) {
+                    last.new_end += n;
+                } else {
+                    out.push(SpanEdit {
+                        old_start: oi,
+                        old_end: oi,
+                        new_start: ni,
+                        new_end: ni + n,
+                        equal: false,
+                    });
+                }
+                ni += n;
+            }
+        }
+    }
+    out
+}
+
+/// Applies a word-token diff for one changed hunk (`old_hunk` -> `new_hunk`)
+/// at Unicode scalar offset `cursor`, advancing `cursor` past `new_hunk`.
+fn apply_token_hunk(
+    text: &LoroText,
+    cursor: &mut usize,
+    old_hunk: &str,
+    new_hunk: &str,
+) -> Result<(), String> {
+    if old_hunk.is_empty() {
+        if !new_hunk.is_empty() {
+            text.insert(*cursor, new_hunk).map_err(|e| e.to_string())?;
+            *cursor += new_hunk.chars().count();
+        }
+        return Ok(());
+    }
+    if new_hunk.is_empty() {
+        text.delete(*cursor, old_hunk.chars().count())
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let old_toks = tokenize_words(old_hunk);
+    let new_toks = tokenize_words(new_hunk);
+    let raw_spans = ops_to_spans(&myers_diff(&old_toks, &new_toks, MAX_TOKEN_DIFF_STEPS));
+
+    // Coalesce horizontal-whitespace-only Equal spans flanked by edits on both
+    // sides so rewritten sentences replace as one contiguous edit instead of
+    // anchoring on coincidental spaces between unrelated words.
+    let mut spans: Vec<SpanEdit> = Vec::with_capacity(raw_spans.len());
+    for span in raw_spans {
+        if !span.equal && spans.len() >= 2 {
+            let prev = spans[spans.len() - 1];
+            let prev2 = spans[spans.len() - 2];
+            let ws_only = prev.equal
+                && old_toks[prev.old_start..prev.old_end]
+                    .iter()
+                    .all(|t| t.bytes().all(|b| matches!(b, b' ' | b'\t')));
+            if ws_only && !prev2.equal {
+                spans.pop();
+                let merged = spans.last_mut().expect("prev2 present");
+                merged.old_end = span.old_end;
+                merged.new_end = span.new_end;
+                continue;
+            }
+        }
+        spans.push(span);
+    }
+
+    for span in spans {
+        if span.equal {
+            let keep_chars: usize = old_toks[span.old_start..span.old_end]
+                .iter()
+                .map(|t| t.chars().count())
+                .sum();
+            *cursor += keep_chars;
+        } else {
+            let del_chars: usize = old_toks[span.old_start..span.old_end]
+                .iter()
+                .map(|t| t.chars().count())
+                .sum();
+            if del_chars > 0 {
+                text.delete(*cursor, del_chars).map_err(|e| e.to_string())?;
+            }
+            if span.new_start < span.new_end {
+                let inserted: String = new_toks[span.new_start..span.new_end].concat();
+                let ins_chars = inserted.chars().count();
+                text.insert(*cursor, &inserted).map_err(|e| e.to_string())?;
+                *cursor += ins_chars;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the contents of `text` with `target` using a two-level line-then-word
+/// diff rather than a character-level diff.
+///
+/// Character-level diffs (`LoroText::update`) match coincidental letters inside
+/// rewritten words, splitting a single rewrite into fragmented operations that
+/// mangle concurrent edits and leave comment cursors clinging to stray letters.
+/// Diffing lines first keeps untouched lines fast; diffing changed hunks at
+/// word-token boundaries preserves comment anchors on untouched words in the
+/// same paragraph while replacing rewritten words atomically.
+pub fn update_text_by_words(text: &LoroText, target: &str) -> Result<(), String> {
+    let current = text.to_string();
+    if current == target {
+        return Ok(());
+    }
+    let old_lines: Vec<&str> = current.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = target.split_inclusive('\n').collect();
+    let line_spans = ops_to_spans(&myers_diff(&old_lines, &new_lines, MAX_LINE_DIFF_STEPS));
+
+    let mut cursor = 0usize;
+    for span in line_spans {
+        if span.equal {
+            let keep_chars: usize = old_lines[span.old_start..span.old_end]
+                .iter()
+                .map(|l| l.chars().count())
+                .sum();
+            cursor += keep_chars;
+        } else {
+            let old_hunk: String = old_lines[span.old_start..span.old_end].concat();
+            let new_hunk: String = new_lines[span.new_start..span.new_end].concat();
+            apply_token_hunk(text, &mut cursor, &old_hunk, &new_hunk)?;
+        }
+    }
+    debug_assert_eq!(text.to_string(), target);
     Ok(())
 }
 
@@ -1438,5 +1798,125 @@ mod tests {
     fn slice_utf16(text: &str, start: usize, end: usize) -> String {
         let units: Vec<u16> = text.encode_utf16().collect();
         String::from_utf16(&units[start..end]).unwrap()
+    }
+
+    #[test]
+    fn update_text_by_words_prevents_mid_word_interleaving_on_concurrent_edits() {
+        let base = LoroDoc::new();
+        base.set_peer_id(1).unwrap();
+        base.get_text("t")
+            .insert(0, "We show that our method outperforms baseline.\n")
+            .unwrap();
+        base.commit();
+
+        // Disk/Git rewrites the entire sentence.
+        let disk = base.fork();
+        disk.set_peer_id(2).unwrap();
+        update_text_by_words(
+            &disk.get_text("t"),
+            "This paper demonstrates improved accuracy.\n",
+        )
+        .unwrap();
+        disk.commit();
+        let u_disk = disk.export(ExportMode::updates(&base.oplog_vv())).unwrap();
+
+        // Concurrently, a browser user inserts "novel " before "method".
+        let browser = base.fork();
+        browser.set_peer_id(3).unwrap();
+        browser.get_text("t").insert(17, "novel ").unwrap();
+        browser.commit();
+        let u_browser = browser
+            .export(ExportMode::updates(&base.oplog_vv()))
+            .unwrap();
+
+        let merged = base.fork();
+        merged.import(&u_disk).unwrap();
+        merged.import(&u_browser).unwrap();
+        let out = merged.get_text("t").to_string();
+        assert!(
+            out.contains("This paper demonstrates improved accuracy"),
+            "rewritten sentence was split mid-word by concurrent edit: {out:?}"
+        );
+        assert!(
+            out.contains("novel "),
+            "concurrent browser insert was lost or split: {out:?}"
+        );
+        assert!(
+            !out.contains("improvnovel"),
+            "mid-word mangling occurred: {out:?}"
+        );
+    }
+
+    #[test]
+    fn update_text_by_words_preserves_paragraph_anchors_and_collapses_replaced_word_anchors() {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        let text = doc.get_text("t");
+        let original = "The quick brown fox jumps over the lazy dog.\n";
+        text.insert(0, original).unwrap();
+        doc.commit();
+
+        // Anchor 1 on untouched phrase in the SAME line ("lazy dog").
+        let keep_start = original.find("lazy dog").unwrap();
+        let keep_c1 = text.get_cursor(keep_start, Side::Right).unwrap();
+        let keep_c2 = text.get_cursor(keep_start + 8, Side::Left).unwrap();
+
+        // Anchor 2 on a replaced word ("brown").
+        let repl_start = original.find("brown").unwrap();
+        let repl_c1 = text.get_cursor(repl_start, Side::Right).unwrap();
+        let repl_c2 = text.get_cursor(repl_start + 5, Side::Left).unwrap();
+
+        update_text_by_words(&text, "The rapid orange cat jumps over the lazy dog.\n").unwrap();
+        doc.commit();
+
+        let updated = text.to_string();
+        assert_eq!(updated, "The rapid orange cat jumps over the lazy dog.\n");
+
+        // Untouched phrase in the same soft-wrapped paragraph stays anchored.
+        let ks = doc.get_cursor_pos(&keep_c1).unwrap().current.pos;
+        let ke = doc.get_cursor_pos(&keep_c2).unwrap().current.pos;
+        assert_eq!(
+            updated.chars().skip(ks).take(ke - ks).collect::<String>(),
+            "lazy dog"
+        );
+
+        // Replaced word collapses cleanly instead of clinging to coincidental shared letters ('r', 'o').
+        let rs = doc.get_cursor_pos(&repl_c1).unwrap().current.pos;
+        let re = doc.get_cursor_pos(&repl_c2).unwrap().current.pos;
+        assert_eq!(rs, re, "replaced word anchor clung to stray letters");
+    }
+
+    #[test]
+    fn update_text_by_words_round_trips_edge_cases() {
+        let cases = [
+            ("", ""),
+            ("", "hello"),
+            ("hello", ""),
+            ("foo bar", "foo   bar"),
+            ("a\r\nb\r\nc", "a\r\nB\r\nc"),
+            ("🦀 café αβγ", "🦀 cafe αβδ!"),
+            (
+                "line1\nline2\nline3\n",
+                "line0\nline1\nline2 edited\nline4\n",
+            ),
+            (
+                "#cite(<smith2020>) and #cite(<doe2021>)",
+                "#cite(<jones2024>) and #cite(<doe2021>)",
+            ),
+        ];
+        for (before, after) in cases {
+            let doc = LoroDoc::new();
+            let text = doc.get_text("t");
+            if !before.is_empty() {
+                text.insert(0, before).unwrap();
+                doc.commit();
+            }
+            update_text_by_words(&text, after).unwrap();
+            assert_eq!(
+                text.to_string(),
+                after,
+                "failed for {before:?} -> {after:?}"
+            );
+        }
     }
 }

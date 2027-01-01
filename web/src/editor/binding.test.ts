@@ -121,6 +121,50 @@ describe("CRLF offset mapping and editor binding", () => {
     expect(raw.slice(doc.getCursorPos(cursor)!.offset)).toBe("line3")
     expect(loroToCmOffset(raw, doc.getCursorPos(cursor)!.offset)).toBe(cmPos)
   })
+
+  it("direct typing at the right edge of a suggestion does not get absorbed into its ins mark", () => {
+    const doc = new LoroDoc()
+    configureTextStyles(doc)
+    const text = doc.getText("t")
+    text.insert(0, "Hello 🦀 world!")
+    text.mark({ start: 6, end: 8 }, INSERTED, encodeMark({ id: "s1", author: "u_rev", time: 100 }))
+    doc.commit()
+
+    // 1. Direct typing right after the suggested astral emoji ("Hello 🦀| world!") stays plain.
+    let state = EditorState.create({ doc: text.toString() })
+    let tr = state.update({ changes: { from: 8, insert: " direct" } })
+    applyChangesToLoro(text, tr.changes)
+    doc.commit()
+
+    expect(text.toString()).toBe("Hello 🦀 direct world!")
+    expect(textInView(text, "original")).toBe("Hello  direct world!")
+    const spans = listSuggestions(text, "f1", "main.typ")
+    expect(spans).toHaveLength(1)
+    expect(spans[0]).toMatchObject({ id: "s1", kind: "ins", text: "🦀" })
+
+    // 2. Replacing plain text starting right after the suggestion also stays plain.
+    state = EditorState.create({ doc: text.toString() })
+    tr = state.update({ changes: { from: 8, to: 15, insert: " replaced" } })
+    applyChangesToLoro(text, tr.changes)
+    doc.commit()
+
+    expect(text.toString()).toBe("Hello 🦀 replaced world!")
+    expect(listSuggestions(text, "f1", "main.typ")).toMatchObject([{ id: "s1", text: "🦀" }])
+
+    // 3. Direct typing strictly inside an `ins` span keeps the suggestion mark.
+    const doc2 = new LoroDoc()
+    configureTextStyles(doc2)
+    const text2 = doc2.getText("t")
+    text2.insert(0, "Hello brave world!")
+    text2.mark({ start: 6, end: 11 }, INSERTED, encodeMark({ id: "s2", author: "u_rev", time: 100 }))
+    doc2.commit()
+
+    const s2 = EditorState.create({ doc: text2.toString() })
+    const tr2 = s2.update({ changes: { from: 8, insert: "X" } })
+    applyChangesToLoro(text2, tr2.changes)
+    doc2.commit()
+    expect(listSuggestions(text2, "f1", "main.typ")).toMatchObject([{ id: "s2", text: "brXave" }])
+  })
 })
 
 describe("suggesting mode edits", () => {
