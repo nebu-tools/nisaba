@@ -21,7 +21,7 @@
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.5",
     "@lezer/highlight": "1.2.5",
-    "loro-crdt": "1.21.2",
+    "loro-crdt": "1.21.4",
     "effect": "4.2.2",
     "@codemirror/lint": "6.9.8"
   },
